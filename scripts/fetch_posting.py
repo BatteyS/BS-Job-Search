@@ -31,6 +31,7 @@ import re
 import sys
 from datetime import datetime
 from html import unescape
+from pathlib import Path
 
 try:
     import requests
@@ -217,8 +218,7 @@ def save_posting(path: str, where: str, meta: dict, text: str) -> None:
     Shared with digest_applies.py --fetch, so every saved posting reads alike."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     header = [f"# source: {where}"] + [f"# {k}: {meta[k]}" for k in META_KEYS if meta.get(k)]
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(header) + "\n\n" + text + "\n")
+    Path(path).write_text("\n".join(header) + "\n\n" + text + "\n", encoding="utf-8", newline="\n")
 
 
 def main() -> int:

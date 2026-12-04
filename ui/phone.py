@@ -35,6 +35,7 @@ here changes that setting, which is the user's.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import plistlib
@@ -269,10 +270,8 @@ def _since(path: str, size: int) -> str:
 def remove_agent(label: str = LABEL) -> None:
     if agent_loaded(label):
         _unload(label)
-    try:
+    with contextlib.suppress(FileNotFoundError):
         os.remove(plist_path(label))
-    except FileNotFoundError:
-        pass
 
 
 # ---------------------------------------------------------------- Tailscale

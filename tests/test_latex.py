@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -26,8 +27,7 @@ def fake_tex(folder, knows=latex.FILES, kpsewhich=True) -> str:
     """A TeX bin folder whose kpsewhich finds the files in `knows`."""
     os.makedirs(folder, exist_ok=True)
     pdflatex = os.path.join(folder, "pdflatex")
-    with open(pdflatex, "w") as fh:
-        fh.write("#!/bin/sh\nexit 0\n")
+    Path(pdflatex).write_text("#!/bin/sh\nexit 0\n")
     os.chmod(pdflatex, 0o755)
     if kpsewhich:
         kpse = os.path.join(folder, "kpsewhich")

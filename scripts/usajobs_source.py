@@ -37,21 +37,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import re
 import sys
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scan_config  # noqa: E402
-from ats_adapters import Job, strip_html  # noqa: E402
+from ats_adapters import Job, api_json, strip_html  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CREDS = os.path.join(ROOT, "sources/usajobs.local.yaml")
@@ -110,34 +106,6 @@ def agency_scope(filters: dict) -> tuple[list[str], str]:
         if legacy:
             return legacy, os.path.relpath(CREDS, ROOT)
     return [], "none set"
-
-
-def _get(url: str, email: str, key: str, retries: int = 3) -> dict | None:
-    headers = {"Host": "data.usajobs.gov", "User-Agent": email,
-               "Authorization-Key": key}
-    delay = 1.0
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=25) as r:
-                if r.status != 200:
-                    return None
-                return json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            # 401/403 mean the key or the registered email is wrong; retrying
-            # cannot fix that and USAJOBS rate-limits repeat auth failures.
-            if e.code in (401, 403):
-                body = e.read().decode("utf-8", "ignore")[:200]
-                raise SystemExit(f"USAJOBS auth failed ({e.code}): {body}")
-            if attempt == retries - 1:
-                return None
-            time.sleep(delay * (3 if e.code == 429 else 1))
-        except Exception:
-            if attempt == retries - 1:
-                return None
-            time.sleep(delay)
-        delay *= 2
-    return None
 
 
 def annual_pay(remuneration: list) -> tuple[int | None, int | None]:
@@ -229,7 +197,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
             params["RemoteIndicator"] = "True"
         else:
             params.update({"LocationName": usajobs_place(place), "Radius": 40})
-        d = _get(BASE + "?" + urllib.parse.urlencode(params), email, key)
+        headers = {"Host": "data.usajobs.gov", "User-Agent": email, "Authorization-Key": key}
+        d = api_json(BASE + "?" + urllib.parse.urlencode(params), headers, "USAJOBS")
         if not d:
             return []
         items = ((d.get("SearchResult") or {}).get("SearchResultItems") or [])

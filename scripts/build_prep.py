@@ -301,7 +301,7 @@ def sheet_path(company: str, title: str) -> str:
 # ---------------------------------------------------------------------- main
 
 def _show(label: str, fragment: str, found: str | None) -> str:
-    shown = " ".join((found if found else f"NOT FOUND: {fragment}").split())
+    shown = " ".join((found or f"NOT FOUND: {fragment}").split())
     return f"      {label:12}: {shown[:100]}{'...' if len(shown) > 100 else ''}"
 
 

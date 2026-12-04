@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import latex  # noqa: E402
@@ -133,8 +134,7 @@ def test_build(exe: str) -> tuple[bool, str]:
     """Build the test page: (whether it built, what pdflatex printed)."""
     with tempfile.TemporaryDirectory() as tmp:
         tex = os.path.join(tmp, "test.tex")
-        with open(tex, "w", encoding="utf-8") as fh:
-            fh.write(TEST_PAGE)
+        Path(tex).write_text(TEST_PAGE, encoding="utf-8")
         try:
             p = subprocess.run([exe, "-interaction=nonstopmode", "-halt-on-error",
                                 "-output-directory", tmp, tex],

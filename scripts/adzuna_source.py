@@ -26,21 +26,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import re
 import sys
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scan_config  # noqa: E402
-from ats_adapters import Job, strip_html  # noqa: E402
+from ats_adapters import Job, api_json, strip_html  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CREDS = os.path.join(ROOT, "sources/adzuna.local.yaml")
@@ -92,31 +88,6 @@ def load_creds() -> tuple[str, str]:
             "  Or set ADZUNA_APP_ID and ADZUNA_APP_KEY."
         )
     return app_id, app_key
-
-
-def _get(url: str, retries: int = 3) -> dict | None:
-    delay = 1.0
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=25) as r:
-                if r.status != 200:
-                    return None
-                return json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            # 401/403 mean bad credentials -- retrying will not fix that.
-            if e.code in (401, 403):
-                body = e.read().decode("utf-8", "ignore")[:200]
-                raise SystemExit(f"Adzuna auth failed: {body}")
-            if attempt == retries - 1:
-                return None
-            time.sleep(delay * (3 if e.code == 429 else 1))
-        except Exception:
-            if attempt == retries - 1:
-                return None
-            time.sleep(delay)
-        delay *= 2
-    return None
 
 
 def to_job(r: dict, metro_hint: str) -> Job | None:
@@ -186,7 +157,7 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
         else:
             params.update({"what": term, "where": place, "distance": 40})
             hint = place
-        d = _get(BASE + "?" + urllib.parse.urlencode(params))
+        d = api_json(BASE + "?" + urllib.parse.urlencode(params), {"User-Agent": UA}, "Adzuna")
         if not d:
             return []
         out = []

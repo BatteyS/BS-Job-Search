@@ -86,7 +86,7 @@ def test_each_city_resolves_to_its_metro():
 def test_bare_names():
     """A name alone resolves only when nothing else could be meant by it."""
     r, bad = resolver(), []
-    for key, m in METROS.items():
+    for m in METROS.values():
         for n in names(m):
             got = where(r, n)
             if n in AMBIGUOUS:

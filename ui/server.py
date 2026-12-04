@@ -175,6 +175,12 @@ def app_js():
     return FileResponse(os.path.join(HERE, "app.js"), media_type="text/javascript", headers=FRESH)
 
 
+@app.get("/tokens.css")
+def tokens_css():
+    """The SB design system's tokens (Dev-Tools/design-system), which style.css uses."""
+    return FileResponse(os.path.join(HERE, "tokens.css"), media_type="text/css", headers=FRESH)
+
+
 @app.get("/style.css")
 def style_css():
     return FileResponse(os.path.join(HERE, "style.css"), media_type="text/css", headers=FRESH)

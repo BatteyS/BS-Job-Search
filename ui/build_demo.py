@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -161,7 +162,7 @@ def write_site(name: str, meta: dict, repo: str, get: dict, out: str) -> None:
     if os.path.isdir(site):
         shutil.rmtree(site)
     os.makedirs(site)
-    for file in ("app.js", "style.css"):
+    for file in ("app.js", "tokens.css", "style.css"):
         shutil.copy(os.path.join(HERE, file), site)
     with open(os.path.join(HERE, "index.html"), encoding="utf-8") as fh:
         page = fh.read()
@@ -172,14 +173,12 @@ def write_site(name: str, meta: dict, repo: str, get: dict, out: str) -> None:
     page = page.replace("<title>BS Job Search</title>",
                         f"<title>BS Job Search demo: {html.escape(meta['who'])}</title>")
     page = icon.stamp(page)
-    with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
-        fh.write(page)
+    Path(os.path.join(site, "index.html")).write_text(page, encoding="utf-8")
     # What makes a demo addable to a phone's home screen, as the page is.
     with open(os.path.join(site, "manifest.webmanifest"), "w", encoding="utf-8") as fh:
         json.dump(core.manifest(f"BS Job Search demo: {meta['who']}"), fh, indent=1)
     for file, (size, tile) in icon.FILES.items():
-        with open(os.path.join(site, file), "wb") as fh:
-            fh.write(icon.png(size, tile=tile))
+        Path(os.path.join(site, file)).write_bytes(icon.png(size, tile=tile))
     shutil.copytree(os.path.join(repo, "Applications"), os.path.join(site, "files"))
     banner = (f"<b>Demo:</b> {html.escape(meta['who'])}, {html.escape(meta['about'])}. Every "
               "person, employer, and posting here is invented, and nothing you do here is "
@@ -190,17 +189,16 @@ def write_site(name: str, meta: dict, repo: str, get: dict, out: str) -> None:
 
 
 LANDING = """<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BS Job Search: example demos</title>
 <style>
-/* seanbattey.com's design, as ui/style.css wears it. */
-:root { --bg: #17120d; --surface: #211a14; --text: #f2e9d8; --muted: #b5a891; --border: #3b3128;
-  --accent: #f2c14e; --accent-hover: #ffd36e; --on-accent: #1c1508; color-scheme: dark; }
+/* seanbattey.com's design, as ui/style.css wears it: ui/tokens.css goes in here. */
+@TOKENS@
 body { margin: 0; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased;
-  font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  font: 17px/1.6 var(--font-sans); }
 main { max-width: 720px; margin: 0 auto; padding: 56px 20px; }
 .mark-link { display: inline-block; margin: 0 0 20px; border-radius: 4px; color: var(--accent); }
 .mark-link:hover { color: var(--accent-hover); }
@@ -250,7 +248,9 @@ def write_landing(out: str, built: list[tuple[str, dict]]) -> None:
         f'<span>{html.escape(meta["about"][:1].upper() + meta["about"][1:])}</span></a>'
         for name, meta in built)
     with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as fh:
-        fh.write(LANDING.replace("@CARDS@", cards).replace("@REPO@", REPO_URL))
+        tokens = Path(os.path.join(HERE, "tokens.css")).read_text(encoding="utf-8")
+        fh.write(LANDING.replace("@TOKENS@", tokens).replace("@CARDS@", cards)
+                 .replace("@REPO@", REPO_URL))
     # GitHub Pages runs Jekyll otherwise, which drops files whose names start with _.
     open(os.path.join(out, ".nojekyll"), "w", encoding="utf-8").close()
 

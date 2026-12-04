@@ -30,6 +30,7 @@ import os
 import struct
 import sys
 import zlib
+from pathlib import Path
 
 TOP = (0x2C, 0x24, 0x1C)      # the page's background (style.css), a little lighter at the top
 BOTTOM = (0x17, 0x12, 0x0D)
@@ -51,7 +52,7 @@ FILES = {"favicon.png": (64, False), "apple-touch-icon.png": (180, False),
          "icon-192.png": (192, False), "icon-512.png": (512, False)}
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def fingerprint() -> str:
     """Twelve hex digits that change whenever the drawing can: a hash of this file.
 
@@ -98,7 +99,7 @@ def _cover(d: float) -> float:
 TILE, TILE_RADIUS = 824 / 1024, 185 / 1024
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def png(size: int, tile: bool = False) -> bytes:
     """The icon, `size` pixels square, as PNG bytes: filled to the edge, or with
     `tile` the Mac's rounded tile on a clear canvas."""
@@ -145,8 +146,7 @@ def png(size: int, tile: bool = False) -> bytes:
 def write_iconset(folder: str) -> None:
     os.makedirs(folder, exist_ok=True)
     for name, size in ICONSET.items():
-        with open(os.path.join(folder, name), "wb") as fh:
-            fh.write(png(size, tile=True))
+        Path(os.path.join(folder, name)).write_bytes(png(size, tile=True))
 
 
 def ico(sizes=ICO_SIZES, tile: bool = True) -> bytes:
@@ -170,12 +170,10 @@ def main(argv: list[str]) -> int:
         write_iconset(argv[1])
         return 0
     if len(argv) == 2 and argv[0] == "--ico":
-        with open(argv[1], "wb") as fh:
-            fh.write(ico())
+        Path(argv[1]).write_bytes(ico())
         return 0
     if len(argv) == 2 and argv[1].isdigit():
-        with open(argv[0], "wb") as fh:
-            fh.write(png(int(argv[1])))
+        Path(argv[0]).write_bytes(png(int(argv[1])))
         return 0
     print(__doc__.split("\n\n")[1], file=sys.stderr)
     return 2

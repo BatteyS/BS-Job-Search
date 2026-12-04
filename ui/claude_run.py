@@ -23,6 +23,7 @@ imports it when a run starts, so the page and the tests work without it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import glob
 import json
 import os
@@ -416,7 +417,7 @@ class ClaudeRun:
 
     # -- what the server thread sees
 
-    def start(self) -> "ClaudeRun":
+    def start(self) -> ClaudeRun:
         self._thread = threading.Thread(target=lambda: asyncio.run(self._main()),
                                         name=f"claude-{self.id}", daemon=True)
         self._thread.start()
@@ -460,10 +461,8 @@ class ClaudeRun:
             return
         was_idle = self.status == "idle"
         if self.pending:
-            try:
+            with contextlib.suppress(ValueError):
                 self.answer(self.pending["card_id"], "deny", "The user stopped the run.")
-            except ValueError:
-                pass
         self._stopping = True
         self._set_status("done" if was_idle else "stopped")
         if self._loop is None or self._inbox is None:
@@ -497,10 +496,8 @@ class ClaudeRun:
             asyncio.ensure_future(self._close_session(self._client))
 
     async def _close_session(self, client) -> None:
-        try:
+        with contextlib.suppress(Exception):
             await client.disconnect()   # ends the process and the stream the run waits on
-        except Exception:
-            pass
         await asyncio.sleep(1)
         if self._task is not None and not self._task.done():
             self._task.cancel()         # last resort; the process is already gone
@@ -521,10 +518,8 @@ class ClaudeRun:
                       "cost": self.cost})
 
     async def _interrupt(self) -> None:
-        try:
+        with contextlib.suppress(Exception):   # the turn may already be over
             await self._client.interrupt()
-        except Exception:   # the turn may already be over
-            pass
 
     async def _main(self) -> None:
         try:

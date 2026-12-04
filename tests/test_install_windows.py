@@ -18,6 +18,7 @@ run the installer are skipped; CI's Ubuntu has it.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -35,8 +36,7 @@ needs_pwsh = pytest.mark.skipif(PWSH is None or sys.platform == "win32",
 
 SCRIPT = os.path.join(ROOT, "install.ps1")
 KEY = r"HKCU:\Software\Classes\bs-job-search"
-ONE_LINE = ('powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/'
-            'BatteyS/BS-Job-Search/main/install.ps1 | iex"')
+ONE_LINE = "irm https://raw.githubusercontent.com/BatteyS/BS-Job-Search/main/install.ps1 | iex"
 
 # Windows, as far as the installer can see it. Each stand-in writes what it
 # was asked to $STUB_STATE/calls.
@@ -106,6 +106,30 @@ function New-Object {
 
 function Invoke-WebRequest { [CmdletBinding()] param([string]$Uri, [string]$Method, [switch]$UseBasicParsing, [int]$TimeoutSec) Record "web $Uri" }
 
+# uv's and Claude Code's installers, as irm fetches them. Each says how it was
+# run, puts its fake in place, and ends as theirs can: setting what it likes,
+# and calling exit. With $STUB_STATE/no-uv (or no-claude), it fails and exits 1.
+function Invoke-RestMethod {
+  [CmdletBinding()] param([string]$Uri, [switch]$UseBasicParsing)
+  Record "irm $Uri"
+  $name = switch -Wildcard ($Uri) {
+    '*astral.sh/uv/install.ps1' { 'uv' }
+    '*claude.ai/install.ps1' { 'claude' }
+    default { throw "the test's irm knows nothing of $Uri" }
+  }
+  return @"
+param([string]`$Target = '')
+`$ErrorActionPreference = 'Stop'
+Add-Content -LiteralPath (Join-Path `$env:STUB_STATE 'calls') -Value "installer $name, policy `$env:PSExecutionPolicyPreference"
+if (Test-Path -LiteralPath (Join-Path `$env:STUB_STATE 'no-$name')) { Write-Host 'the download failed'; exit 1 }
+`$bin = Join-Path `$env:USERPROFILE '.local/bin'
+New-Item -ItemType Directory -Force -Path `$bin | Out-Null
+& /bin/cp (Join-Path `$env:STUB_STATE '$name') (Join-Path `$bin '$name.exe')
+Write-Host '$name is installed'
+exit 0
+"@
+}
+
 # Opening a shortcut or start.cmd is recorded; running anything else, such as
 # the copy's uv, is real.
 function Start-Process {
@@ -130,12 +154,8 @@ case "$*" in *"--id Git.Git"*)
   mkdir -p "$LOCALAPPDATA/Programs/Git/cmd" && cp "$STUB_STATE/git" "$LOCALAPPDATA/Programs/Git/cmd/git.exe" ;;
 esac""",
 }
-# The Windows PowerShell that runs uv's and Claude Code's installers.
-POWERSHELL = """echo "powershell $*" >>"$STUB_STATE/calls"
-case "$*" in
-  *astral.sh/uv/install.ps1*) mkdir -p "$USERPROFILE/.local/bin" && cp "$STUB_STATE/uv" "$USERPROFILE/.local/bin/uv.exe" ;;
-  *claude.ai/install.ps1*) mkdir -p "$USERPROFILE/.local/bin" && cp "$STUB_STATE/claude" "$USERPROFILE/.local/bin/claude.exe" ;;
-esac"""
+# Windows PowerShell, which the link runs. The installer itself never should.
+POWERSHELL = 'echo "powershell $*" >>"$STUB_STATE/calls"'
 GIT = 'exec "$REAL_GIT" "$@"'
 UV = """echo "uv $*" >>"$STUB_STATE/calls"
 case "$1" in
@@ -246,10 +266,12 @@ def pc(tmp_path):
     m.start_menu = roaming / "Microsoft/Windows/Start Menu/Programs/Job Search.lnk"
     m.desktop = home / "Desktop/Job Search.lnk"
 
-    def run(*args, how="one line", extra=None, drop=()):
+    def run(*args, how="one line", extra=None, drop=(), after="", pasted=False):
         """The installer as the README's one line runs it (irm | iex; with
         options, the scriptblock form the header gives), or as a file from
-        inside a copy (-File install.ps1)."""
+        inside a copy (-File install.ps1). `after` runs next in the same
+        PowerShell. pasted=True runs it all without -Command, as in a window
+        someone pasted the line into, where a stop does not exit."""
         e = {**env, **(extra or {})}
         for k in drop:
             e.pop(k, None)
@@ -261,7 +283,11 @@ def pc(tmp_path):
         else:
             body = f"& {ps_quote(how)} {opts}"
         (state / "calls").write_text("")
-        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f". {ps_quote(prelude)}; {body}"],
+        command = f". {ps_quote(prelude)}; {body}" + (f"; {after}" if after else "")
+        how_given = ["-Command", command]
+        if pasted:
+            how_given = ["-EncodedCommand", base64.b64encode(command.encode("utf-16-le")).decode()]
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", *how_given],
                            env=e, cwd=str(tmp_path), capture_output=True, text=True, timeout=180,
                            stdin=subprocess.DEVNULL)
         r.calls = (state / "calls").read_text().splitlines()
@@ -285,6 +311,9 @@ def test_the_readme_line_is_the_scripts_own():
         readme = fh.read()
     assert f"#   {ONE_LINE}\n" in head
     assert f"```powershell\n{ONE_LINE}\n```" in readme
+    # Never inside a second PowerShell, which antivirus can refuse to start.
+    assert "-ExecutionPolicy Bypass -c" not in head
+    assert "-c \"irm https://raw.githubusercontent.com/BatteyS" not in readme
 
 
 def test_it_is_plain_ascii_and_ships_with_the_template():
@@ -343,9 +372,13 @@ def test_a_fresh_pc_gets_everything_and_job_search(pc):
     r = pc.run()
     assert r.returncode == 0, r.all
     calls = "\n".join(r.calls)
-    # git through winget, for this user; uv and Claude Code through their own installers.
+    # git through winget, for this user; uv and Claude Code through their own
+    # installers, run in this PowerShell, with the policy uv's needs, and never
+    # in a second powershell.exe.
     assert "winget install --id Git.Git --exact --scope user" in calls
-    assert "astral.sh/uv/install.ps1" in calls and "claude.ai/install.ps1" in calls
+    assert "irm https://astral.sh/uv/install.ps1" in calls and "irm https://claude.ai/install.ps1" in calls
+    assert "installer uv, policy Bypass" in calls and "installer claude, policy Bypass" in calls
+    assert not any(c.startswith("powershell ") for c in r.calls)
     assert "uv sync --inexact" in calls                     # extras installed earlier stay
     assert "claude auth login" not in calls                 # no window to sign in from
     assert "Sign in later" in r.stdout
@@ -380,6 +413,7 @@ def test_a_fresh_pc_gets_everything_and_job_search(pc):
     assert "Job Search is in the Start menu and on your Desktop" in r.stdout
     log = (pc.data / "install.log").read_text(encoding="utf-8")
     assert "--- install.ps1" in log and "winget install" in log
+    assert "> irm https://astral.sh/uv/install.ps1 | iex\nuv is installed" in log
 
 
 @needs_pwsh
@@ -495,12 +529,32 @@ def test_pasted_into_a_window_a_stop_leaves_the_window_open(pc):
     body = (f". {ps_quote(pc.tmp / 'prelude.ps1')}; "
             f"Get-Content -Raw -LiteralPath {ps_quote(SCRIPT)} | Invoke-Expression; 'still here'")
     r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-EncodedCommand",
-                        __import__("base64").b64encode(body.encode("utf-16-le")).decode()],
+                        base64.b64encode(body.encode("utf-16-le")).decode()],
                        env={"PATH": str(pc.tmp / "stubs"), "HOME": str(pc.home), "STUB_STATE": str(pc.state),
                             "LOCALAPPDATA": str(pc.local), "USERPROFILE": str(pc.home)},
                        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     assert "This installer is for Windows" in r.stderr
     assert r.stdout.strip().endswith("still here")
+
+
+@needs_pwsh
+def test_the_installers_it_runs_leave_the_window_as_it_was(pc):
+    """Pasted into a window, the line runs uv's and Claude Code's installers in
+    that PowerShell, each in a runspace of its own: what they set, the policy
+    uv's needs, and their exit leave the window as it was. One that fails
+    stops the run with why, and the window stays open."""
+    look = "'window: policy [' + $env:PSExecutionPolicyPreference + '] errors ' + $ErrorActionPreference"
+    r = pc.run("-NoLatex", "-NoOpen", after=look, pasted=True)
+    assert "Job Search is in the Start menu" in r.stdout, r.all
+    assert "installer uv, policy Bypass" in r.calls and "installer claude, policy Bypass" in r.calls
+    assert r.stdout.rstrip().endswith("window: policy [] errors Continue")
+
+    shutil.rmtree(pc.home / ".local")
+    (pc.state / "no-claude").touch()
+    r = pc.run("-NoLatex", "-NoOpen", after=look, pasted=True)
+    assert "installer claude, policy Bypass" in r.calls
+    assert "Claude Code did not install" in r.stderr and "the download failed" in r.stdout
+    assert r.stdout.rstrip().endswith("window: policy [] errors Continue")
 
 
 @needs_pwsh
@@ -543,4 +597,4 @@ def test_the_header_lists_the_steps_the_script_takes():
     steps = re.findall(r"Step '(\d)\. ", text)
     assert steps == ["1", "2", "3", "4", "5", "6"]
     head = text.split("param(")[0]
-    assert [n for n in re.findall(r"^#   (\d)\. ", head, re.M)] == steps
+    assert re.findall(r"^#   (\d)\. ", head, re.M) == steps
