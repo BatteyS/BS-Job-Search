@@ -46,10 +46,11 @@ what a browser downloads and refuses to open `start.command` from it.
 
 ### On Windows
 
-Open PowerShell (in the Start menu, type PowerShell), paste this line, and press Enter:
+Open PowerShell (in the Start menu, type PowerShell; not Command Prompt), paste this line,
+and press Enter:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/BatteyS/BS-Job-Search/main/install.ps1 | iex"
+irm https://raw.githubusercontent.com/BatteyS/BS-Job-Search/main/install.ps1 | iex
 ```
 
 It installs what is missing, all of it for you alone, with no administrator: Git for
@@ -316,6 +317,7 @@ is in `%LOCALAPPDATA%\BS Job Search\install.log`.
 | It needs Windows 10 version 1809 or newer, 64-bit | Claude Code does not run on older or 32-bit Windows. Settings, Windows Update says whether this PC can take a newer one. |
 | The window runs as administrator | Open PowerShell the usual way, not with Run as administrator, and paste the line again: everything goes into your own user folder. |
 | winget is missing, so git cannot be installed | Some Windows 10 PCs lack it. Install [Git for Windows](https://git-scm.com/downloads/win) (its standard choices are fine), or App Installer from the Microsoft Store, which brings winget, then run the line again. |
+| PowerShell says `Program 'powershell.exe' failed to run: Access is denied` | Antivirus would not start a second PowerShell, which the line as it was once written (`powershell -ExecutionPolicy Bypass -c "irm ... \| iex"`) starts. Paste the line above as it is now: it runs in the window you paste it into. |
 | `-File install.ps1` says running scripts is disabled | Your organization sets PowerShell's policy. Use the one line instead, which runs no script file. |
 | On a company network | One that inspects HTTPS breaks uv's downloads; the installer notices, and switches uv to Windows' own certificates (`native-tls = true` in `%APPDATA%\uv\uv.toml`). |
 | Job Search does not open the page | Its window, minimized in the taskbar, says why: click it. |

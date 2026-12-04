@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -78,8 +79,7 @@ esac"""
 
 
 def script(path, body):
-    with open(path, "w") as fh:
-        fh.write("#!/bin/sh\n" + body + "\n")
+    Path(path).write_text("#!/bin/sh\n" + body + "\n")
     os.chmod(path, 0o755)
 
 

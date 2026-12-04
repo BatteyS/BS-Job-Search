@@ -201,6 +201,29 @@ def http_text(url: str, ats: str, **kw) -> str | None:
     return None if raw is None else raw.decode("utf-8", "ignore")
 
 
+def api_json(url: str, headers: dict, source: str, retries: int = 3) -> dict | None:
+    """GET a job API's JSON, retrying a failure with backoff (longer after a 429).
+    A 401 or 403 stops the scan: the key or its registered email is wrong, retrying
+    cannot fix that, and an API like USAJOBS rate-limits repeated auth failures."""
+    delay = 1.0
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=25) as r:
+                return json.loads(r.read()) if r.status == 200 else None
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                body = e.read().decode("utf-8", "ignore")[:200]
+                raise SystemExit(f"{source} auth failed ({e.code}): {body}")
+            wait = delay * (3 if e.code == 429 else 1)
+        except Exception:
+            wait = delay
+        if attempt == retries - 1:
+            return None
+        time.sleep(wait)
+        delay *= 2
+    return None
+
+
 # ------------------------------------------------------------ JSON API tiers
 
 
@@ -252,10 +275,8 @@ def _list_ashby(c: dict) -> list[Job]:
     out = []
     for j in (d or {}).get("jobs", []):
         jid = str(j.get("id"))
-        locs = [j.get("location") or ""]
-        for sec in j.get("secondaryLocations") or []:
-            if isinstance(sec, dict) and sec.get("location"):
-                locs.append(sec["location"])
+        locs = [j.get("location") or ""] + [s["location"] for s in j.get("secondaryLocations") or []
+                                            if isinstance(s, dict) and s.get("location")]
         job = Job(
             uid=mk_uid("ashby", tok, jid), ats="ashby", company=c["name"], token=tok,
             job_id=jid, title=j.get("title") or "",

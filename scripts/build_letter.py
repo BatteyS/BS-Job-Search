@@ -53,6 +53,7 @@ import re
 import shutil
 import sys
 from datetime import date
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # One definition of each, shared with the resume builder, so the two cannot drift.
@@ -330,7 +331,7 @@ def main() -> int:
         if not r["sources"]:
             print("      (no sources -- this paragraph must make no factual claim)")
         for kind, fragment, found in r["sources"]:
-            shown = found if found else f"NOT FOUND: {fragment}"
+            shown = found or f"NOT FOUND: {fragment}"
             print(f"      {kind:8}: {shown[:110]}{'...' if len(shown) > 110 else ''}")
 
     for w in warnings:
@@ -374,8 +375,7 @@ def main() -> int:
         stem = os.path.join(dest_dir, f"{safe_name(args.title)} - cover letter")
         shutil.copy(pdf_src, stem + ".pdf")
         shutil.copy(texpath, stem + ".tex")
-        with open(stem + ".txt", "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(plain_text(letter, front))
+        Path(stem + ".txt").write_text(plain_text(letter, front), encoding="utf-8", newline="\n")
         print(f"filed     : {stem}.pdf")
         print(f"            {stem}.tex")
         print(f"            {stem}.txt")

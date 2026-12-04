@@ -21,6 +21,7 @@ import re
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -91,8 +92,7 @@ def main() -> int:
         print("warning: almost no text came out -- a scanned resume is an image, and "
               "needs its text pasted instead", file=sys.stderr)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        Path(args.out).write_text(text, encoding="utf-8")
         print(f"wrote {len(text.split())} words to {args.out}", file=sys.stderr)
     else:
         sys.stdout.write(text)

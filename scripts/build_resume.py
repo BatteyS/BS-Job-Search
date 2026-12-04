@@ -44,6 +44,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import latex  # noqa: E402
@@ -235,7 +236,7 @@ def parse_span(dates: str) -> tuple[int, int] | None:
     return (a, b) if a is not None and b is not None else None
 
 
-def check_dates(entries: list["Entry"]) -> None:
+def check_dates(entries: list[Entry]) -> None:
     """Stop the build when a work-history role has no readable date span.
 
     The date-gap check is the only thing keeping the builder from cutting a
@@ -435,7 +436,7 @@ def section(name: str) -> str:
     return BS + "section{" + name + "}" + chr(10)
 
 
-def build_body(plan: "Plan", edu: list[Entry], fmt: Fmt, order: list[str],
+def build_body(plan: Plan, edu: list[Entry], fmt: Fmt, order: list[str],
                display: dict[str, str]) -> str:
     """Render the plan, section by section in `order`, entries in manifest order.
 
@@ -1138,8 +1139,7 @@ def main() -> int:
 
     def attempt(density: dict) -> tuple[int, str]:
         body = build_body(plan, edu, fmt, order, display)
-        with open(texpath, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(render(front, body, density))
+        Path(texpath).write_text(render(front, body, density), encoding="utf-8", newline="\n")
         ok, pages, err = compile_pdf(texpath)
         return (pages if ok else 0), err
 

@@ -432,7 +432,7 @@ class TitlePreview:
     is where a filter that is too tight shows up.
     """
 
-    def __init__(self, matcher: ClusterMatcher, locres: "LocationResolver",
+    def __init__(self, matcher: ClusterMatcher, locres: LocationResolver,
                  active: set[str], show: int):
         self.matcher, self.locres, self.active, self.show = matcher, locres, active, show
         self.kept: dict[str, dict] = {c: {} for c in active}

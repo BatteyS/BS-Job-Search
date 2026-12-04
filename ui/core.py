@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -505,8 +506,7 @@ def save_keys(name: str, values: dict) -> str:
     text = ""
     for src in (path, os.path.join(ROOT, "sources", f"{name}.example.yaml")):
         if os.path.isfile(src):
-            with open(src, encoding="utf-8") as fh:
-                text = fh.read()
+            text = Path(src).read_text(encoding="utf-8")
             break
     for field, value in clean.items():
         line = f"{field}: {json.dumps(value)}"   # a JSON string is a YAML string
@@ -623,10 +623,8 @@ def save_remote_access(host: str | None, login: str | None = None, port: int = 8
                        https_port: int = PHONE_HTTPS_PORT) -> None:
     """Record phone access, or with no host, remove it."""
     if not host:
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.remove(REMOTE)
-        except FileNotFoundError:
-            pass
         return
     os.makedirs(os.path.dirname(REMOTE), exist_ok=True)
     fd = os.open(REMOTE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -881,7 +879,7 @@ def by_launchd() -> bool:
     return os.environ.get("BS_LAUNCHD") == "1"
 
 
-def restart(port: int, runs: "Runs", popen=subprocess.Popen) -> None:
+def restart(port: int, runs: Runs, popen=subprocess.Popen) -> None:
     """Start the launcher that will start this page again once it has stopped.
     The caller stops the server after answering. Under launchd there is nothing
     to start: the next request does it, through the launcher, which installs
@@ -932,7 +930,7 @@ class Idle:
     def seconds(self) -> float:
         return self._clock() - self._last
 
-    def should_exit(self, minutes: float, runs: "Runs") -> bool:
+    def should_exit(self, minutes: float, runs: Runs) -> bool:
         """True once nothing has asked for `minutes` and no run is working: a
         working run keeps the server up, since stopping it would cut the run
         off. An idle conversation does not, or one finished skill would keep
@@ -1238,10 +1236,8 @@ def remember_start() -> None:
     as the page starts, so copy_status() can say when an update has changed
     code the page has loaded since, and the page must be started again."""
     if os.path.exists(os.path.join(ROOT, ".git")):
-        try:
+        with contextlib.suppress(Stop):
             _started["head"] = _rev("HEAD")
-        except Stop:
-            pass
 
 
 def _needs_restart(paths: list[str]) -> bool:

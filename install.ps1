@@ -4,7 +4,13 @@
 #
 # Paste this line into PowerShell (Start menu, type PowerShell) and press Enter:
 #
-#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/BatteyS/BS-Job-Search/main/install.ps1 | iex"
+#   irm https://raw.githubusercontent.com/BatteyS/BS-Job-Search/main/install.ps1 | iex
+#
+# It runs in that window, with no second PowerShell around it: a PowerShell
+# started with irm | iex on its command line is what pasted-command malware
+# looks like, and antivirus, Defender among it, can refuse to start one
+# ("Access is denied"). Execution policy does not apply: it covers script
+# files, and this runs none.
 #
 # In a copy you already have, run it from that folder instead:
 #
@@ -122,8 +128,7 @@ function Invoke-Logged([string]$Exe, [string[]]$Arguments) {
   return ($code -eq 0)
 }
 
-# The child PowerShell that runs uv's and Claude Code's own installers, so
-# whatever they do (exit included) stays out of this one.
+# The Windows PowerShell that the link bs-job-search://launch runs its opener in.
 function Get-PowerShellExe {
   if ($env:SystemRoot) {
     $ps = [IO.Path]::Combine($env:SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -144,6 +149,35 @@ function Update-Path {
     }
   }
   $env:PATH = $have -join $sep
+}
+
+# Run uv's or Claude Code's own installer as the line its makers give does
+# (irm URL | iex), but in a runspace of its own in this PowerShell, so what it
+# sets, and an exit, stay out of this script and the window it runs in. Not in
+# a second powershell.exe, which antivirus can refuse to start (the header says
+# why). What it printed goes to the log and to $script:Printed.
+function Invoke-Installer([string]$Url) {
+  Write-Log "> irm $Url | iex"
+  # uv's unpacks with Expand-Archive, a script module, which Windows' default
+  # policy will not load. Bypass, for this process and only while it runs, is
+  # what the makers' powershell -ExecutionPolicy Bypass gives it.
+  $keepPolicy = $env:PSExecutionPolicyPreference
+  $env:PSExecutionPolicyPreference = 'Bypass'
+  $ps = $null
+  try {
+    $text = Invoke-RestMethod -Uri $Url -UseBasicParsing -ErrorAction Stop
+    if ($text -is [byte[]]) { $text = $Utf8.GetString($text) }
+    $ps = [PowerShell]::Create()
+    $out = @($ps.AddScript("$text").Invoke())
+    $out += @($ps.Streams.Information) + @($ps.Streams.Warning) + @($ps.Streams.Error)
+  } catch {
+    $out = @("$_")
+  } finally {
+    if ($ps) { $ps.Dispose() }
+    $env:PSExecutionPolicyPreference = $keepPolicy
+  }
+  $script:Printed = @($out | ForEach-Object { "$_" })
+  if ($script:Printed) { Write-Log ($script:Printed -join [Environment]::NewLine) }
 }
 
 # ----------------------------------------------------------------- checks
@@ -283,8 +317,7 @@ function Install-Uv {
   $script:Uv = Find-Tool 'uv'
   if (-not $script:Uv) {
     Note 'Installing uv from astral.sh...'
-    Invoke-Logged (Get-PowerShellExe) @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-      'irm https://astral.sh/uv/install.ps1 | iex') | Out-Null
+    Invoke-Installer 'https://astral.sh/uv/install.ps1'
     Update-Path
     $script:Uv = Find-Tool 'uv'
     if (-not $script:Uv) { Show-LogTail; Stop-Install 'uv did not install: see above.' }
@@ -323,8 +356,7 @@ function Install-Claude {
   if (-not $script:Claude) {
     Note 'Installing Claude Code from claude.ai. It shows no progress while it downloads,'
     Note 'which takes a minute or two.'
-    Invoke-Logged (Get-PowerShellExe) @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-      'irm https://claude.ai/install.ps1 | iex') | Out-Null
+    Invoke-Installer 'https://claude.ai/install.ps1'
     Update-Path
     $script:Claude = Find-Claude
     if (-not $script:Claude) {
@@ -744,5 +776,5 @@ try {
   if ($KeepEncoding) { try { [Console]::OutputEncoding = $KeepEncoding } catch { } }
 }
 # A failure ends with exit code 1 where that closes nothing anyone is reading:
-# run as a file, or by the one line's own powershell -c.
+# run as a file, or by a powershell -c of its own, as the one line once was.
 if ($Failed -and ($ScriptPath -or ([Environment]::GetCommandLineArgs() -match '^-(c|command)$'))) { exit 1 }

@@ -110,7 +110,7 @@ def test_the_readme_checks_out_what_the_template_ships():
     command = re.search(r"git checkout template/main -- (.*?)\n```", readme, re.S)
     assert command, "README has no checkout command"
     listed = command.group(1).replace("\\\n", " ").split()
-    bases = [p[:-2] if p.endswith("/*") else p for p in x.ENGINE]
+    bases = [p.removesuffix("/*") for p in x.ENGINE]
     for base in bases:
         assert any(base == p or base.startswith(p + "/") for p in listed), base
     for p in listed:

@@ -135,9 +135,7 @@ def verify(cfg: dict) -> int:
 def emit(cfg: dict, count: int) -> str:
     order = ["name", "ats", "token", "tenant", "host", "site", "base"]
     lines = [f"  - name: {cfg['name']!r}".replace("'", '"')]
-    for k in order[1:]:
-        if k in cfg:
-            lines.append(f"    {k}: {cfg[k]}")
+    lines += [f"    {k}: {cfg[k]}" for k in order[1:] if k in cfg]
     lines.append(f"    confidence: verified   # {count} live postings at detection")
     return "\n".join(lines)
 

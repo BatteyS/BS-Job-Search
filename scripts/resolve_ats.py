@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 TIMEOUT = 8
 WORKERS = 8
@@ -306,8 +307,7 @@ def main() -> int:
     # ones this resolver cannot find and which took manual work to verify.
     manual_block = ""
     try:
-        with open(args.out, encoding="utf-8") as fh:
-            prev = fh.read()
+        prev = Path(args.out).read_text(encoding="utf-8")
         # Anchor to a line that STARTS with "manual:". Searching for the bare
         # substring matched the words "manual:` block" inside the header comment
         # and spliced the whole file onto itself.
@@ -321,8 +321,7 @@ def main() -> int:
 
     lines += ["", manual_block or "manual: []", ""]
 
-    with open(args.out, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
+    Path(args.out).write_text("\n".join(lines), encoding="utf-8")
 
     print(
         f"resolved {len(found)}/{len(names)}  ->  {args.out}",

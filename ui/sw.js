@@ -36,7 +36,7 @@
 const CACHE = "bs-job-search-1";        // a new name makes phones save afresh, settings and all
 const ICONS = "";                       // the drawing's fingerprint: the server writes it in
 const HERE = self.location.href.replace(/sw\.js$/, "");
-const FILES = ["", "app.js", "style.css"];      // the page's own files, asked again each time
+const FILES = ["", "app.js", "tokens.css", "style.css"];      // the page's own files, asked again each time
 const NAMED = ["manifest.webmanifest", "favicon.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png"];
 const V = ICONS ? "?v=" + ICONS : "";
 const FIXED = V ? NAMED.map(name => HERE + name + V) : [];   // kept as saved, for good

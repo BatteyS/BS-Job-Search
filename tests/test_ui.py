@@ -963,7 +963,7 @@ def test_the_page_and_the_worker_are_served_with_their_types_and_a_policy(repo):
     assert f'const ICONS = "{v}";' in sw
     files = re.findall(r'"([^"]*)"', re.search(r"const FILES = \[(.*?)\]", sw).group(1))
     named = re.findall(r'"([^"]*)"', re.search(r"const NAMED = \[(.*?)\]", sw).group(1))
-    assert files == ["", "app.js", "style.css"]
+    assert files == ["", "app.js", "tokens.css", "style.css"]
     # Every icon file the page names, and its manifest: none left to the Mac alone.
     assert set(named) == {*icon.FILES, "manifest.webmanifest"}
     kinds = {"/": "text/html", ".js": "text/javascript", ".css": "text/css",
@@ -1082,3 +1082,18 @@ def test_the_phones_choices_default_to_profile_kept_and_documents_not():
     assert doc.match("/api/applications/Acme%20Energy/Project%20Engineer.pdf")
     assert doc.match("/api/applications/_Not%20employers%2FSent%20to%20a%20friend/Resume.pdf")
     assert not doc.match("/api/applications") and not doc.match("/api/applications/status/x/y")
+
+
+def test_the_page_follows_the_devices_light_or_dark_setting():
+    """tokens.css is dark unless the page opts in: data-theme="auto" picks the warm
+    off-white palette on a device set to light, here and on the demo landing page."""
+    ui = os.path.join(os.path.dirname(__file__), os.pardir, "ui")
+    with open(os.path.join(ui, "index.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    assert '<html lang="en" data-theme="auto">' in page
+    assert page.index('href="tokens.css"') < page.index('href="style.css"')
+    assert 'content="#faf6ef" media="(prefers-color-scheme: light)"' in page
+    with open(os.path.join(ui, "tokens.css"), encoding="utf-8") as fh:
+        assert ':root[data-theme="auto"]' in fh.read()
+    with open(os.path.join(ui, "build_demo.py"), encoding="utf-8") as fh:
+        assert '<html lang="en" data-theme="auto">' in fh.read().split('LANDING = """', 1)[1]

@@ -50,7 +50,7 @@ async function macFetch(input) {
   const answer = (body, type, headers = {}) =>
     new Response(body, { status: 200, headers: { "Content-Type": type, ...headers } });
   if (p === "/") return answer(mac.page, "text/html", { ETag: `"${mac.page.length}"` });
-  if (p === "/app.js" || p === "/style.css") return answer("code", "text/javascript", { ETag: '"1"' });
+  if (p === "/app.js" || p === "/tokens.css" || p === "/style.css") return answer("code", "text/javascript", { ETag: '"1"' });
   if (p === "/manifest.webmanifest") return answer(`{"drawing": "${mac.drawing}"}`, "application/manifest+json");
   if (p.endsWith(".png")) return answer(`${p.slice(1)} drawn as ${mac.drawing}`, "image/png");
   if (p === "/api/snapshot") return answer(JSON.stringify({ etag: "s1", answers: { "/api/digests": [] } }), "application/json");
