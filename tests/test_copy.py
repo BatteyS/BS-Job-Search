@@ -652,3 +652,200 @@ def test_the_page_carries_its_version_and_a_tag_for_the_phones_copy(clone, monke
     assert get({})[1]["etag"] == h["etag"]                 # the same page, the same tag: no reload on a phone
     commit(clone, "Mine", {"profile/profile.md": "# mine\n"})
     assert get({})[1]["etag"] != h["etag"]                 # a new version: the phone's copy reloads once
+
+
+# ------------------------------------------- a template that rewrote its history
+
+def rewrite_history(template, keep_root: bool = True) -> None:
+    """What stripping a trailer from every commit message does to the template: each commit
+    again, with the same tree and dates, under a new id, and the bare repository force-pushed.
+    The first commit is kept as it was, as the template's is (it has no trailer); with
+    keep_root=False it is rewritten too, so the two histories share nothing."""
+    new = {}
+    for sha in git(template.work, "rev-list", "--reverse", "main").split():
+        if keep_root and not new:
+            new[sha] = sha
+            continue
+        tree = git(template.work, "rev-parse", f"{sha}^{{tree}}")
+        message = git(template.work, "log", "-1", "--format=%B", sha).rstrip() + "\n\nrewritten"
+        parents = [arg for p in git(template.work, "rev-list", "--parents", "-1", sha).split()[1:]
+                   for arg in ("-p", new[p])]
+        new[sha] = git(template.work, "commit-tree", tree, *parents, "-m", message)
+    git(template.work, "reset", "-q", "--hard", new[git(template.work, "rev-parse", "HEAD")])
+    git(template.work, "push", "-q", "--force", str(template.bare), "main")
+
+
+def test_a_rewritten_template_is_seen_for_what_it_is_not_as_a_pile_of_updates(clone, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "pull", "-q")
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    t = core.check_copy()["template"]
+    assert t["rewritten"] and t["behind"] == 1 and t["mine"] == 0      # v1.2 only, not all of them
+    assert [n["subject"] for n in t["notes"]] == ["BS-Job-Search-v1.2"]
+    assert t["blocked"] == []                                          # nothing is in the way
+
+
+def test_an_ordinary_template_is_not_called_rewritten(clone, template):
+    write(clone, {"profile/profile.md": "mine\n"})
+    commit(clone, "My profile")
+    template.release("v1.1", {"README.md": "new\n"})
+    t = core.check_copy()["template"]
+    assert not t.get("rewritten") and t["behind"] == 1
+
+
+def test_a_clone_with_nothing_of_its_own_moves_onto_the_rewritten_history(clone, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "pull", "-q")
+    write(clone, {"content/contact.local.md": "phone\n"})              # ignored by .gitignore
+    old = head(clone)
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    r = core.update_copy()
+    assert r["ok"] and "rewritten its history" in r["message"]
+    assert head(clone) == head(template.work) and git(clone, "status", "--porcelain") == ""
+    assert (clone / "content/contact.local.md").read_text(encoding="utf-8") == "phone\n"
+    assert git(clone, "rev-parse", f"before-rewrite-{old[:7]}") == old   # the old history is kept
+    assert core.update_copy()["message"] == "Already up to date."
+
+
+def test_a_clone_already_at_the_rewritten_tip_is_moved_across_quietly(clone, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "pull", "-q")
+    rewrite_history(template)
+    r = core.update_copy()
+    assert r["ok"] and r["message"].startswith("Already up to date.") and head(clone) == head(template.work)
+
+
+def test_moving_onto_a_rewritten_history_stops_before_writing_over_an_edit(clone, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "pull", "-q")
+    write(clone, {"README.md": "my edit\n"})
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    before = head(clone)
+    with pytest.raises(core.Stop, match="would write over README.md"):
+        core.update_copy()
+    assert head(clone) == before and (clone / "README.md").read_text(encoding="utf-8") == "my edit\n"
+
+
+def test_a_copy_with_changes_of_its_own_is_told_the_one_command_and_left_alone(clone, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "pull", "-q")
+    give_a_name(clone)
+    commit(clone, "My profile", {"profile/profile.md": "mine\n"})
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    before = head(clone)
+    with pytest.raises(core.Stop) as stop:
+        core.update_copy()
+    assert "git fetch origin && git rebase origin/main" in str(stop.value)
+    assert head(clone) == before
+    # and the command it names does what it says: the user's commit on top of the new history
+    git(clone, "fetch", "origin")
+    git(clone, "rebase", "origin/main")
+    assert git(clone, "log", "--format=%s", "-2") == "My profile\nBS-Job-Search-v1.2"
+    assert core.update_copy()["message"] == "Already up to date."
+
+
+def test_a_backup_is_left_alone_and_told_the_command_including_the_push(backed_up, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(backed_up, "pull", "-q", "template", "main")
+    git(backed_up, "push", "-q", "origin", "main")
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    before = head(backed_up)
+    with pytest.raises(core.Stop) as stop:
+        core.update_copy()
+    assert f"git fetch template && git rebase template/main && git push --force-with-lease origin main" in str(stop.value)
+    assert head(backed_up) == before
+
+
+def test_a_rewrite_that_changed_the_first_commit_too_is_handled_the_same_way(clone, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "pull", "-q")
+    give_a_name(clone)
+    commit(clone, "My profile", {"profile/profile.md": "mine\n"})
+    rewrite_history(template, keep_root=False)           # the two histories share no commit now
+    template.release("v1.2", {"README.md": "two\n"})
+    with pytest.raises(core.Stop, match="git fetch origin && git rebase origin/main"):
+        core.update_copy()
+    git(clone, "fetch", "origin")
+    git(clone, "rebase", "origin/main")
+    assert (clone / "README.md").read_text(encoding="utf-8") == "two\n"
+    assert (clone / "profile/profile.md").read_text(encoding="utf-8") == "mine\n"
+    assert core.update_copy()["message"] == "Already up to date."
+
+
+def test_one_cherry_picked_commit_is_not_taken_for_a_rewrite(clone, template):
+    give_a_name(clone)
+    theirs = template.release("v1.1", {"README.md": "one\n"})
+    git(clone, "fetch", "-q", "origin")
+    git(clone, "cherry-pick", theirs)                       # the same change under another id, once
+    template.release("v1.2", {"CHANGES.md": "x\n"})
+    t = core.check_copy()["template"]
+    assert not t.get("rewritten") and t["behind"] == 1
+
+
+def test_a_copy_made_with_use_this_template_is_not_told_a_rebase_that_cannot_work(from_the_button, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})
+    template.release("v1.1", {"README.md": "one\n"})
+    core.link_template()
+    core.update_copy()                                       # joins the history: the first update
+    assert git(from_the_button, "log", "--max-parents=0", "--format=%s", "HEAD").count("Initial commit") == 1
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    t = core.check_copy()["template"]
+    assert t["rewritten"] and t["stops"]
+    before = head(from_the_button)
+    with pytest.raises(core.Stop) as stop:
+        core.update_copy()
+    assert "Use this template" in str(stop.value) and "Claude Code" in str(stop.value)
+    assert "git rebase" not in str(stop.value) and head(from_the_button) == before
+    # the command the old advice named does stop, which is why it is not offered
+    git(from_the_button, "fetch", "template")
+    r = subprocess.run(["git", "rebase", "template/main"], cwd=from_the_button, capture_output=True, text=True)
+    subprocess.run(["git", "rebase", "--abort"], cwd=from_the_button, capture_output=True)
+    assert r.returncode != 0
+
+
+def test_a_backup_is_reported_as_one_update_will_stop_at(backed_up, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})
+    template.release("v1.1", {"README.md": "one\n"})
+    git(backed_up, "pull", "-q", "template", "main")
+    git(backed_up, "push", "-q", "origin", "main")
+    rewrite_history(template)
+    t = core.check_copy()["template"]
+    assert t["rewritten"] and t["mine"] == 0 and t["stops"]
+
+
+def test_a_second_machine_is_told_what_to_run_after_the_first_moved_the_backup(backed_up, template, tmp_path, monkeypatch):
+    template.release("v1.05", {"CHANGES.md": "x\n"})
+    template.release("v1.1", {"README.md": "one\n"})
+    git(backed_up, "pull", "-q", "template", "main")
+    git(backed_up, "push", "-q", "origin", "main")
+    laptop = another_machine(tmp_path)
+    give_a_name(laptop)
+    git(laptop, "remote", "add", "template", str(template.bare))
+    rewrite_history(template)
+    template.release("v1.2", {"README.md": "two\n"})
+    with pytest.raises(core.Stop) as stop:                   # machine 1: stops, and mentions the others
+        core.update_copy()
+    assert "other machine" in str(stop.value).lower()
+    git(backed_up, "fetch", "template")
+    git(backed_up, "rebase", "template/main")
+    git(backed_up, "push", "-q", "--force-with-lease", "origin", "main")
+    point_at(monkeypatch, laptop)                            # machine 2
+    with pytest.raises(core.Stop) as stop:
+        core.update_copy()
+    assert "changed both" not in str(stop.value) and "git fetch origin && git rebase origin/main" in str(stop.value)
+    git(laptop, "fetch", "origin")
+    git(laptop, "rebase", "origin/main")                     # the command it names
+    assert head(laptop) == head(backed_up) and core.update_copy()["message"].startswith("Already up to date")
