@@ -958,6 +958,9 @@ class Idle:
 # write over work not committed here, or that conflicts with a change made here,
 # stops before anything changes (a merge that conflicts is aborted). Nothing is
 # pushed to a repository anyone can read.
+#
+# One exception, for a template that rewrote its history (same releases, new
+# commit ids): see _rewritten() and _follow_rewrite().
 
 TEMPLATE_URL = "https://github.com/BatteyS/BS-Job-Search.git"
 TEMPLATE_BRANCH = "main"
@@ -1366,11 +1369,11 @@ def version_text(v: dict | None = None) -> str:
     return " · ".join(parts) + (" · edited" if v["changed"] and parts else "")
 
 
-def _notes(rev: str, n: int = 20) -> list[dict]:
+def _notes(*revs: str, n: int = 20) -> list[dict]:
     """The template's release notes: each export's label, and what it says
     changed and why."""
     out = []
-    for rec in _ok("log", f"--max-count={n}", "--format=%s%x1f%b%x1e", rev).split("\x1e"):
+    for rec in _ok("log", f"--max-count={n}", "--format=%s%x1f%b%x1e", *revs).split("\x1e"):
         subject, _, body = rec.strip("\n").partition("\x1f")
         if subject.strip():
             out.append({"subject": subject.strip(), "body": body.strip()[:3000]})
@@ -1389,7 +1392,13 @@ def _template_status(remotes: dict, lay: dict, busy: set) -> dict:
         plan = _file_plan(ref)
         n = len(plan["take"]) + len(plan["remove"]) + len(plan["conflicts"])
         t.update(behind=n, unit="files", conflicts=plan["conflicts"],
-                 blocked=_plan_clash(plan, busy), notes=_notes(ref, 1) if n else [])
+                 blocked=_plan_clash(plan, busy), notes=_notes(ref, n=1) if n else [])
+    elif (again := _rewritten(ref)):
+        # The template's commits were renamed, not changed: count and show only what is new.
+        t.update(behind=again["new"], rewritten=True, mine=again["mine"],
+                 stops=bool(again["mine"] or again["joined"] or lay["own"]),
+                 notes=_notes("--right-only", "--cherry-pick", "--no-merges", f"HEAD...{ref}"),
+                 blocked=_clash_tree(ref, busy) if not (again["mine"] or again["joined"] or lay["own"]) else [])
     else:
         t.update(behind=_count(f"HEAD..{ref}"), notes=_notes(f"HEAD..{ref}"),
                  blocked=_clash(ref, busy))
@@ -1429,6 +1438,87 @@ def _clash(ref: str, busy: set) -> list[str]:
     added = _names(f"HEAD...{ref}", only="A")
     return sorted((set(_names(f"HEAD...{ref}")) & busy)
                   | {p for p in added if os.path.lexists(os.path.join(ROOT, p))})
+
+
+# ------------------------------------------ a template that rewrote its history
+
+REWRITTEN = ("The template rewrote its history (the same releases, with the same files and dates, "
+             "under new commit ids), so this copy cannot follow it by merging. ")
+
+
+def _rewritten(ref: str) -> dict | None:
+    """Whether the template's history at `ref` was rewritten under this copy. git's --cherry-mark
+    says "=" for a commit here that is also there as the same change under another id, but one
+    such commit is also what a cherry-pick, or a revert re-applied, looks like. So it takes two or
+    more, and that they are at least half of the shorter side's own commits since the two last
+    shared a commit (all of its commits when they share none): a rewrite renames nearly every
+    commit, a cherry-pick one. Then {"same": n, "mine": commits here the template has not got,
+    "new": commits there this copy has not got, "joined": this copy has a first commit the
+    template's history does not hold, as one made with Use this template has}; else None."""
+    rows = [(line[:1], line[1:]) for line in
+            _ok("rev-list", "--left-right", "--cherry-mark", "--no-merges", f"HEAD...{ref}").splitlines()]
+    marks = [m for m, _ in rows]
+    same = marks.count("=") // 2
+    if same < 2:
+        return None
+    base = _git("merge-base", "HEAD", ref)
+    since = f"{base.stdout.strip()}.." if base.returncode == 0 and base.stdout.strip() else ""
+    shorter = min(_count("--no-merges", f"{since}HEAD"), _count("--no-merges", f"{since}{ref}"))
+    if same * 2 < shorter:
+        return None
+    mine = {sha for m, sha in rows if m == "<"}
+    roots = set(_ok("rev-list", "--max-parents=0", "HEAD").split())
+    return {"same": same, "mine": marks.count("<"), "new": marks.count(">"),
+            "joined": bool(mine & roots)}
+
+
+def _clash_tree(ref: str, busy: set) -> list[str]:
+    """Like _clash, for moving this branch straight onto `ref`: the files that differ between the
+    two commits and hold work not committed here, or are new there and already on disk."""
+    return sorted((set(_names("HEAD", ref)) & busy)
+                  | {p for p in _names("HEAD", ref, only="A")
+                     if os.path.lexists(os.path.join(ROOT, p))})
+
+
+def _follow_rewrite(ref: str, info: dict, lay: dict, branch: str) -> tuple[int, str]:
+    """Bring in a template whose history was rewritten: (updates brought in, what to add to the
+    message). A copy with nothing of its own on top of the template is moved onto the new history
+    (git checkout -B, which stops rather than write over work not committed here); every commit
+    it had is also in the new history, and the old tip is kept as a branch. A copy with changes of
+    its own, or a backup that would have to be pushed over, is left alone, with the one command to
+    run: moving the user's own commits, or forcing a push, is theirs to choose."""
+    remote = lay["template"]
+    if info["joined"]:
+        raise Stop(f"{REWRITTEN}This copy was made with GitHub's Use this template, so its first "
+                   "commit is its own and the template's history never held it; git cannot carry "
+                   "that across by itself, so the page will not move it. Nothing was changed. To "
+                   "settle it, open Claude Code in this folder and ask it to bring this copy onto "
+                   f"{remote}/{TEMPLATE_BRANCH}, keeping your own files and commits.")
+    if info["mine"] or lay["own"]:
+        mine = f"{_plural(info['mine'], 'change')} of its own" if info["mine"] else "a backup of its own"
+        steps = f"git fetch {remote} && git rebase {remote}/{TEMPLATE_BRANCH}"
+        if lay["own"]:
+            steps += f" && git push --force-with-lease {lay['own']} {branch}"
+        raise Stop(f"{REWRITTEN}This copy has {mine}, so the page will not move it. Nothing was "
+                   "changed. To bring it across and keep your own work, run this in this folder "
+                   f"(or ask Claude Code to): {steps}. If the rebase stops, git rebase --abort "
+                   "puts everything back." + (" Any other machine with this copy needs the same "
+                   f"commands once this one is done (git fetch {lay['own']} && git rebase {lay['own']}/{branch}, "
+                   "run there)." if lay["own"] else ""))
+    clash = _clash_tree(ref, {p for _, p in _changes()})
+    if clash:
+        raise Stop(f"Moving to the template's rewritten history would write over {_files(clash)}, "
+                   f"which {'has' if len(clash) == 1 else 'have'} changes on this machine that are "
+                   "not committed. Commit those changes or undo them first, then update again.")
+    old = _rev("HEAD")
+    keep = f"before-rewrite-{old[:7]}"
+    _ok("branch", "-f", keep, old)
+    r = _git("checkout", "-q", "-B", branch, ref, timeout=120)
+    if r.returncode != 0:
+        raise Stop(f"git stopped moving to the template's rewritten history: {_said(r)}")
+    return info["new"], (f" The template had rewritten its history, so this copy moved onto the new "
+                         f"one; nothing of yours changed, and the old history is kept as the "
+                         f"branch {keep}.")
 
 
 # -------------------------------------------- a copy with no shared history
@@ -1725,16 +1815,26 @@ def update_copy(runs=None) -> dict:
         lay = _layout(remotes)               # whether the histories are shared, now it is known
         done, ok, note = [], True, ""
         if lay["own"] and _rev(f"refs/remotes/{lay['own']}/{branch}"):
+            if _rewritten(f"refs/remotes/{lay['own']}/{branch}"):
+                raise Stop("Your backup holds the template's rewritten history: another machine "
+                           "with this copy moved it there. To bring this machine across, run this "
+                           f"in this folder (or ask Claude Code to): git fetch {lay['own']} && "
+                           f"git rebase {lay['own']}/{branch}. If the rebase stops, git rebase "
+                           "--abort puts everything back.")
             n = _integrate(f"refs/remotes/{lay['own']}/{branch}",
                            "Bring in what another machine backed up", "your backup")
             if n:
                 done.append(f"{_plural(n, 'change')} from your backup")
         tref = _tref(lay["template"])
         label = _label(tref) or f"its commit {_rev(tref)[:7]}"
+        rewrote = ""
         try:
             if lay["layout"] == "unrelated":
                 n = _take_template(tref, label)
                 what = _plural(n, "file")
+            elif (info := _rewritten(tref)):
+                n, rewrote = _follow_rewrite(tref, info, lay, branch)
+                what = _plural(n, "update")
             else:
                 n = _integrate(tref, f"Update from the template to {label}", "the template")
                 what = _plural(n, "update")
@@ -1745,7 +1845,7 @@ def update_copy(runs=None) -> dict:
         if n:
             done.append(f"{what} from the template")
         message = ("Brought in " + " and ".join(done) + "." if done
-                   else "Already up to date.") + note
+                   else "Already up to date.") + rewrote + note
         if ok and lay["own"] and _count("HEAD", "--not", f"--remotes={lay['own']}"):
             why = _push(lay["own"], branch)
             ok = why is None

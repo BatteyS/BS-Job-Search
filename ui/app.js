@@ -1341,6 +1341,7 @@ function updateRow(s) {
   const go = el("button", { class: "action primary", disabled: s.branch ? null : "", onclick: () => copyAct(go, "/api/copy/update", "POST") }, "Update");
   const row = el("div", { class: "copy-row" }, el("span", { class: "chip warn" }, "update"), " " + cap(what.join(", and ")) + ". ", go);
   const blocked = [...new Set([...(b.blocked || []), ...(t.blocked || [])])];
+  if (t.rewritten) row.append(el("div", { class: "muted small" }, "The template rewrote its history: the same releases and files under new commit ids. " + (t.stops ? "This copy has changes or a backup of its own, so Update will stop, changing nothing, and say what to do." : "Update moves this copy onto it. Your own files are not touched, and the old history is kept as a branch.")));
   if (blocked.length) row.append(el("div", { class: "fix" }, "It will stop, changing nothing, until these are committed or undone: they have changes on this machine it would write over."), fileList(blocked));
   if (t.conflicts && t.conflicts.length) row.append(el("div", { class: "fix" }, "It will stop, changing nothing, at these: they were changed in this copy, and the template has changed them since."), fileList(t.conflicts));
   if (t.notes && t.notes.length) row.append(el("details", { class: "notes" }, el("summary", {}, "What's new"),
