@@ -2,6 +2,37 @@
 
 # BS-Job-Search
 
+> **Notice, December 2026: the history of this repository was rewritten.**
+> Nothing in the template changed: the releases (v1.0 to v1.95 and later), their files and their dates are the same. Only the commit ids changed, because a line naming the AI tool that helped write some commits was removed from their messages. (Seven signed commits also lost their "Verified" badge, which a rewrite cannot keep.)
+>
+> **A copy on v1.98 or later handles this itself:** the next time it updates, Update moves it across, or names the exact
+> commands for your kind of copy. The steps below are for copies older than v1.98.
+>
+> If you made your copy before this notice, the page's **Update** will list every release again as an update and then stop, saying the update "would write over" many files. Nothing is wrong with your files; git just cannot tell that your copy's history and the new one are the same. To fix it, open a terminal in your Job Search folder (`~/job-search` unless you chose another) and run the commands for your kind of copy. Your profile, resumes and notes are kept: they are replayed on top of the new history.
+>
+> **A copy you cloned from this repository** (the default):
+>
+> ```
+> git fetch origin
+> git rebase origin/main
+> ```
+>
+> **A copy backed up to a repository of your own** (the template is the remote called `template`):
+>
+> ```
+> git fetch template
+> git rebase template/main
+> git push --force-with-lease origin main
+> ```
+> (The last line replaces your own private backup with the rebased history. It is yours alone, and `--force-with-lease` refuses if something else changed it.)
+>
+> **A copy made with GitHub's "Use this template"** (its first commit is your own, not the template's): don't run the
+> commands above, because the rebase stops on that first commit. Open Claude Code in your Job Search folder and ask it
+> to bring the copy onto the template's `main`, keeping your own files and commits.
+>
+> Then close the page and open it again. If git says "cannot rebase: You have unstaged changes", you have work not yet saved: run `git stash`, then the commands above, then `git stash pop`. `git rebase --abort` undoes a rebase that stops. Files git does not track (`content/contact.local.md`, the `data` folder, API keys) are never touched.
+> If a rebase stops on a conflict, open Claude Code in the folder and ask it to finish the rebase onto `origin/main` (or `template/main`), keeping your changes; or run `git rebase --abort` and open an issue.
+
 A job scan that ranks postings against your own written profile, a resume builder that
 selects from one file of your facts, and a cover-letter writer and interview prep sheet
 that cite a source for every claim. All of it runs from
