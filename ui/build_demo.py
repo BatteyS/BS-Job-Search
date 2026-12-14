@@ -216,9 +216,9 @@ a:hover { color: var(--accent-hover); }
 .card b { font-size: 18px; letter-spacing: -.01em; }
 .card span { display: block; margin-top: 4px; color: var(--muted); font-size: 15px; }
 .button { display: inline-flex; align-items: center; min-height: 46px; padding: 0 22px;
-  border-radius: 999px; background: var(--accent); color: var(--on-accent); font-weight: 600;
+  border-radius: 999px; background: var(--accent-fill); color: var(--on-accent); font-weight: 600;
   text-decoration: none; }
-.button:hover { background: var(--accent-hover); color: var(--on-accent); }
+.button:hover { background: var(--accent-fill-hover); color: var(--on-accent); }
 </style>
 </head>
 <body>

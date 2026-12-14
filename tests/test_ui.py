@@ -1092,7 +1092,7 @@ def test_the_page_follows_the_devices_light_or_dark_setting():
         page = fh.read()
     assert '<html lang="en" data-theme="auto">' in page
     assert page.index('href="tokens.css"') < page.index('href="style.css"')
-    assert 'content="#faf6ef" media="(prefers-color-scheme: light)"' in page
+    assert 'content="#f9eee2" media="(prefers-color-scheme: light)"' in page
     with open(os.path.join(ui, "tokens.css"), encoding="utf-8") as fh:
         assert ':root[data-theme="auto"]' in fh.read()
     with open(os.path.join(ui, "build_demo.py"), encoding="utf-8") as fh:
