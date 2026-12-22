@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -23,6 +24,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fetch_posting import out_allowed  # noqa: E402
 
 TIMEOUT = 8
 WORKERS = 8
@@ -246,6 +250,10 @@ def main() -> int:
     ap.add_argument("-o", "--out", default="sources/companies.yaml")
     ap.add_argument("--denylist", default="sources/known_bad.txt")
     args = ap.parse_args()
+    # The command runs without asking (.claude/settings.json), so it must not be
+    # able to write over code or settings.
+    if not out_allowed(args.out, ("sources", "data")):
+        raise SystemExit(f"--out must be a file under sources/ or data/, not {args.out}")
 
     global DENY
     DENY = load_denylist(args.denylist)

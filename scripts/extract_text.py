@@ -1,7 +1,10 @@
 """Pull the text out of a resume file, for /setup to transcribe into master.md.
 
     python scripts/extract_text.py ~/Downloads/resume.pdf
-    python scripts/extract_text.py resume.docx --out resume.txt
+    python scripts/extract_text.py resume.docx --out data/resume.txt
+
+--out writes only under Applications/ or data/: the command runs without asking
+(.claude/settings.json), so it must not be able to write over anything else.
 
 A .docx needs nothing extra: it is a zip of XML, read with the standard library,
 and bulleted paragraphs keep a leading "- ". A PDF needs the pypdf package,
@@ -22,6 +25,9 @@ import sys
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fetch_posting import OUT_FOLDERS, out_allowed  # noqa: E402
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
@@ -108,6 +114,9 @@ def main() -> int:
     ap.add_argument("path", help="the resume: .docx, .pdf, .txt, or .md")
     ap.add_argument("--out", help="write the text here instead of printing it")
     args = ap.parse_args()
+    if args.out and not out_allowed(args.out):
+        raise SystemExit(f"--out must be a file under {' or '.join(OUT_FOLDERS)}/, "
+                         f"not {args.out}")
     if not os.path.exists(args.path):
         raise SystemExit(f"No such file: {args.path}")
     text = extract(args.path).strip() + "\n"

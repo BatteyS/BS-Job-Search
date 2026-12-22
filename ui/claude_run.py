@@ -13,6 +13,11 @@ always shows its exact text first, whatever the prompt said. A turn that ends
 with a question in plain text leaves the run idle, and the page's reply box sends
 the answer into the same session.
 
+A run reads postings, which anyone can write, so it also gets `ask` rules of its
+own for the project's code, instructions and settings (CODE_FOLDERS, CODE_FILES).
+They are passed to the session here rather than written in .claude/settings.json,
+where they would also prompt every session that is developing this project.
+
 Each run gets the model and effort router.py picks for it, and passes the plan
 usage every request reports on to usage.py, with the run's own tokens and cost.
 
@@ -28,6 +33,7 @@ import glob
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import sys
@@ -48,6 +54,32 @@ INDEX = os.path.join(ROOT, "data", "ui-runs.json")
 # the card looks (the exact text, and no "always allow").
 GROUND_TRUTH = ("profile/profile.md", "content/master.md", "content/story.md")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+# What a run must not change without asking: the code the pre-approved commands
+# run, what Claude Code and the page load, the tests, the installers, the two
+# LaTeX templates, what git ignores, and what `uv run` installs from. An
+# instruction hidden in a posting must not get past a card here. No skill writes
+# any of these.
+CODE_FOLDERS = ("scripts", "ui", "tests", ".claude", ".venv", ".github", ".vscode")
+CODE_FILES = ("CLAUDE.md", "CLAUDE.local.md", "install.sh", "install.ps1", "start.command",
+              "start.cmd", "pyproject.toml", "uv.lock", "uv.toml", ".python-version",
+              ".gitignore", ".mcp.json", "conftest.py", "Resume/LaTeX/template.tex",
+              "Resume/LaTeX/letter.tex")
+
+# The tools that run a command line. A card for one is judged by what it says.
+SHELL_TOOLS = ("Bash", "PowerShell", "Monitor")
+# The start of a command that runs one of the project's scripts.
+RUNS_SCRIPT = re.compile(r"(?:uv run (?:--extra \w+ )?|\.venv/bin/)?(?:python3?|py) "
+                         r"(scripts/\w+\.py)(?=[\s;&|]|$)")
+
+
+def guard_settings() -> str:
+    """The settings a run adds to the project's own, as the JSON Claude Code
+    takes. Its rules merge with every other settings file, and an `ask` rule
+    prompts even where another file or the permission mode would allow. An Edit
+    rule covers Write too."""
+    paths = [f"{folder}/**" for folder in CODE_FOLDERS] + list(CODE_FILES)
+    return json.dumps({"permissions": {"ask": [f"Edit({p})" for p in paths]}})
 
 # What to do when the SDK is missing. Only a Python without uv can lack it.
 SDK_MISSING = ("the Agent SDK is not installed: start the page with uv run ui/server.py, "
@@ -258,7 +290,7 @@ def rel_to_root(path, resolve: bool = False) -> str:
 
 def tool_summary(name: str, input_data: dict) -> str:
     """One line that says what a tool call is, for the collapsed row."""
-    if name == "Bash":
+    if name in ("Bash", "PowerShell", "Monitor"):
         return str(input_data.get("command", ""))[:200]
     if name in EDIT_TOOLS + ("Read",):
         return rel_to_root(input_data.get("file_path", ""))
@@ -318,14 +350,62 @@ def events_from(msg) -> list[dict]:
 
 # -------------------------------------------------------------------- cards
 
-def is_ground_truth(tool_name: str, input_data: dict) -> bool:
+def _edited(tool_name: str, input_data: dict) -> str:
+    """The file an edit would change, from the project root, links resolved; ""
+    for any other tool."""
     if tool_name not in EDIT_TOOLS:
-        return False
-    path = str(input_data.get("file_path") or "")
-    if not path:
-        return False
-    rel = rel_to_root(path, resolve=True)
-    return rel in GROUND_TRUTH
+        return ""
+    path = str(input_data.get("file_path") or input_data.get("notebook_path") or "")
+    return rel_to_root(path, resolve=True) if path else ""
+
+
+def is_ground_truth(tool_name: str, input_data: dict) -> bool:
+    return _edited(tool_name, input_data) in GROUND_TRUTH
+
+
+def _guarded(rel: str, folder_alone: bool = False) -> bool:
+    """True if `rel`, a path from the project root, is in CODE_FOLDERS or
+    CODE_FILES, or is such a folder itself when `folder_alone`. A bare file name
+    there counts at any depth, as its ask rule does. Case is ignored, since a
+    Mac's and a Windows disk ignore it too."""
+    rel = rel.lower()
+    top = rel.split("/")[0]
+    return (top in CODE_FOLDERS and (folder_alone or "/" in rel)
+            or rel in {f.lower() for f in CODE_FILES}
+            or rel.rsplit("/", 1)[-1] in {f.lower() for f in CODE_FILES if "/" not in f})
+
+
+def names_code(command: str) -> bool:
+    """True if a word of `command` names a guarded file or folder, with quotes
+    and backslashes taken out, and backslashes read as Windows reads them too.
+    It does not follow what a command does, only what it says."""
+    plain = command.replace('"', "").replace("'", "")
+    root = ROOT.replace(os.sep, "/").lower() + "/"
+    for text in (plain.replace("\\", ""), plain.replace("\\", "/")):
+        for word in re.split(r"[\s;&|<>`$(){}=,:]+", text):
+            if word.startswith("-") and not word.startswith("--"):
+                word = word[2:]                      # an option's value, as in -tscripts
+            if not word:
+                continue
+            word = posixpath.normpath(word)
+            if word.lower().startswith(root):
+                word = word[len(root):]
+            if _guarded(word, folder_alone=True):
+                return True
+    return False
+
+
+def is_code(tool_name: str, input_data: dict) -> bool:
+    """True for an edit to one of the files guard_settings() asks about, or a
+    command that names one. Running an existing script does not count; the
+    rest of the line does."""
+    if tool_name not in SHELL_TOOLS:
+        return _guarded(_edited(tool_name, input_data))
+    command = str(input_data.get("command") or "").strip()
+    run = RUNS_SCRIPT.match(command)
+    if run and os.path.isfile(os.path.join(ROOT, run.group(1))):
+        command = command[run.end():]
+    return names_code(command)
 
 
 def make_card(tool_name: str, input_data: dict, suggestions: list | None = None) -> dict:
@@ -338,12 +418,15 @@ def make_card(tool_name: str, input_data: dict, suggestions: list | None = None)
     card["card_kind"] = "permission"
     card["input"] = input_data
     card["summary"] = tool_summary(tool_name, input_data)
-    card["guard"] = is_ground_truth(tool_name, input_data)
+    card["code"] = is_code(tool_name, input_data)
+    card["guard"] = card["code"] or is_ground_truth(tool_name, input_data)
     if tool_name in EDIT_TOOLS:
         card["file"] = rel_to_root(input_data.get("file_path", ""))
     # Only a rule the page may write back (to .claude/settings.local.json)
-    # is offered as "always"; a guarded file never is.
-    card["can_always"] = (not card["guard"]) and any(
+    # is offered as "always". A guarded file never is, and neither is a command:
+    # even the exact same one can do something else later, once a file it runs or
+    # reads has changed. The skills' own commands are in .claude/settings.json.
+    card["can_always"] = not card["guard"] and tool_name not in SHELL_TOOLS and any(
         getattr(s, "destination", None) == "localSettings" for s in (suggestions or []))
     return card
 
@@ -556,6 +639,7 @@ class ClaudeRun:
         model = self.route.get("model")
         options = ClaudeAgentOptions(cwd=ROOT, cli_path=self.cli_path, permission_mode="default",
                                      can_use_tool=self._can_use_tool, env=child_env(),
+                                     settings=guard_settings(),
                                      resume=self.resume, model=model,
                                      effort=self.route.get("effort"),
                                      # Overload only: rate limits never switch models.

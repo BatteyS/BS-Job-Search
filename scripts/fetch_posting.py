@@ -25,11 +25,14 @@ the fallback, not the plan.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import socket
 import sys
+import threading
+import time
 from datetime import datetime
 from html import unescape
 from pathlib import Path
@@ -50,12 +53,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_FOLDERS = ("Applications", "data")
 
 
-def out_allowed(path: str) -> bool:
-    """True if `path`, once ".." and links are resolved, is inside OUT_FOLDERS."""
+def out_allowed(path: str, folders: tuple[str, ...] = OUT_FOLDERS,
+                folder_itself: bool = False) -> bool:
+    """True if `path`, once ".." and links are resolved, is inside `folders`,
+    or is one of them when `folder_itself`."""
     target = os.path.normcase(os.path.realpath(path))
-    for folder in OUT_FOLDERS:
+    for folder in folders:
         base = os.path.normcase(os.path.realpath(os.path.join(ROOT, folder)))
-        if target != base and target.startswith(base + os.sep):
+        if target.startswith(base + os.sep) or (folder_itself and target == base):
             return True
     return False
 
@@ -169,28 +174,136 @@ def from_linkedin(html: str) -> str:
 
 
 MAX_REDIRECTS = 10
+# The posting's server chooses how much it sends and how slowly. Both caps are
+# far beyond any real posting page: bytes after gzip is undone, and seconds for
+# the whole fetch, redirects included.
+MAX_BYTES = 5 * 1024 * 1024
+MAX_SECONDS = 60
+
+
+class Refused(Exception):
+    """A fetch given up on, with why in the words the user is shown."""
+
+
+# IPv6 addresses that stand for an IPv4 one through a translator (RFC 6052).
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def public_ip(text: str) -> bool:
+    """True for an address out on the internet: not loopback, private,
+    link-local, carrier-grade NAT (100.64/10), multicast, reserved or
+    unspecified. An IPv6 address that carries an IPv4 one is judged by that."""
+    ip = ipaddress.ip_address(text.split("%")[0])
+    if ip.version == 6:
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if inner is None and ip in NAT64:
+            inner = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        ip = inner or ip
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved
+                                 or getattr(ip, "is_site_local", False))
+
+
+def public_addresses(host: str, port: int) -> list:
+    """What `host` resolves to, as getaddrinfo() gives it, or [] if it does not
+    resolve or any one of its addresses is not public."""
+    try:
+        found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        if all(public_ip(info[4][0]) for info in found):
+            return found
+    except (ValueError, OSError):
+        pass
+    return []
 
 
 def public_web_address(url: str) -> bool:
     """True if `url` is http(s) and its host resolves only to public addresses.
-    A redirect to a loopback, private or link-local address (the local page, a
-    router, a cloud metadata service) would be saved as posting text."""
-    import ipaddress
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        return False
+    Anything else (the local page, a router, a cloud metadata service) would be
+    saved as posting text."""
     try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return False
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        found = {ai[4][0] for ai in socket.getaddrinfo(parts.hostname, port,
-                                                       type=socket.SOCK_STREAM)}
-        for text in found:
-            ip = ipaddress.ip_address(text.split("%")[0])
-            ip = getattr(ip, "ipv4_mapped", None) or ip
-            if not ip.is_global:
-                return False
-    except (ValueError, OSError):       # a bad port, or a host that does not resolve
+    except ValueError:                  # a bad port or a bad address
         return False
-    return bool(found)
+    return bool(public_addresses(parts.hostname, port))
+
+
+def connect_public(host: str, port: int, timeout=None, source_address=None,
+                   options=()) -> socket.socket:
+    """A socket connected to `host`, only if every address it resolves to now is
+    public. It connects to an address it has just checked, never to the name,
+    so a name cannot answer differently between the check and the connection."""
+    found = public_addresses(host, port)
+    if not found:
+        raise OSError(f"{host} is not a public web address")
+    for i, (family, kind, proto, _, address) in enumerate(found):
+        sock = socket.socket(family, kind, proto)
+        try:
+            for option in options or ():
+                sock.setsockopt(*option)
+            if timeout is None or isinstance(timeout, (int, float)):
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(address)
+            return sock
+        except OSError:
+            sock.close()
+            if i == len(found) - 1:
+                raise
+
+
+def public_session():
+    """A requests session whose direct connections go through connect_public().
+    TLS still checks the certificate against the host's name. Through a proxy
+    the user has set, the proxy resolves the name, so there only the check
+    before each request holds."""
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    def _new_conn(self):
+        host = getattr(self, "_dns_host", self.host).strip("[]")
+        return connect_public(host, self.port, self.timeout, self.source_address,
+                              self.socket_options)
+
+    class Plain(HTTPConnectionPool):
+        ConnectionCls = type("PublicHTTP", (HTTPConnection,), {"_new_conn": _new_conn})
+
+    class Secure(HTTPSConnectionPool):
+        ConnectionCls = type("PublicHTTPS", (HTTPSConnection,), {"_new_conn": _new_conn})
+
+    class PublicAdapter(requests.adapters.HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            super().init_poolmanager(*args, **kwargs)
+            self.poolmanager.pool_classes_by_scheme = {"http": Plain, "https": Secure}
+
+    session = requests.Session()
+    for scheme in ("http://", "https://"):
+        session.mount(scheme, PublicAdapter())
+    return session
+
+
+def drop_redirect_body(r, **kwargs):
+    """A response hook. requests reads a redirect's whole body before it says
+    where to go next, whatever `stream` says; nothing here wants it."""
+    if r.is_redirect:
+        r._content, r._content_consumed = b"", True
+        getattr(r.raw, "close", lambda: None)()
+
+
+def read_body(r, deadline: float) -> None:
+    """Read a streamed response into r.content, stopping at the caps."""
+    body = bytearray()
+    for chunk in r.iter_content(16 * 1024):     # decoded bytes
+        body += chunk
+        if len(body) > MAX_BYTES:
+            r.close()
+            raise Refused(f"the page is over {MAX_BYTES // (1024 * 1024)} MB")
+        if time.monotonic() > deadline:
+            r.close()
+            raise Refused("the page took too long to arrive")
+    r._content, r._content_consumed = bytes(body), True
 
 
 def page_text(r) -> str:
@@ -201,6 +314,44 @@ def page_text(r) -> str:
     return r.text
 
 
+def get_page(url: str, timeout: int, deadline: float):
+    """The last response for `url`, redirects followed and its body read, or
+    the (text, meta, status) that fetch_description() gives back for a failure."""
+    from urllib3.exceptions import HTTPError
+
+    # One session for the whole fetch, so a cookie set by one hop reaches the next
+    # (as it did when requests followed redirects itself). It never follows a
+    # redirect: each hop is checked below. Its headers are only these two, so
+    # nothing like Authorization can travel to another host; a cookie is sent
+    # only to the host that set it.
+    session = public_session()
+    session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en"})
+    session.hooks["response"].append(drop_redirect_body)
+    try:
+        hop = normalize_url(url)
+        for _ in range(MAX_REDIRECTS + 1):
+            # The posting chose this address, and a listing may send us anywhere:
+            # only a public web address is asked for, the first one included.
+            if not public_web_address(hop):
+                return "", {"final_url": hop, "refused": True,
+                            "why": "not a public web address"}, "error"
+            r = session.get(hop, timeout=timeout, allow_redirects=False, stream=True)
+            if not r.is_redirect:
+                break
+            hop = urljoin(hop, r.headers["location"])
+        else:
+            return "", {"final_url": hop}, "error"      # too many redirects
+        if r.status_code in (404, 410):
+            r.close()                                   # gone: its page says nothing more
+            return "", {"final_url": r.url}, "dead"
+        read_body(r, deadline)
+    except Refused as exc:
+        return "", {"final_url": hop, "why": str(exc)}, "error"
+    except (requests.RequestException, HTTPError, OSError, ValueError):
+        return "", {}, "error"              # ValueError: an address that cannot be read
+    return r
+
+
 def fetch_description(url: str, timeout: int = 30,
                       min_chars: int = 1200) -> tuple[str, dict, str]:
     """Pull one posting's text. Returns (text, meta, status).
@@ -209,37 +360,35 @@ def fetch_description(url: str, timeout: int = 30,
         ok     usable description
         short  fetched but too thin to judge from -- JS-rendered, usually
         dead   closed, expired, or gone
-        error  network or HTTP failure
+        error  network or HTTP failure, or a fetch given up on: meta["why"] says
+               why (not a public web address, which also sets meta["refused"],
+               or a page over MAX_BYTES or slower than MAX_SECONDS)
 
     Shared by the CLI below and by fetch_jobs.py, so the scan and the tailor
     step agree on what a posting says and on when one is dead. Two copies would
     drift, and the scan would keep listings the tailor step already knew were
     404.
     """
-    hop = normalize_url(url)
-    # One session for the whole fetch, so a cookie set by one hop reaches the next
-    # (as it did when requests followed redirects itself). It never follows a
-    # redirect: each hop is checked below. Its headers are only these two, so
-    # nothing like Authorization can travel to another host; a cookie is sent
-    # only to the host that set it.
-    session = requests.Session()
-    session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en"})
-    try:
-        for _ in range(MAX_REDIRECTS + 1):
-            r = session.get(hop, timeout=timeout, allow_redirects=False)
-            if not r.is_redirect:
-                break
-            # A listing may send us anywhere; only a public web address is followed.
-            hop = urljoin(hop, r.headers["location"])
-            if not public_web_address(hop):
-                return "", {"final_url": hop}, "error"
-        else:
-            return "", {"final_url": hop}, "error"      # too many redirects
-    except requests.RequestException:
-        return "", {}, "error"
+    # On a thread of its own, so that no name lookup, proxy or trickle of
+    # headers can hold the caller past the time limit.
+    done: list = []
 
-    if r.status_code in (404, 410):
-        return "", {"final_url": r.url}, "dead"
+    def work() -> None:
+        try:
+            done.append(get_page(url, timeout, time.monotonic() + MAX_SECONDS))
+        except BaseException as exc:            # raised again on the caller's thread
+            done.append(exc)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(MAX_SECONDS)
+    r = done[0] if done else ("", {"final_url": url, "why": "the page took too long to arrive"},
+                              "error")
+    if isinstance(r, BaseException):
+        raise r
+    if isinstance(r, tuple):
+        return r
+
     if not r.ok:
         return "", {"final_url": r.url}, "error"
     return describe(page_text(r), r.url, min_chars)
@@ -312,7 +461,8 @@ def main() -> int:
         print(f"DEAD  closed, expired, or gone  {where}", file=sys.stderr)
         return 3
     if status == "error":
-        print(f"FETCH FAILED  {where}", file=sys.stderr)
+        why = f"  ({meta['why']})" if meta.get("why") else ""
+        print(f"FETCH FAILED  {where}{why}", file=sys.stderr)
         return 4
 
     print(f"final url : {where}")

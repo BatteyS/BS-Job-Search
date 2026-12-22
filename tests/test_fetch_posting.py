@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
+import ipaddress
+import socket
+import threading
+import time
 from http.client import HTTPMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
 import requests
+import urllib3
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 from requests.utils import get_encoding_from_headers
@@ -27,11 +34,32 @@ class Page:
         self.html, self.url = html, url
 
 
+PUBLIC = "93.184.216.34"
+
+
+def dns(monkeypatch, resolves: dict):
+    """A DNS that answers from `resolves` (host -> address, or a list of them).
+    An address answers as itself; any other name gets a public address."""
+    def getaddrinfo(host, port, *args, **kw):
+        found = resolves.get(host)
+        if found is None:
+            try:
+                ipaddress.ip_address(host)
+                found = host
+            except ValueError:
+                found = PUBLIC
+        return [(socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 (a, port, 0, 0) if ":" in a else (a, port))
+                for a in ([found] if isinstance(found, str) else found)]
+    monkeypatch.setattr(fetch_posting.socket, "getaddrinfo", getaddrinfo)
+
+
 def network(monkeypatch, handler):
     """Stand in for the wire under a real requests.Session, so cookies, redirects
     and headers behave as they do for real. handler(request) returns
     (status, headers, body bytes); the urls and cookies asked are recorded."""
     asked = []
+    dns(monkeypatch, {})
 
     def send(self, request, **kw):
         asked.append(SimpleNamespace(url=request.url, cookie=request.headers.get("Cookie"),
@@ -41,6 +69,7 @@ def network(monkeypatch, handler):
         r.status_code, r.url, r.request = status, request.url, request
         r.headers, r._content = CaseInsensitiveDict(headers), body
         r.encoding = get_encoding_from_headers(r.headers)
+        r._content_consumed = True
         msg = HTTPMessage()
         for cookie in r.headers.get("set-cookie", "").split("\n"):
             if cookie:
@@ -136,11 +165,8 @@ def redirecting(monkeypatch, hops: dict, resolves: dict, cookies: dict | None = 
         if isinstance(nxt, Page):
             return 200, headers, nxt.html.encode("utf-8")
         return 302, {**headers, "location": nxt}, b""
-
-    def getaddrinfo(host, port, **kw):
-        return [(2, 1, 6, "", (resolves.get(host, host), port))]
     asked = network(monkeypatch, handler)
-    monkeypatch.setattr(fetch_posting.socket, "getaddrinfo", getaddrinfo)
+    dns(monkeypatch, resolves)
     return asked
 
 
@@ -225,3 +251,292 @@ def test_out_only_writes_under_applications_or_data(tmp_path, monkeypatch):
     run(str(tmp_path / "data" / "posting.txt"))
     assert (tmp_path / "Applications" / "Acme" / "Role - posting.txt").is_file()
     assert (tmp_path / "data" / "posting.txt").is_file()
+
+
+# ---------------------------------------------------------------- the first address
+
+@pytest.mark.parametrize("address", [
+    "127.0.0.1", "0.0.0.0", "10.0.0.5", "172.16.3.4", "192.168.1.20",
+    "169.254.169.254", "100.64.0.1", "100.127.255.254", "224.0.0.1", "255.255.255.255",
+    "::1", "::", "fe80::1", "fd00::1", "fec0::1", "ff02::1",
+    "::ffff:127.0.0.1", "::ffff:192.168.1.20", "::ffff:100.64.0.1",
+    "64:ff9b::7f00:1", "64:ff9b::a00:5", "2002:7f00:1::", "2002:c0a8:114::",
+])
+def test_the_first_address_must_be_public(monkeypatch, address):
+    asked = network(monkeypatch, lambda req: (200, {"content-type": "text/html"}, b"secret"))
+    dns(monkeypatch, {"sneaky.example.org": address})
+    text, meta, status = fetch_posting.fetch_description("http://sneaky.example.org/")
+    assert (text, status) == ("", "error") and asked == []
+    assert meta["refused"]
+
+
+@pytest.mark.parametrize("address", [PUBLIC, "2606:2800:220:1::1", "::ffff:93.184.216.34",
+                                     "64:ff9b::5db8:d822"])
+def test_a_public_address_is_public(monkeypatch, address):
+    dns(monkeypatch, {"jobs.example.com": address})
+    assert fetch_posting.public_web_address("https://jobs.example.com/1")
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8765/api/profile", "http://[::1]/",
+                                 "http://[::ffff:10.0.0.1]/", "file:///etc/passwd",
+                                 "ftp://jobs.example.com/x", "http://jobs.example.com:99999/"])
+def test_a_first_url_that_is_local_or_not_the_web_is_refused(monkeypatch, url):
+    asked = network(monkeypatch, lambda req: (200, {}, b"secret"))
+    assert fetch_posting.fetch_description(url)[2] == "error" and asked == []
+
+
+def test_one_private_address_among_several_refuses_the_name(monkeypatch):
+    asked = network(monkeypatch, lambda req: (200, {}, b"secret"))
+    dns(monkeypatch, {"two.example.org": [PUBLIC, "192.168.1.20"]})
+    assert fetch_posting.fetch_description("http://two.example.org/")[2] == "error"
+    assert asked == []
+
+
+# ------------------------------------------- between the check and the connection
+
+@pytest.fixture
+def local_web(monkeypatch):
+    """One server on this machine that stands in for both ends. A connection
+    to PUBLIC is carried to it, as if it were a site on the internet; only
+    this test process can do that, since it patches the socket itself. `paths`
+    holds what was asked for, `dialled` every address a connection was made to."""
+    paths, dialled, pages, slow = [], [], {}, set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            page = pages.get(self.path, (200, "", "<p>the router's page</p>"))
+            status, location, body = page[:3]
+            body = body if isinstance(body, bytes) else body.encode()
+            headers = {"Content-Type": "text/html; charset=utf-8",
+                       "Content-Length": str(len(body)), **(page[3] if len(page) > 3 else {})}
+            if location:
+                headers["Location"] = location
+            try:
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                if self.path in slow:
+                    for _ in range(60):
+                        self.wfile.write(b"a")
+                        time.sleep(0.05)
+                else:
+                    self.wfile.write(body)
+            except OSError:             # the fetch hung up first
+                pass
+
+        def do_CONNECT(self):               # a proxy's side of an https fetch
+            paths.append(f"CONNECT {self.path}")
+            self.send_error(502)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    real_connect = socket.socket.connect
+
+    def connect(sock, address):
+        if address[1] != server.server_port:
+            raise OSError("a test connects nowhere else")
+        dialled.append(address[0])
+        real_connect(sock, ("127.0.0.1", address[1]))
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "*")
+    yield SimpleNamespace(port=server.server_port, paths=paths, dialled=dialled, pages=pages,
+                          slow=slow)
+    server.shutdown()
+    server.server_close()
+
+
+def rebinding(monkeypatch, host: str, then: str):
+    """`host` resolves to PUBLIC the first time it is asked, and to `then` after."""
+    answers = iter([PUBLIC])
+
+    def getaddrinfo(name, port, *args, **kw):
+        address = next(answers, then) if name == host else (PUBLIC if name[0].isalpha() else name)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+def test_a_fetch_over_a_real_connection_reads_the_page(monkeypatch, local_web):
+    dns(monkeypatch, {})
+    local_web.pages["/job"] = (200, "", "<p>Own BESS projects.</p>" * 80)
+    url = f"http://jobs.example.com:{local_web.port}/job"
+    text, _, status = fetch_posting.fetch_description(url)
+    assert status == "ok" and "Own BESS projects." in text
+    assert local_web.dialled == [PUBLIC]        # the checked address, not the name
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("then", ["127.0.0.1", "192.168.1.20"])
+def test_a_name_that_changes_its_answer_after_the_check_reaches_nothing(
+        monkeypatch, local_web, then, scheme):
+    rebinding(monkeypatch, "rebind.example.org", then)
+    text, _, status = fetch_posting.fetch_description(
+        f"{scheme}://rebind.example.org:{local_web.port}/secret")
+    assert (text, status) == ("", "error")
+    assert local_web.paths == [] and local_web.dialled == []
+
+
+def test_a_redirect_to_a_name_that_changes_its_answer_reaches_nothing(monkeypatch, local_web):
+    rebinding(monkeypatch, "rebind.example.org", "127.0.0.1")
+    local_web.pages["/job"] = (302, f"http://rebind.example.org:{local_web.port}/secret", "")
+    text, _, status = fetch_posting.fetch_description(
+        f"http://jobs.example.com:{local_web.port}/job")
+    assert (text, status) == ("", "error")
+    assert local_web.paths == ["/job"] and local_web.dialled == [PUBLIC]
+
+
+def test_the_command_says_why_it_refused(monkeypatch, capsys):
+    network(monkeypatch, lambda req: (200, {}, b"secret"))
+    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url", "http://127.0.0.1/"])
+    assert fetch_posting.main() == 4
+    assert "not a public web address" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------ size and time
+
+JOB = "<p>Own BESS projects.</p>" * 80
+
+
+@pytest.fixture
+def decoded(monkeypatch):
+    """Counts the bytes urllib3 hands on, after any gzip is undone."""
+    total = [0]
+    for name in ("read", "read1"):
+        real = getattr(urllib3.response.HTTPResponse, name, None)
+        if real is None:
+            continue
+
+        def counting(self, *args, real=real, **kw):
+            data = real(self, *args, **kw)
+            total[0] += len(data or b"")
+            return data
+        monkeypatch.setattr(urllib3.response.HTTPResponse, name, counting)
+    return total
+
+
+def fetch_local(monkeypatch, local_web, path="/job"):
+    dns(monkeypatch, {})
+    return fetch_posting.fetch_description(f"http://jobs.example.com:{local_web.port}{path}")
+
+
+BOMB = gzip.compress(b"a" * 60_000_000)
+ZIPPED = {"Content-Encoding": "gzip"}
+
+
+def test_a_small_body_that_unpacks_to_too_much_is_stopped(monkeypatch, local_web, decoded):
+    assert len(BOMB) < 100_000
+    local_web.pages["/job"] = (200, "", BOMB, ZIPPED)
+    text, meta, status = fetch_local(monkeypatch, local_web)
+    assert (text, status) == ("", "error") and "5 MB" in meta["why"]
+    assert decoded[0] < 6 * 1024 * 1024
+
+
+@pytest.mark.parametrize("gone", [404, 410])
+def test_a_missing_page_is_dead_however_large(monkeypatch, local_web, decoded, gone):
+    local_web.pages["/job"] = (gone, "", BOMB, ZIPPED)
+    assert fetch_local(monkeypatch, local_web)[2] == "dead"
+    assert decoded[0] == 0
+
+
+@pytest.mark.parametrize("location", ["http://[", "http://jobs.example.com:x/"])
+def test_a_redirect_to_nonsense_is_an_error_not_a_crash(monkeypatch, local_web, location):
+    local_web.pages["/job"] = (302, location, "")
+    assert fetch_local(monkeypatch, local_web)[2] == "error"
+
+
+@pytest.mark.parametrize("url", ["http://[", "http://jobs.example.com:x/"])
+def test_a_first_url_that_is_nonsense_is_an_error_not_a_crash(monkeypatch, url):
+    dns(monkeypatch, {})
+    assert fetch_posting.fetch_description(url)[2] == "error"
+
+
+def test_a_plain_page_over_the_cap_is_stopped(monkeypatch, local_web):
+    local_web.pages["/job"] = (200, "", b"a" * (5 * 1024 * 1024 + 1))
+    _, meta, status = fetch_local(monkeypatch, local_web)
+    assert status == "error" and "5 MB" in meta["why"]
+
+
+def test_a_large_page_under_the_cap_is_read_whole(monkeypatch, local_web):
+    local_web.pages["/job"] = (200, "", gzip.compress(JOB.encode() * 2000), ZIPPED)
+    text, _, status = fetch_local(monkeypatch, local_web)
+    assert status == "ok" and text.count("Own BESS projects.") == 160_000
+
+
+@pytest.mark.parametrize("claimed", ["100", "90000000"])
+@pytest.mark.parametrize("body, headers", [(BOMB, ZIPPED), (JOB.encode(), {})])
+def test_a_wrong_content_length_does_not_crash_or_pass_the_cap(
+        monkeypatch, local_web, decoded, body, headers, claimed):
+    local_web.pages["/job"] = (200, "", body, {**headers, "Content-Length": claimed})
+    _, _, status = fetch_local(monkeypatch, local_web)
+    assert status in ("error", "short", "ok") and decoded[0] < 6 * 1024 * 1024
+
+
+def test_the_body_of_a_redirect_is_not_read(monkeypatch, local_web, decoded):
+    local_web.pages["/job"] = (302, "/next", BOMB, ZIPPED)
+    local_web.pages["/next"] = (200, "", JOB)
+    text, _, status = fetch_local(monkeypatch, local_web)
+    assert status == "ok" and "Own BESS projects." in text
+    assert decoded[0] < 100_000
+
+
+def test_a_page_that_trickles_in_is_given_up_on(monkeypatch, local_web):
+    monkeypatch.setattr(fetch_posting, "MAX_SECONDS", 0.5, raising=False)
+    local_web.pages["/job"] = (200, "", JOB)
+    local_web.slow.add("/job")
+    started = time.monotonic()
+    _, meta, status = fetch_local(monkeypatch, local_web)
+    assert status == "error" and "too long" in meta.get("why", "")
+    assert time.monotonic() - started < 2
+
+
+def test_the_command_says_a_page_was_too_big(monkeypatch, local_web, capsys):
+    dns(monkeypatch, {})
+    local_web.pages["/job"] = (200, "", BOMB, ZIPPED)
+    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url",
+                                     f"http://jobs.example.com:{local_web.port}/job"])
+    assert fetch_posting.main() == 4
+    assert "5 MB" in capsys.readouterr().err
+
+
+# ------------------------------------------------------- through a user's proxy
+
+@pytest.fixture
+def proxy(monkeypatch, local_web):
+    """The local server as the user's proxy, set the way a company network does."""
+    monkeypatch.delenv("NO_PROXY")
+    monkeypatch.delenv("no_proxy", raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{local_web.port}")
+    return local_web
+
+
+def test_a_public_page_is_fetched_through_the_proxy(monkeypatch, proxy):
+    dns(monkeypatch, {})
+    proxy.pages["http://jobs.example.com/job"] = (200, "", JOB)
+    assert fetch_posting.fetch_description("http://jobs.example.com/job")[2] == "ok"
+    assert proxy.paths == ["http://jobs.example.com/job"]
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8765/api/profile",
+                                 "https://192.168.1.20/", "http://nas.example.org/",
+                                 "https://nas.example.org/"])
+def test_a_private_address_is_refused_before_any_request_with_a_proxy(monkeypatch, proxy, url):
+    dns(monkeypatch, {"nas.example.org": "192.168.1.20"})
+    _, meta, status = fetch_posting.fetch_description(url)
+    assert status == "error" and meta["refused"]
+    assert proxy.paths == [] and proxy.dialled == []
+
+
+@pytest.mark.parametrize("target", ["http://192.168.1.20/admin", "https://nas.example.org/"])
+def test_a_redirect_to_a_private_address_is_refused_with_a_proxy(monkeypatch, proxy, target):
+    dns(monkeypatch, {"nas.example.org": "10.0.0.5"})
+    proxy.pages["http://jobs.example.com/job"] = (302, target, "")
+    assert fetch_posting.fetch_description("http://jobs.example.com/job")[2] == "error"
+    assert proxy.paths == ["http://jobs.example.com/job"]

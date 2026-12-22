@@ -496,6 +496,35 @@ def build_body(plan: Plan, edu: list[Entry], fmt: Fmt, order: list[str],
     return "\n".join(x for x in out if x)
 
 
+def plain_basename(name: str) -> bool:
+    """True for a name a build may give its working files in Resume/LaTeX: no
+    folder, no "..", and not one of the two templates. The builders run without
+    asking (.claude/settings.json), and --out goes straight into a path."""
+    return (re.fullmatch(r"\w[\w .-]*", name) is not None and ".." not in name
+            and name.lower() not in ("template", "letter"))
+
+
+OUT_REFUSED = ("--out must be a plain file name with no folder in it, and not "
+               "template or letter, not ")
+
+
+def contact_header(path: str) -> tuple[dict, str]:
+    """(the contact file's header, what is wrong with it or ""). For a caller
+    that looks for these values or reports on them: an unreadable header gives
+    none, which must not read as nothing to find."""
+    try:
+        front, _ = parse_master(path)
+    except UnicodeDecodeError:
+        return {}, "is not saved as UTF-8 text"
+    except OSError:
+        return {}, "cannot be opened"
+    missing = [k for k in ("name", "email") if not front.get(k)]
+    if missing:
+        return front, (f"has no {' or '.join(missing)} that can be read in its header, "
+                       "the lines between the two --- at the very top")
+    return front, ""
+
+
 def load_contact(path: str = CONTACT) -> dict:
     """Contact details, kept out of the repo.
 
@@ -1101,6 +1130,8 @@ def main() -> int:
     ap.add_argument("--master", default=MASTER, help="resume facts (default: %(default)s)")
     ap.add_argument("--contact", default=CONTACT, help="contact details (default: %(default)s)")
     args = ap.parse_args()
+    if args.out and not plain_basename(args.out):
+        raise SystemExit(OUT_REFUSED + args.out)
 
     if not (args.manifest or args.all):
         print("specify --manifest <file> or --all", file=sys.stderr)

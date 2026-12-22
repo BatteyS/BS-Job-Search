@@ -183,7 +183,13 @@ through the Agent SDK driving the user's own Claude Code in this folder, so the 
 prompt Claude Code would show a person, including the `ask` rule on `master.md`,
 `story.md` and `profile.md`, reaches one callback, becomes a card in the page, and waits.
 The rule that those files are written only after the user sees the exact text is therefore
-enforced by permissions, not by the prompt. `ui/core.py` holds the rest and has no web
+enforced by permissions, not by the prompt. A run reads postings, which anyone can write,
+so the page also gives it `ask` rules of its own for the project's code, instructions,
+settings and installers, and the card for one says so. They are not in
+`.claude/settings.json`, where they would prompt everyone who is developing the project,
+so a skill run typed into a terminal does not get them. The guard relies on permission mode
+`default`: in `acceptEdits`, new files outside the list and shell commands such as `cp` and
+`sed` run without a card, so a mode picker must not be added without rethinking this. `ui/core.py` holds the rest and has no web
 framework in it; neither needs the SDK installed, so the tests cover both without it.
 
 The Setup tab also keeps the copy current and backed up, so nobody has to run git.

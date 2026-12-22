@@ -867,21 +867,29 @@ function cardView(runId, card) {
   }
 
   const input = card.input || {};
-  if (card.guard) box.append(el("h4", {}, `This changes ${card.file}. This is the exact text.`));
+  const command = ["Bash", "PowerShell", "Monitor"].includes(card.tool);
+  if (card.guard && !command) {
+    box.append(el("h4", {}, `This changes ${card.file}. This is the exact text.`));
+    if (card.code) box.append(el("p", { class: "small" }, "This file is part of how the job search itself runs, and a skill has no reason to change it. A job posting cannot ask for this. Approve only if you asked for the change."));
+  }
+  else if (card.code) {
+    box.append(el("h4", {}, "Allow this command?"));
+    box.append(el("p", { class: "small" }, "This command names files that are part of how the job search itself runs, and could change them. A job posting cannot ask for this. Approve only if you asked for it."));
+  }
   else {
     // A command is shown in full below, so only a file or another tool's summary goes here.
     box.append(el("h4", {}, `Allow ${card.tool}?`));
-    const sub = card.tool === "Bash" ? "" : (card.file || card.summary || "");
+    const sub = command ? "" : (card.file || card.summary || "");
     if (sub) box.append(el("div", { class: "muted small" }, sub));
   }
-  if (card.tool === "Bash") box.append(el("pre", { class: "text" }, input.command || ""), input.description ? el("div", { class: "muted small" }, input.description) : null);
+  if (command) box.append(el("pre", { class: "text" }, input.command || ""), input.description ? el("div", { class: "muted small" }, input.description) : null);
   else if (card.tool === "Edit") box.append(el("div", { class: "diff" }, el("div", {}, el("div", { class: "label" }, "Replace"), el("pre", { class: "text old" }, input.old_string || "")), el("div", {}, el("div", { class: "label" }, "With"), el("pre", { class: "text new" }, input.new_string || ""))));
   else if (card.tool === "Write") box.append(el("pre", { class: "text new" }, input.content || ""));
   else box.append(el("pre", { class: "text" }, JSON.stringify(input, null, 2)));
   // No reason box on Deny: the card says what is being declined, and the reply
   // box is there once Claude's turn ends.
   const bar = el("div", { class: "toolbar" },
-    el("button", { class: "action primary", onclick: () => answer("allow") }, card.guard ? "Approve this text" : "Allow once"),
+    el("button", { class: "action primary", onclick: () => answer("allow") }, card.guard && !command ? "Approve this text" : "Allow once"),
     card.can_always ? el("button", { class: "action", onclick: () => answer("always") }, "Allow always") : null,
     el("button", { class: "action", onclick: () => answer("deny") }, "Deny"));
   box.append(bar);

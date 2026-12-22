@@ -91,3 +91,15 @@ def test_the_tracker_is_optional_until_it_breaks(tmp_path, monkeypatch):
 def test_the_draft_marker_matches_the_setup_skill():
     skill = open(os.path.join(ROOT, ".claude/skills/setup/SKILL.md"), encoding="utf-8").read()
     assert doctor.DRAFT in skill
+
+
+def test_a_contact_header_that_cannot_be_read_is_not_ok(tmp_path, monkeypatch):
+    fresh_copy(tmp_path)
+    monkeypatch.setattr(doctor, "ROOT", str(tmp_path))
+    contact = tmp_path / "content" / "contact.local.md"
+    for data in (b"name: Pat Lee\n", "---\nname: Ren\u00e9e\n---\n".encode("cp1252")):
+        contact.write_bytes(data)
+        row = next(r for r in doctor.run_checks(page=False)
+                   if r["what"] == "content/contact.local.md")
+        assert row["status"] == "MISSING", row
+        assert "name" in row["detail"] + row["fix"] or "UTF-8" in row["detail"] + row["fix"], row

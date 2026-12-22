@@ -58,8 +58,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # One definition of each, shared with the resume builder, so the two cannot drift.
 from build_resume import (APPS, BUILD, CONTACT, LATEX, MASTER, PDFDIR, ROOT,  # noqa: E402
-                          compile_pdf, contact_line, load_contact, master_format,
-                          norm_match, parse_master, safe_name, text_to_latex)
+                          OUT_REFUSED, compile_pdf, contact_line, load_contact,
+                          master_format, norm_match, parse_master, plain_basename,
+                          safe_name, text_to_latex)
 
 STORY = os.path.join(ROOT, "content/story.md")
 TEMPLATE = os.path.join(LATEX, "letter.tex")
@@ -301,6 +302,8 @@ def main() -> int:
     ap.add_argument("--story", default=STORY)
     ap.add_argument("--contact", default=CONTACT)
     args = ap.parse_args()
+    if not plain_basename(args.out):
+        raise SystemExit(OUT_REFUSED + args.out)
     if bool(args.company) != bool(args.title):
         print("--company and --title go together", file=sys.stderr)
         return 2

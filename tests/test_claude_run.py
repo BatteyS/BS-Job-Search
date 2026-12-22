@@ -6,7 +6,11 @@ through."""
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import types
@@ -264,10 +268,10 @@ def test_a_ground_truth_edit_is_a_guarded_card_with_no_always():
 
 
 def test_permission_results():
-    card = claude_run.make_card("Bash", {"command": "mkdir x"},
+    card = claude_run.make_card("WebFetch", {"url": "https://example.com"},
                                 [Suggestion("session"), Suggestion("localSettings")])
     assert claude_run.permission_result(card, "allow") == {
-        "behavior": "allow", "updated_input": {"command": "mkdir x"}}
+        "behavior": "allow", "updated_input": {"url": "https://example.com"}}
     always = claude_run.permission_result(card, "always", suggestions=[
         Suggestion("session"), Suggestion("localSettings")])
     assert [s.destination for s in always["updated_permissions"]] == ["localSettings"]
@@ -625,3 +629,188 @@ def test_a_path_with_no_relative_form_does_not_break_the_permission_card(monkeyp
     card = claude_run.make_card("Edit", {"file_path": far})
     assert card["file"] == far.replace(os.sep, "/") and card["guard"] is False
     assert claude_run.tool_summary("Read", {"file_path": far}) == far.replace(os.sep, "/")
+
+
+# ------------------------------------------------- the guard on the project's own files
+
+# What a session that read a posting must not change without asking: the code a
+# pre-approved command runs, the instructions and rules Claude loads, the page,
+# the installers, and what `uv run` installs from.
+CODE_FILES = ["scripts/fetch_posting.py", "scripts/new_module.py", "ui/server.py",
+              ".claude/skills/job-scan/SKILL.md", ".claude/settings.json",
+              ".claude/settings.local.json", "CLAUDE.md", "CLAUDE.local.md", "install.sh",
+              "install.ps1", "start.command", "start.cmd", "pyproject.toml", "uv.lock",
+              "uv.toml", ".python-version", ".venv/lib/python3.12/site-packages/x.py",
+              ".github/workflows/test.yml", ".gitignore", ".mcp.json", ".vscode/tasks.json",
+              "tests/test_ui.py", "conftest.py", "examples/conftest.py",
+              "Resume/LaTeX/template.tex", "Resume/LaTeX/letter.tex"]
+WORK_FILES = ["digests/2026-08-12.md", "data/candidates.json", "Applications/Acme/Role.txt",
+              "profile/feedback.md", "sources/companies.yaml"]
+
+
+def options_for_a_run(monkeypatch, tmp_path) -> dict:
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    seen: dict = {}
+
+    class Client:
+        def __init__(self, options):
+            seen.update(options)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def query(self, prompt):
+            pass
+
+        async def receive_response(self):
+            yield ResultMessage(subtype="success", is_error=False)
+
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
+        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
+    for _ in range(300):
+        if run.status == "idle":
+            break
+        threading.Event().wait(0.01)
+    run.stop()
+    run._thread.join(timeout=3)
+    return seen
+
+
+def test_a_run_from_the_page_asks_before_it_changes_the_projects_own_files(monkeypatch, tmp_path):
+    options = options_for_a_run(monkeypatch, tmp_path)
+    assert options["permission_mode"] == "default"
+    permissions = json.loads(options["settings"])["permissions"]
+    assert set(permissions) == {"ask"}       # an ask rule, so a card: never an allow
+    rules = permissions["ask"]
+    assert all(r.startswith("Edit(") and r.endswith(")") for r in rules)  # covers Write too
+    for path in CODE_FILES:
+        # An ask rule with a bare name matches it at any depth.
+        assert any(fnmatch.fnmatch(path, r[5:-1].replace("**", "*"))
+                   or "/" not in r[5:-1] and os.path.basename(path) == r[5:-1]
+                   for r in rules), path
+    for path in WORK_FILES:
+        assert not any(fnmatch.fnmatch(path, r[5:-1].replace("**", "*")) for r in rules), path
+
+
+@pytest.mark.parametrize("path", CODE_FILES)
+def test_a_card_for_the_projects_own_file_shows_the_text_and_has_no_always(path):
+    suggestion = types.SimpleNamespace(destination="localSettings")
+    card = claude_run.make_card("Write", {"file_path": os.path.join(claude_run.ROOT, path),
+                                          "content": "x"}, [suggestion])
+    assert card["guard"] and card["code"] and not card["can_always"]
+
+
+@pytest.mark.parametrize("path", WORK_FILES)
+def test_a_card_for_a_work_file_is_an_ordinary_one(path):
+    card = claude_run.make_card("Write", {"file_path": os.path.join(claude_run.ROOT, path),
+                                          "content": "x"})
+    assert not card["guard"] and not card["code"]
+
+
+@pytest.mark.parametrize("script, out", [("extract_text", "scripts/fetch_jobs.py"),
+                                         ("extract_text", "data/../scripts/x.py"),
+                                         ("resolve_ats", "scripts/fetch_jobs.py"),
+                                         ("resolve_ats", ".claude/settings.local.json")])
+def test_a_preapproved_script_cannot_write_over_code(tmp_path, script, out):
+    """extract_text.py and resolve_ats.py run without a card, so an --out that
+    could name any file would change code with no question asked."""
+    project = tmp_path / "project"
+    shutil.copytree(os.path.join(claude_run.ROOT, "scripts"), project / "scripts")
+    (project / "data").mkdir()
+    (project / ".claude").mkdir()
+    (project / "data" / "in.txt").write_text("# only comments\n" * 8, encoding="utf-8")
+    before = (project / out).read_bytes() if (project / out).exists() else None
+    r = subprocess.run([sys.executable, str(project / "scripts" / f"{script}.py"),
+                        "data/in.txt", "--out", out], cwd=project, capture_output=True,
+                       text=True, timeout=60)
+    assert r.returncode != 0 and "--out must be" in r.stderr, r.stdout + r.stderr
+    assert ((project / out).read_bytes() if (project / out).exists() else None) == before
+
+
+@pytest.mark.parametrize("script, out", [("extract_text", "data/resume.txt"),
+                                         ("resolve_ats", "sources/companies.yaml")])
+def test_a_preapproved_script_still_writes_its_own_files(tmp_path, script, out):
+    project = tmp_path / "project"
+    shutil.copytree(os.path.join(claude_run.ROOT, "scripts"), project / "scripts")
+    (project / "data").mkdir()
+    (project / "sources").mkdir()
+    (project / "data" / "in.txt").write_text("# only comments\n" * 8, encoding="utf-8")
+    r = subprocess.run([sys.executable, str(project / "scripts" / f"{script}.py"),
+                        "data/in.txt", "--out", out], cwd=project, capture_output=True,
+                       text=True, timeout=60)
+    assert r.returncode == 0 and (project / out).is_file(), r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------- commands
+
+def saved(command: str, tool: str = "Bash"):
+    """A suggestion as the SDK gives it: what "Allow always" would save."""
+    return types.SimpleNamespace(
+        type="addRules", behavior="allow", destination="localSettings",
+        rules=[types.SimpleNamespace(tool_name=tool, rule_content=command)])
+
+
+def command_card(command: str, tool: str = "Bash", suggestions=None) -> dict:
+    return claude_run.make_card(tool, {"command": command},
+                                [saved(command, tool)] if suggestions is None else suggestions)
+
+
+HERE = claude_run.ROOT.replace(os.sep, "/")
+
+
+@pytest.mark.parametrize("command", [
+    "python scripts/doctor.py > scripts/x.py", "cp data/a.py scripts/fetch_posting.py",
+    "mv data/a ui/server.py", "sed -i s/a/b/ scripts/x.py", "tee .claude/settings.json",
+    "cp data/a CLAUDE.md", "cp data/a ./scripts", "cp data/a data/../scripts/x.py",
+    'cp data/a "scr"ipts/x.py', "cp data/a scr\\ipts/x.py", "copy data\\a scripts\\x.py",
+    "cp --target-directory=scripts data/a.py", "cp -tscripts data/a.py",
+    "cp data/a SCRIPTS/x.py", f"cp data/a {HERE}/scripts/x.py", "cd scripts && cp a b.py",
+    "cp data/a .gitignore", "rm tests/test_ui.py", "cp data/a Resume/LaTeX/template.tex",
+    ".venv/bin/python scripts/doctor.py; cp data/a ui/x.py", "cp data/a .venv/bin/python",
+    "python scripts/not_there.py", "python scripts/extract_text.py data/a --out scripts/x.py",
+])
+def test_a_command_that_names_the_projects_own_files_is_marked(command):
+    card = command_card(command)
+    assert card["code"] and card["guard"] and not card["can_always"], command
+
+
+@pytest.mark.parametrize("command", [
+    "python scripts/doctor.py", "uv run python scripts/doctor.py",
+    "python3 scripts/tracker.py --help",
+    ".venv/bin/python scripts/doctor.py", "py scripts/doctor.py",
+    "uv run --extra scraped python scripts/doctor.py",
+    "python3 scripts/fetch_posting.py --url 'https://jobs.example.com/a?b=1&c=2'",
+    'python scripts/build_resume.py --company "A (B)" --title "Engineer (Remote)"',
+    "python3 scripts/build_letter.py --letter data/l.json \\\n  --company Acme",
+])
+def test_only_running_a_script_is_not_marked(command):
+    card = command_card(command)
+    assert not card["code"] and not card["guard"], command
+
+
+@pytest.mark.parametrize("tool", claude_run.SHELL_TOOLS)
+@pytest.mark.parametrize("command", [
+    "git status --short", "python data/x.py", "git apply data/p.patch", "cp data/a data/b",
+    "ls > data/out",
+])
+def test_a_command_is_never_saved(command, tool):
+    # The exact command is not safe to save either: data/x.py can change later.
+    suggestions = [saved(command, tool)]
+    card = command_card(command, tool, suggestions)
+    assert not card["can_always"]
+    result = claude_run.permission_result(card, "always", suggestions=suggestions)
+    assert "updated_permissions" not in result
+
+
+def test_the_card_for_a_command_is_not_worded_as_a_file_edit():
+    with open(os.path.join(ROOT, "ui/app.js"), encoding="utf-8") as fh:
+        js = fh.read()
+    body = js[js.index("function cardView"):js.index("// ------------------------------------------------------------ the route")]
+    assert '["Bash", "PowerShell", "Monitor"].includes(card.tool)' in body
+    assert "if (card.guard && !command)" in body and "else if (card.code)" in body
+    assert "This command names files that are part of how the job search itself runs" in body
+    assert 'card.guard && !command ? "Approve this text" : "Allow once"' in body

@@ -44,6 +44,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jobspy_source  # noqa: E402  -- board settings only; JobSpy loads lazily
 import scan_config  # noqa: E402
+from fetch_posting import out_allowed  # noqa: E402
 from ats_adapters import SUPPORTED, Job, fetch_detail, iso, list_board  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -737,6 +738,12 @@ def main() -> int:
                          "the ones its excludes drop, then stop; writes nothing")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    # The command runs without asking (.claude/settings.json), so what it writes
+    # stays under data/.
+    if not out_allowed(args.out_dir, ("data",), folder_itself=True):
+        raise SystemExit(f"--out-dir must be data/ or a folder in it, not {args.out_dir}")
+    if not out_allowed(args.db, ("data",)):
+        raise SystemExit(f"--db must be a file under data/, not {args.db}")
 
     filt = yaml.safe_load(open(args.filters, encoding="utf-8"))
     cl_cfg = yaml.safe_load(open(args.clusters_file, encoding="utf-8"))

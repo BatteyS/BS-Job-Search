@@ -116,3 +116,54 @@ def test_the_readme_checks_out_what_the_template_ships():
         assert any(base == p or base.startswith(p + "/") for p in listed), base
     for p in listed:
         assert any(base == p or base.startswith(p + "/") for base in bases), p
+
+
+# ------------------------------------- a contact file whose header cannot be read
+
+# Made up, and assembled so this file does not trip the check it tests.
+EMAIL_LINE = "email: pat.lee" + "@" + "example.org\n"
+HEADER = "name: Pat Lee\n" + EMAIL_LINE
+UNREADABLE = {
+    "no closing line": f"---\n{HEADER}",
+    "no dashes": HEADER,
+    "a byte-order mark": f"\ufeff---\n{HEADER}---\n",
+    "a blank line first": f"\n---\n{HEADER}---\n",
+    "empty": "",
+    "no name": f"---\n{EMAIL_LINE}---\n",
+    "no email": "---\nname: Pat Lee\nemail:\n---\n",
+}
+
+
+def copy_with_contact(tmp_path, monkeypatch, data: bytes) -> None:
+    (tmp_path / "content").mkdir()
+    (tmp_path / "content" / "contact.local.md").write_bytes(data)
+    (tmp_path / "README.md").write_text("Thanks, Pat Lee\n", encoding="utf-8")
+    monkeypatch.setattr(x, "ROOT", str(tmp_path))
+    monkeypatch.setattr(x, "git_files", lambda *a: ["README.md"])
+
+
+@pytest.mark.parametrize("data", [*(t.encode("utf-8") for t in UNREADABLE.values()),
+                                  "---\nname: Ren\u00e9e\n---\n".encode("cp1252")],
+                         ids=[*UNREADABLE, "not UTF-8"])
+def test_an_unreadable_contact_header_shares_nothing(tmp_path, monkeypatch, capsys, data):
+    """Its values are what the check looks for. With none read, a file naming
+    the user would pass, so nothing is checked off or copied."""
+    copy_with_contact(tmp_path, monkeypatch, data)
+    dest = tmp_path / "out"
+    for args in (["--check"], [str(dest)]):
+        monkeypatch.setattr("sys.argv", ["export_template.py", *args])
+        with pytest.raises(SystemExit) as stopped:
+            x.main()
+        said = str(stopped.value)
+        assert "content/contact.local.md" in said and "nothing was" in said.lower()
+        assert "Pat Lee" not in said and "pat.lee" not in said
+    assert not dest.exists() and "nothing personal" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_a_contact_header_is_read_with_either_line_ending_and_with_quotes(
+        tmp_path, monkeypatch, newline):
+    text = f'---\nname: "Pat Lee"\n{EMAIL_LINE}---\n'.replace("\n", newline)
+    copy_with_contact(tmp_path, monkeypatch, text.encode("utf-8"))
+    hits = x.scan(str(tmp_path), ["README.md"], x.personal_terms())
+    assert any("your name" in h for h in hits), hits

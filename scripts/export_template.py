@@ -38,7 +38,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_resume import parse_master  # noqa: E402
+from build_resume import contact_header, parse_master  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -86,11 +86,19 @@ def git_files(*args: str) -> list[str]:
 
 def personal_terms() -> list[tuple[str, re.Pattern]]:
     """(what it is, pattern) for everything that would identify this copy's
-    user, read from their own files."""
+    user, read from their own files. Stops if a file that holds such details is
+    there but cannot be read: with nothing to look for, everything would pass."""
     found: list[tuple[str, str]] = []
     contact = os.path.join(ROOT, "content/contact.local.md")
     if os.path.exists(contact):
-        front, _ = parse_master(contact)
+        front, problem = contact_header(contact)
+        if problem:
+            raise SystemExit(
+                f"content/contact.local.md {problem}. Your name, email, phone and links "
+                "are read from there, so the check for personal data cannot look for "
+                "them, and nothing was checked or copied. Fix the header (see "
+                "content/contact.example.md) and run this again.")
+        front = {k: v.strip("\"'") for k, v in front.items()}
         for key in ("name", "email", "phone", "linkedin", "github", "website", "portfolio"):
             value = str(front.get(key) or "").strip()
             if value:

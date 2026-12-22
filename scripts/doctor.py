@@ -156,13 +156,17 @@ def check_profile() -> dict:
     if not os.path.exists(contact):
         report("MISSING", rel(contact), "", f"{setup}, or copy content/contact.example.md")
     else:
-        from build_resume import parse_master
-        front, _ = parse_master(contact)
+        from build_resume import contact_header
+        front, problem = contact_header(contact)
         bad = [k for k in ("name", "email")
                if str(front.get(k, "")).strip().lower() in PLACEHOLDERS]
-        report("MISSING" if bad else "ok", rel(contact),
-               f"still the example's {', '.join(bad)}" if bad else "",
-               "edit it with your real details" if bad else "")
+        if problem:
+            report("MISSING", rel(contact), f"it {problem}",
+                   "give it a header as in content/contact.example.md")
+        else:
+            report("MISSING" if bad else "ok", rel(contact),
+                   f"still the example's {', '.join(bad)}" if bad else "",
+                   "edit it with your real details" if bad else "")
 
     master = os.path.join(ROOT, "content/master.md")
     if not os.path.exists(master):
