@@ -165,8 +165,8 @@ prep.md`, with each answer's sources quoted in full beneath it.
 
 `ui/server.py` serves a page on this machine only (`uv run ui/server.py`, or the
 `start.command` and `start.cmd` files that run it in a terminal, or Job Search on a Mac's
-Desktop) for setup and the work between skills. It wears seanbattey.com's design, dark
-always as the site is: `ui/style.css` takes the site's color tokens by their own names, so
+Desktop) for setup and the work between skills. It wears seanbattey.com's design, dark or
+light as the device is set: `ui/style.css` takes the site's color tokens by their own names, so
 a change to the site's palette carries over by name. The header carries the site's SB mark
 beside the name, an inline SVG drawn in the accent color, as the site's own header does,
 and the example demos' landing page has it too. Clicking the mark takes
@@ -208,7 +208,7 @@ refused with what is there now, and the page redraws. A tick cannot stand beside
 it contradicts ticked since (skip against apply or a letter), and the same change sent
 twice counts as done. Digests and the tracker are each written whole through a temporary
 file, under a lock, and the page's writes wait for an update or a backup to finish rather
-than land mid-merge. This is the first step toward a phone that queues changes while the
+than land mid-merge. The phone's outbox, below, builds on this: it queues changes while the
 Mac is away and sends them later.
 
 `ui/router.py` picks each run's model and effort from the skill, what the run is given

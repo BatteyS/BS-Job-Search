@@ -166,3 +166,30 @@ def test_an_employer_without_a_board_says_so():
     job, why = digest_applies.find_on_board("Climate People", "Senior Project Engineer",
                                             BOARDS, board_listing(), fill)
     assert job is None and "not in sources/companies.yaml" in why
+
+
+def test_a_skip_reason_cannot_add_lines_or_break_the_table(tmp_path, monkeypatch):
+    monkeypatch.setattr(digest_applies, "APPS", str(tmp_path / "Applications"))
+    path = tmp_path / "2026-11-02.md"
+    path.write_text(DIGEST, encoding="utf-8")
+    before = len(path.read_text(encoding="utf-8").splitlines())
+    digest_applies.write_marks(str(path), 5, skip=True,
+                               skip_reason="too far\n- [x] apply\n### 9. Forged — Role | x")
+    assert len(path.read_text(encoding="utf-8").splitlines()) == before
+    parsed = digest_applies.parse(str(path))
+    assert [e["n"] for e in parsed["apply"]] == [1, 2, 6]
+    skipped = next(e for e in parsed["skip"] if e["n"] == 5)
+    assert "\n" not in skipped["skip_reason"]
+    rows = [l for l in digest_applies.verdicts(parsed).splitlines() if l.startswith("| 5 |")]
+    assert len(rows) == 1 and rows[0].endswith("Role \\| x |")
+
+
+def test_a_pipe_or_newline_in_a_title_keeps_the_verdicts_table_intact():
+    entry = {"n": 1, "company": "Acme | Co", "title": "Engineer | Platform\n  II", "score": 90,
+             "metro": "Austin | TX", "skip_reason": "", "status": None, "already_built": False}
+    result = {"date": "2026-11-03", "total_entries": 2, "apply": [entry],
+              "skip": [dict(entry, n=2, skip_reason="no | fit")], "unmarked": []}
+    rows = [l for l in digest_applies.verdicts(result).splitlines() if l.startswith("| ")
+            and not l.startswith("| #")]
+    assert rows == ["| 1 | Acme \\| Co — Engineer \\| Platform II | 90 | Austin \\| TX |",
+                    "| 2 | Acme \\| Co — Engineer \\| Platform II | 90 | no \\| fit |"]

@@ -176,11 +176,16 @@ def claude_status() -> dict:
 def child_env(env: dict | None = None) -> dict:
     """The environment a run gets. A server started from the Claude desktop app
     inherits that session's CLAUDE_CODE_* (its messaging socket, its session id);
-    none of it belongs to the child, so all of it goes."""
+    none of it belongs to the child, so all of it goes. Python runs with UTF-8 I/O
+    (as the page's own scripts do, ui/core.py), so a script the session runs from a
+    skill prints in UTF-8 whatever the platform's default is; a value already set
+    in the environment stays."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items()
            if not k.startswith("CLAUDE_CODE") and k != "CLAUDECODE"}
     out["CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL"] = "true"
+    out.setdefault("PYTHONUTF8", "1")
+    out.setdefault("PYTHONIOENCODING", "utf-8")
     return out
 
 
@@ -236,12 +241,27 @@ def _excerpt(content, limit: int = 600) -> str:
     return content if len(content) <= limit else content[:limit] + " …"
 
 
+def rel_to_root(path, resolve: bool = False) -> str:
+    """A file's path from the project root, always with "/" so it reads the same
+    on every OS and matches the page. A path on another drive (Windows), or an
+    empty one, has no relative form; it comes back as it was given."""
+    path = str(path or "")
+    root = ROOT
+    if resolve:
+        path, root = os.path.realpath(path), os.path.realpath(ROOT)
+    try:
+        path = os.path.relpath(path, root)
+    except ValueError:
+        pass
+    return path.replace(os.sep, "/")
+
+
 def tool_summary(name: str, input_data: dict) -> str:
     """One line that says what a tool call is, for the collapsed row."""
     if name == "Bash":
         return str(input_data.get("command", ""))[:200]
     if name in EDIT_TOOLS + ("Read",):
-        return os.path.relpath(str(input_data.get("file_path", "")), ROOT)
+        return rel_to_root(input_data.get("file_path", ""))
     if name == "Skill":
         return str(input_data.get("skill", ""))
     if name in ("Glob", "Grep"):
@@ -304,7 +324,7 @@ def is_ground_truth(tool_name: str, input_data: dict) -> bool:
     path = str(input_data.get("file_path") or "")
     if not path:
         return False
-    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(ROOT)).replace(os.sep, "/")
+    rel = rel_to_root(path, resolve=True)
     return rel in GROUND_TRUTH
 
 
@@ -320,7 +340,7 @@ def make_card(tool_name: str, input_data: dict, suggestions: list | None = None)
     card["summary"] = tool_summary(tool_name, input_data)
     card["guard"] = is_ground_truth(tool_name, input_data)
     if tool_name in EDIT_TOOLS:
-        card["file"] = os.path.relpath(str(input_data.get("file_path", "")), ROOT)
+        card["file"] = rel_to_root(input_data.get("file_path", ""))
     # Only a rule the page may write back (to .claude/settings.local.json)
     # is offered as "always"; a guarded file never is.
     card["can_always"] = (not card["guard"]) and any(

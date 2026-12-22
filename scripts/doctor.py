@@ -65,7 +65,8 @@ def report(status: str, what: str, detail: str = "", fix: str = "") -> None:
 
 
 def rel(p: str) -> str:
-    return os.path.relpath(p, ROOT)
+    # "/" on every OS: the page (ui/app.js) compares these against "/" paths.
+    return os.path.relpath(p, ROOT).replace(os.sep, "/")
 
 
 # pyproject.toml's one optional extra, by the module it installs. Everything

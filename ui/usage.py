@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import os
 import re
+import sys
 import threading
 import time
 
@@ -92,6 +93,8 @@ def when(text: str | None, now: float | None = None) -> int | None:
         from zoneinfo import ZoneInfo
         tz = ZoneInfo(zone) if zone else None
     except Exception:          # an unknown zone, or no tz database: local time
+        print(f"usage: no time zone data for {zone!r}; reading its reset time as local time",
+              file=sys.stderr)
         tz = None
     base = dt.datetime.fromtimestamp(time.time() if now is None else now, tz)
     hour = int(hour) % 12 + (12 if half.lower() == "pm" else 0)

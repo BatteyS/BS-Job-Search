@@ -56,7 +56,14 @@ def test_child_env_drops_the_desktop_sessions_variables():
     env = claude_run.child_env({"PATH": "/bin", "CLAUDECODE": "1",
                                 "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/x", "HOME": "/h"})
     assert env == {"PATH": "/bin", "HOME": "/h",
-                   "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "true"}
+                   "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "true",
+                   "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
+
+def test_child_env_runs_python_in_utf8_unless_the_user_chose_otherwise():
+    assert claude_run.child_env({})["PYTHONUTF8"] == "1"
+    env = claude_run.child_env({"PYTHONUTF8": "0", "PYTHONIOENCODING": "latin-1"})
+    assert env["PYTHONUTF8"] == "0" and env["PYTHONIOENCODING"] == "latin-1"
 
 
 # ------------------------------------------------------------------ prompts
@@ -607,3 +614,14 @@ def test_a_turn_refused_for_the_plan_says_what_to_do(monkeypatch):
     # A usage limit that also says to upgrade is still the limit.
     assert "usage limit" in claude_run._explain("Usage limit reached. Upgrade your plan for more.")
     assert "--console" in claude_run._explain("Not logged in")
+
+
+def test_a_path_with_no_relative_form_does_not_break_the_permission_card(monkeypatch):
+    """On Windows a file on another drive makes os.path.relpath raise ValueError."""
+    def other_drive(path, start=os.curdir):
+        raise ValueError("path is on mount 'D:', start on mount 'C:'")
+    monkeypatch.setattr(os.path, "relpath", other_drive)
+    far = os.path.abspath(os.sep + os.path.join("elsewhere", "notes.md"))
+    card = claude_run.make_card("Edit", {"file_path": far})
+    assert card["file"] == far.replace(os.sep, "/") and card["guard"] is False
+    assert claude_run.tool_summary("Read", {"file_path": far}) == far.replace(os.sep, "/")

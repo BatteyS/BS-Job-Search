@@ -111,3 +111,17 @@ def test_a_compiler_hook_that_writes_no_pdf_reports_the_tex_errors(tmp_path, mon
                         lambda texpath, build: "cv.tex:12: Undefined control sequence\nother\n")
     ok, pages, err = build_resume.compile_pdf(str(tmp_path / "cv.tex"))
     assert (ok, pages) == (False, 0) and err == "cv.tex:12: Undefined control sequence"
+
+
+def test_compiler_output_is_read_with_bad_bytes_replaced(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw)
+        return type("R", (), {"stdout": "ok", "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(build_resume.subprocess, "run", fake_run)
+    monkeypatch.setattr(build_resume.latex, "pdflatex", lambda: "pdflatex")
+    build_resume.run_pdflatex(str(tmp_path / "a.tex"), str(tmp_path))
+    build_resume.page_count(str(tmp_path / "a.pdf"))
+    assert seen and all(kw.get("errors") == "replace" for kw in seen)

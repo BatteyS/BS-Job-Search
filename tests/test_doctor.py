@@ -76,7 +76,7 @@ def test_the_tracker_is_optional_until_it_breaks(tmp_path, monkeypatch):
 
     def row() -> dict:
         return next(r for r in doctor.run_checks(page=False)
-                    if r["what"] == os.path.join("profile", "applications.yaml"))
+                    if r["what"] == "profile/applications.yaml")
 
     assert row()["status"] == "optional"
     path = tmp_path / "profile" / "applications.yaml"

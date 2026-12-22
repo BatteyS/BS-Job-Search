@@ -24,6 +24,35 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+
+def paragraphs(node):
+    """Every paragraph under `node`, a text box's included, once. Word writes a
+    text box twice, as mc:Choice and as an older mc:Fallback copy; only the
+    first is read."""
+    for child in node:
+        if child.tag == f"{MC}Fallback":
+            continue
+        if child.tag == f"{W}p":
+            yield child
+        yield from paragraphs(child)
+
+
+def own_text(p):
+    """The text of one paragraph, leaving out any paragraph nested in it (a text
+    box anchored in its runs), which paragraphs() yields on its own."""
+    for node in p:
+        if node.tag in (f"{W}p", f"{MC}Fallback"):
+            continue
+        if node.tag == f"{W}t" and node.text:
+            yield node.text
+        elif node.tag == f"{W}tab":
+            yield "\t"
+        elif node.tag in (f"{W}br", f"{W}cr"):
+            yield "\n"
+        else:
+            yield from own_text(node)
 
 
 def docx_text(path: str) -> str:
@@ -36,16 +65,8 @@ def docx_text(path: str) -> str:
         out = []
         for name in parts:
             root = ET.fromstring(z.read(name))
-            for p in root.iter(f"{W}p"):
-                chunks = []
-                for node in p.iter():
-                    if node.tag == f"{W}t" and node.text:
-                        chunks.append(node.text)
-                    elif node.tag == f"{W}tab":
-                        chunks.append("\t")
-                    elif node.tag in (f"{W}br", f"{W}cr"):
-                        chunks.append("\n")
-                text = "".join(chunks).strip()
+            for p in paragraphs(root):
+                text = "".join(own_text(p)).strip()
                 if not text:
                     continue
                 bulleted = p.find(f"{W}pPr/{W}numPr") is not None
@@ -81,6 +102,8 @@ def extract(path: str) -> str:
 
 
 def main() -> int:
+    # Piped on Windows, stdout is cp1252 and a bullet such as U+25CF would raise.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("path", help="the resume: .docx, .pdf, .txt, or .md")
     ap.add_argument("--out", help="write the text here instead of printing it")

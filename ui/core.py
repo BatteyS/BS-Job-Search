@@ -763,9 +763,11 @@ class Run:
 
     def run(self) -> None:
         try:
+            # PYTHONUTF8=1: the scripts print in UTF-8 whatever the platform's
+            # default is (on Windows a piped stdout is otherwise cp1252).
             proc = subprocess.Popen(self.argv, cwd=ROOT, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                    errors="replace")
+                                    errors="replace", env={**os.environ, "PYTHONUTF8": "1"})
         except OSError as exc:
             self._append(f"could not start: {exc}")
             self._finish(None, "failed")
@@ -1311,7 +1313,8 @@ def _label(ref: str) -> str | None:
 
 # --------------------------------------------------------------- version
 
-RE_MERGED_PR = re.compile(r"Merge pull request #(\d+)\b")
+# A merged pull request's subject: GitHub's, then Forgejo's, whose title may hold quotes and "(#N)".
+RE_MERGED_PR = re.compile(r"Merge pull request (?:#(\d+)\b|'.*' \(#(\d+)\) from \S+ into \S+$)")
 _version: dict = {"head": "", "value": None}
 
 
@@ -1347,10 +1350,13 @@ def version() -> dict:
             since = _count(f"{sha}..HEAD")
             label = m.group(1) + (f"+{since}" if since else "")
     if not label:
-        r = _git("log", "-1", "--format=%s", "-E", r"--grep=^Merge pull request #[0-9]+", "HEAD")
-        m = RE_MERGED_PR.match(r.stdout.strip()) if r.returncode == 0 else None
+        r = _git("log", "--format=%s", "-E",
+                 r"--grep=^Merge pull request (#[0-9]+|'.*' \(#[0-9]+\) from [^ ]+ into [^ ]+$)",
+                 "HEAD")
+        # --grep reads every line of a message, so take the first subject that is a merge's.
+        m = next(filter(None, map(RE_MERGED_PR.match, r.stdout.splitlines())), None)
         if m:
-            label = f"#{m.group(1)}"
+            label = f"#{m.group(1) or m.group(2)}"
     date = _git("log", "-1", "--format=%cs", "HEAD").stdout.strip()
     value = {"label": label, "commit": head[:7], "date": date}
     _version.update(head=head, value=value)

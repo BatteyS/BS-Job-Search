@@ -1473,7 +1473,7 @@ function markdown(text) {
     if (line.startsWith("> ")) { flush(); const q = []; while (i < lines.length && lines[i].startsWith(">")) q.push(lines[i++].replace(/^>\s?/, "")); out.push("<blockquote>" + markdown(q.join("\n")) + "</blockquote>"); continue; }
     if (line.startsWith("|")) {
       flush(); const rows = []; while (i < lines.length && lines[i].startsWith("|")) rows.push(lines[i++]);
-      const cells = r => r.replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+      const cells = r => r.replace(/\\\|/g, "\u0000").replace(/^\||\|$/g, "").split("|").map(c => c.trim().replace(/\u0000/g, "|"));
       const body = rows.filter(r => !/^\|[\s:|-]+\|$/.test(r));
       out.push("<table>" + body.map((r, k) => "<tr>" + cells(r).map(c => `<${k ? "td" : "th"}>${inline(c)}</${k ? "td" : "th"}>`).join("") + "</tr>").join("") + "</table>"); continue;
     }

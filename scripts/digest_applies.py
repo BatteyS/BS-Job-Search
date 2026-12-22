@@ -362,8 +362,10 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
                     ticked = skip
                 reason = skip_reason if skip_reason is not None else (
                     now["skip_reason"] if ticked else "")
+                # One line: a newline here would add forged lines and checkboxes.
+                reason = " ".join(reason.split())
                 lines[i] = (f"- [{'x' if ticked else ' '}] skip {EM_DASH} reason:"
-                            + (f" {reason.strip()}" if reason.strip() else ""))
+                            + (f" {reason}" if reason else ""))
             else:
                 value = apply if key == "apply" else letter
                 if value is not None:
@@ -400,6 +402,11 @@ def _said(value) -> str:
     return "ticked" if value else "not ticked"
 
 
+def cell(text: str) -> str:
+    """Text for one cell of a markdown table: on one line, with "|" escaped."""
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
 def verdicts(result: dict) -> str:
     """The digest's marks as a section of profile/feedback.md, followed by what
     to settle before appending it: skips with no reason, marks the tracker
@@ -414,12 +421,12 @@ def verdicts(result: dict) -> str:
     if apply:
         out += [f"**Applied ({len(apply)}).**", "", "| # | Role | Score | Metro |",
                 "|---|---|---|---|"]
-        out += [f"| {e['n']} | {role(e)} | {e['score'] or ''} | {e['metro']} |" for e in apply]
+        out += [f"| {e['n']} | {cell(role(e))} | {e['score'] or ''} | {cell(e['metro'])} |" for e in apply]
         out.append("")
     if skip:
         out += [f"**Skipped ({len(skip)}).**", "", "| # | Role | Score | Reason |",
                 "|---|---|---|---|"]
-        out += [f"| {e['n']} | {role(e)} | {e['score'] or ''} | {e['skip_reason']} |"
+        out += [f"| {e['n']} | {cell(role(e))} | {e['score'] or ''} | {cell(e['skip_reason'])} |"
                 for e in skip]
         out.append("")
 

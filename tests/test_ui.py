@@ -369,6 +369,18 @@ def test_runs_stream_output_and_check_their_arguments(repo, monkeypatch):
         runs.get("nope")
 
 
+def test_a_run_starts_its_script_with_utf8_stdio(repo, monkeypatch):
+    """PYTHONUTF8=1 reaches the child, so a script's piped output is UTF-8 on
+    Windows too; the rest of the environment is kept."""
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.setenv("BS_TEST_KEPT", "yes")
+    monkeypatch.setattr(core, "_script", lambda name, *a: [sys.executable, "-c",
+        "import os; print(os.environ.get('PYTHONUTF8'), os.environ.get('BS_TEST_KEPT'))"])
+    run = core.Runs().start("doctor")
+    got = [line for item in run.follow() if item is not None for _, line in [item]]
+    assert got == ["1 yes"]
+
+
 def test_a_quiet_run_gives_its_follower_a_beat_and_loses_nothing():
     """With a beat, following a run that has nothing new yields BEAT, so the
     stream reading it gets a turn, and goes on from where it was."""

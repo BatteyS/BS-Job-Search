@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -47,3 +51,28 @@ def test_unreadable_formats_say_what_to_do(tmp_path, suffix, message):
     path.write_bytes(b"x")
     with pytest.raises(SystemExit, match=message):
         extract(str(path))
+
+
+def test_piped_output_survives_a_non_cp1252_character(tmp_path):
+    path = tmp_path / "resume.txt"
+    path.write_text("Jordan Rivera\n\u25cf Led the rollout.\n", encoding="utf-8")
+    script = Path(__file__).resolve().parent.parent / "scripts" / "extract_text.py"
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    env.pop("PYTHONUTF8", None)
+    done = subprocess.run([sys.executable, str(script), str(path)], capture_output=True,
+                          env=env)
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    assert "\u25cf Led the rollout.".encode("utf-8") in done.stdout
+
+
+def test_a_text_box_is_read_once_not_with_its_fallback_copy(tmp_path):
+    mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    box = f"<w:txbxContent>{para('Jordan Rivera')}{para('Led the rollout.', bullet=True)}</w:txbxContent>"
+    anchored = (f'<w:p xmlns:mc="{mc}"><w:r><w:t>Summary</w:t>'
+                f"<mc:AlternateContent><mc:Choice><w:drawing>{box}</w:drawing></mc:Choice>"
+                f"<mc:Fallback><w:pict>{box}</w:pict></mc:Fallback></mc:AlternateContent>"
+                "</w:r></w:p>")
+    path = tmp_path / "resume.docx"
+    make_docx(path, [anchored, para("After the box.")])
+    assert extract(str(path)).splitlines() == [
+        "Summary", "Jordan Rivera", "- Led the rollout.", "After the box."]

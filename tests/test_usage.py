@@ -94,3 +94,13 @@ def test_the_pages_runs_are_added_up():
 ])
 def test_short_lines_still_read(line):
     assert "five_hour" in usage.from_usage_text(line, now=NOV_3)
+
+
+def test_a_missing_time_zone_database_falls_back_to_local_time_and_says_so(monkeypatch, capsys):
+    import zoneinfo
+
+    def missing(key):
+        raise zoneinfo.ZoneInfoNotFoundError(key)
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", missing)
+    assert isinstance(usage.when("1:39pm (America/Chicago)", now=1_700_000_000), int)
+    assert "America/Chicago" in capsys.readouterr().err

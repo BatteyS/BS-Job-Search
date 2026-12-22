@@ -613,6 +613,24 @@ def test_a_copy_with_no_export_is_labeled_by_its_latest_merged_pr(tmp_path, monk
     assert core.version_text() == f"#59 · {head(repo)[:7]}"   # the private repo keeps its commit
 
 
+def test_a_merge_made_in_forgejo_labels_the_copy_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "_version", {"head": "", "value": None})
+    repo = tmp_path / "private"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    commit(repo, "Merge pull request #12 from someone/branch", {"ui/app.js": "// a\n"})
+    commit(repo, "Merge pull request 'Add a file' (#59) from someone/later into main",
+           {"ui/app.js": "// b\n"})
+    point_at(monkeypatch, repo)
+    assert core.version()["label"] == "#59"
+    # A title may hold quotes and a number of its own: the last number is the pull request's.
+    commit(repo, "Merge pull request 'Revert 'x' (#12) from y into z' (#80) from fix/z into main",
+           {"ui/app.js": "// c\n"})
+    # A body line that reads like a merge does not hide the merge before it.
+    commit(repo, "Fix a typo\n\nMerge pull request #99 is what this follows.", {"README.md": "x\n"})
+    assert core.version()["label"] == "#80"
+
+
 def test_outside_git_there_is_no_version(tmp_path, monkeypatch):
     point_at(monkeypatch, tmp_path)
     assert core.version() == {"label": "", "commit": "", "date": "", "changed": False}
@@ -784,14 +802,20 @@ def test_a_rewrite_that_changed_the_first_commit_too_is_handled_the_same_way(clo
     assert core.update_copy()["message"] == "Already up to date."
 
 
-def test_one_cherry_picked_commit_is_not_taken_for_a_rewrite(clone, template):
+def test_one_cherry_picked_commit_is_not_taken_for_a_rewrite(clone, template, monkeypatch):
     give_a_name(clone)
+    # Fixed dates, the cherry-pick's later than the original's. Left to the clock, a
+    # cherry-pick made in the same second as the original is the same commit, id and all.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-01-01T12:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T12:00:00Z")
     theirs = template.release("v1.1", {"README.md": "one\n"})
     git(clone, "fetch", "-q", "origin")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T12:00:05Z")
     git(clone, "cherry-pick", theirs)                       # the same change under another id, once
+    assert head(clone) != theirs
     template.release("v1.2", {"CHANGES.md": "x\n"})
     t = core.check_copy()["template"]
-    assert not t.get("rewritten") and t["behind"] == 1
+    assert not t.get("rewritten") and t["behind"] == 2      # v1.1's own commit is not here, nor v1.2
 
 
 def test_a_copy_made_with_use_this_template_is_not_told_a_rebase_that_cannot_work(from_the_button, template):

@@ -28,10 +28,12 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
 from datetime import datetime
 from html import unescape
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 try:
     import requests
@@ -40,6 +42,23 @@ except ImportError:
     # posting itself and calls describe() or classify() below, which need no
     # network.
     requests = None
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# --out may only write here: the command is pre-approved in .claude/settings.json,
+# so a posting that talks the model into `--out content/master.md` would
+# overwrite a file that has its own approval card.
+OUT_FOLDERS = ("Applications", "data")
+
+
+def out_allowed(path: str) -> bool:
+    """True if `path`, once ".." and links are resolved, is inside OUT_FOLDERS."""
+    target = os.path.normcase(os.path.realpath(path))
+    for folder in OUT_FOLDERS:
+        base = os.path.normcase(os.path.realpath(os.path.join(ROOT, folder)))
+        if target != base and target.startswith(base + os.sep):
+            return True
+    return False
+
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/128.0 Safari/537.36")
@@ -106,7 +125,9 @@ def from_json_ld(html: str) -> tuple[str, dict]:
             types = types if isinstance(types, list) else [types]
             if "JobPosting" not in types:
                 continue
-            desc = html_to_text(str(node.get("description", "")))
+            # Many boards HTML-escape the field (`&lt;p&gt;`); unescape first so
+            # the tags are real tags by the time they are turned into text.
+            desc = html_to_text(unescape(str(node.get("description", ""))))
             if len(desc) > len(best):
                 best = desc
                 org = node.get("hiringOrganization") or {}
@@ -147,6 +168,39 @@ def from_linkedin(html: str) -> str:
     return html_to_text(html[m.end():])
 
 
+MAX_REDIRECTS = 10
+
+
+def public_web_address(url: str) -> bool:
+    """True if `url` is http(s) and its host resolves only to public addresses.
+    A redirect to a loopback, private or link-local address (the local page, a
+    router, a cloud metadata service) would be saved as posting text."""
+    import ipaddress
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        found = {ai[4][0] for ai in socket.getaddrinfo(parts.hostname, port,
+                                                       type=socket.SOCK_STREAM)}
+        for text in found:
+            ip = ipaddress.ip_address(text.split("%")[0])
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if not ip.is_global:
+                return False
+    except (ValueError, OSError):       # a bad port, or a host that does not resolve
+        return False
+    return bool(found)
+
+
+def page_text(r) -> str:
+    """The body of a response as text. With no charset in Content-Type, requests
+    guesses ISO-8859-1 for text pages, which garbles a UTF-8 page; sniff it then."""
+    if "charset" not in r.headers.get("content-type", "").lower() and r.apparent_encoding:
+        r.encoding = r.apparent_encoding
+    return r.text
+
+
 def fetch_description(url: str, timeout: int = 30,
                       min_chars: int = 1200) -> tuple[str, dict, str]:
     """Pull one posting's text. Returns (text, meta, status).
@@ -162,10 +216,25 @@ def fetch_description(url: str, timeout: int = 30,
     drift, and the scan would keep listings the tailor step already knew were
     404.
     """
+    hop = normalize_url(url)
+    # One session for the whole fetch, so a cookie set by one hop reaches the next
+    # (as it did when requests followed redirects itself). It never follows a
+    # redirect: each hop is checked below. Its headers are only these two, so
+    # nothing like Authorization can travel to another host; a cookie is sent
+    # only to the host that set it.
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en"})
     try:
-        r = requests.get(normalize_url(url),
-                         headers={"User-Agent": UA, "Accept-Language": "en-US,en"},
-                         timeout=timeout, allow_redirects=True)
+        for _ in range(MAX_REDIRECTS + 1):
+            r = session.get(hop, timeout=timeout, allow_redirects=False)
+            if not r.is_redirect:
+                break
+            # A listing may send us anywhere; only a public web address is followed.
+            hop = urljoin(hop, r.headers["location"])
+            if not public_web_address(hop):
+                return "", {"final_url": hop}, "error"
+        else:
+            return "", {"final_url": hop}, "error"      # too many redirects
     except requests.RequestException:
         return "", {}, "error"
 
@@ -173,7 +242,7 @@ def fetch_description(url: str, timeout: int = 30,
         return "", {"final_url": r.url}, "dead"
     if not r.ok:
         return "", {"final_url": r.url}, "error"
-    return describe(r.text, r.url, min_chars)
+    return describe(page_text(r), r.url, min_chars)
 
 
 def describe(html: str, url: str, min_chars: int = 1200) -> tuple[str, dict, str]:
@@ -224,7 +293,7 @@ def save_posting(path: str, where: str, meta: dict, text: str) -> None:
 def main() -> int:
     # Piped, stdout is block-buffered and stderr is not, so a verdict printed
     # to stderr would land above the report it ends.
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
     ap.add_argument("--out", help="file to write the posting text to")
@@ -232,6 +301,9 @@ def main() -> int:
                     help="below this the description is treated as unusable")
     ap.add_argument("--timeout", type=int, default=30)
     args = ap.parse_args()
+    if args.out and not out_allowed(args.out):
+        raise SystemExit(f"--out must be a file under {' or '.join(OUT_FOLDERS)}/, "
+                         f"not {args.out}")
 
     text, meta, status = fetch_description(args.url, args.timeout, args.min_chars)
     where = meta.get("final_url", args.url)

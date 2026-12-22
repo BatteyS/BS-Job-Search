@@ -20,7 +20,8 @@ PRIVATE = ["profile/profile.md", "profile/filters.yaml", "profile/applications.y
            "content/story.md", "content/contact.local.md", "CLAUDE.local.md",
            "digests/2026-08-12.md", "data/seen.sqlite", "sources/companies.yaml",
            "sources/seed_companies.txt", "sources/adzuna.local.yaml",
-           "Applications/Acme/Analyst.pdf", "Resume/.vscode/settings.json"]
+           "Applications/Acme/Analyst.pdf", "Resume/.vscode/settings.json",
+           ".claude/hooks/export_due.py", "tests/test_export_due.py"]
 SHARED = ["scripts/fetch_jobs.py", ".claude/skills/setup/SKILL.md", "presets/metros.yaml",
           "examples/nurse-sacramento/master.md", "content/story.example.md", "LICENSE",
           "Resume/LaTeX/template.tex", "tests/test_export.py", "scripts/tracker.py",

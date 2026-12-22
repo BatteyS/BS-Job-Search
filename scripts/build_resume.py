@@ -580,7 +580,7 @@ def run_pdflatex(texpath: str, build: str) -> str:
     r = subprocess.run(
         [latex.pdflatex(), "-interaction=nonstopmode", "-halt-on-error",
          "-file-line-error", "-output-directory", build, texpath],
-        capture_output=True, text=True, timeout=180)
+        capture_output=True, text=True, errors="replace", timeout=180)
     return r.stdout or ""
 
 
@@ -614,7 +614,7 @@ def page_count(pdf: str) -> tuple[int, str]:
     reason, so the reason now travels with the 0.
     """
     try:
-        r = subprocess.run(["pdfinfo", pdf], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["pdfinfo", pdf], capture_output=True, text=True, errors="replace", timeout=30)
         m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
         if m:
             return int(m.group(1)), ""
@@ -1084,7 +1084,7 @@ def drop_one(plan: Plan) -> str | None:
 def main() -> int:
     # Piped, stdout is block-buffered and stderr is not, so NOT FILED landed
     # above the report it ends, where a skill reading the tail missed it.
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", metavar="JSON",
                     help="what to put on the page, in order. See resolve_manifest().")

@@ -308,7 +308,7 @@ def _show(label: str, fragment: str, found: str | None) -> str:
 def main() -> int:
     # Piped, stdout is block-buffered and stderr is not, so NOT FILED would
     # land above the report it ends.
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--prep", required=True, metavar="JSON", help="the prep file")
     ap.add_argument("--company", help="file under Applications/<company>/")

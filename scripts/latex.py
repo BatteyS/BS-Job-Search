@@ -89,7 +89,7 @@ def missing_in(bindir: str) -> list[str]:
     if not os.path.isfile(kpse):
         return []
     try:
-        r = subprocess.run([kpse, *FILES], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([kpse, *FILES], capture_output=True, text=True, errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return []
     found = {os.path.basename(line.strip()) for line in r.stdout.splitlines() if line.strip()}

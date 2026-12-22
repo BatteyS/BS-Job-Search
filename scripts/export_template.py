@@ -54,6 +54,9 @@ ENGINE = [
     "Resume/LaTeX/template.tex", "Resume/LaTeX/letter.tex",
 ]
 
+# Tests of this repository's own tooling, which the template does not get.
+PRIVATE = ["tests/test_export_due.py"]
+
 # Where ui/phone.py records phone access (core.REMOTE), per machine and never
 # tracked: this Mac's tailnet address and the Tailscale login the page answers.
 REMOTE = "data/ui-remote.json"
@@ -71,7 +74,7 @@ PHONE = re.compile(r"(?<![\d.])\(?(\d{3})\)?[ .-](\d{3})[ .-]\d{4}(?![\d.])")
 
 
 def is_engine(path: str) -> bool:
-    return any(fnmatch.fnmatch(path, pattern) for pattern in ENGINE)
+    return path not in PRIVATE and any(fnmatch.fnmatch(path, pattern) for pattern in ENGINE)
 
 
 def git_files(*args: str) -> list[str]:

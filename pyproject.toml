@@ -30,6 +30,9 @@ dependencies = [
     "claude-agent-sdk>=0.2",
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    # Windows has no system time-zone database; ui/usage.py needs one to read
+    # a /usage reset time such as "(America/Chicago)".
+    "tzdata>=2024",
 ]
 
 [project.optional-dependencies]
