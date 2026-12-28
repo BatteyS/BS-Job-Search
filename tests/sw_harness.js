@@ -41,7 +41,7 @@ const caches = {
 
 // ------------------------------------------------------------------ the Mac
 
-const mac = { drawing: "a1", page: "<title>BS Job Search v1.90</title><body>Job Search</body>", asked: [] };
+const mac = { drawing: "a1", page: "<title>BS Job Search v1.90</title><body>Job Search</body>", asked: [], snapshot: { etag: "s1", answers: { "/api/digests": [] } } };
 
 async function macFetch(input) {
   const url = new URL(key(input));
@@ -53,7 +53,7 @@ async function macFetch(input) {
   if (p === "/app.js" || p === "/tokens.css" || p === "/style.css") return answer("code", "text/javascript", { ETag: '"1"' });
   if (p === "/manifest.webmanifest") return answer(`{"drawing": "${mac.drawing}"}`, "application/manifest+json");
   if (p.endsWith(".png")) return answer(`${p.slice(1)} drawn as ${mac.drawing}`, "image/png");
-  if (p === "/api/snapshot") return answer(JSON.stringify({ etag: "s1", answers: { "/api/digests": [] } }), "application/json");
+  if (p === "/api/snapshot") return answer(JSON.stringify(mac.snapshot), "application/json");
   return new Response("not found", { status: 404 });
 }
 
@@ -132,6 +132,12 @@ function stored() {
   seen.touchIcon = await second.get("/apple-touch-icon.png?v=b2");
   seen.oldIcon = await second.get("/favicon.png?v=a1");
   seen.settings = await (await (await caches.open("bs-job-search-1")).match(ORIGIN + "/__settings")).json();
+
+  // A tick saved on the Mac: the page asks for a fresh copy, which says nothing back.
+  mac.snapshot = { etag: "s2", answers: { "/api/digests": [1] } };
+  const third = worker("b2");
+  await third.lifecycle("message", { type: "refresh", quiet: true });
+  seen.afterWrite = { digests: await (await (await caches.open("bs-job-search-1")).match(ORIGIN + "/api/digests")).json(), told: third.told };
 
   // Another app is set up at this address: its page, not Job Search's.
   mac.page = "<title>Personal Finance</title>";

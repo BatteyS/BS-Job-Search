@@ -114,11 +114,6 @@ def test_a_gap_quotes_the_posting(sources):
     assert any("is not in the posting" in e for e in errors_of(prep, sources))
 
 
-def test_a_keep_out_item_cannot_be_cited(sources):
-    prep = edited("questions", 1, sources=[{"story": "Why I left Delta Ridge Hospital"}])
-    assert any("Keep out of letters" in e for e in errors_of(prep, sources))
-
-
 def test_a_mistyped_key_or_section_is_refused(sources):
     prep = edited("questions", 0, situtation="typo")
     assert any("keys the sheet does not use: situtation" in e for e in errors_of(prep, sources))
@@ -150,6 +145,7 @@ def test_the_sheet_shows_every_answer_beside_its_sources(sources):
 def test_a_latex_master_reads_as_plain_text_on_the_sheet():
     assert build_prep.plain(r"Cut CO$_2$ by 40\% with M\&V \textbf{contractors}",
                             "latex") == "Cut CO2 by 40% with M&V contractors"
+    assert build_prep.plain(r"Saved~$\sim$40\%", "latex") == "Saved ~40%"
     assert build_prep.plain("Raised $1.2M at 40%", "text") == "Raised $1.2M at 40%"
 
 

@@ -12,6 +12,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
+import types
 
 import pytest
 import yaml
@@ -140,6 +143,15 @@ def test_read_digest_keeps_the_text_and_drops_the_boxes(repo):
     assert one["already_built"] is True
 
 
+def test_a_second_run_that_starts_its_numbers_again_loses_no_entry(repo):
+    (repo / "digests" / "2026-11-03.md").write_text(
+        "### 1. Acme\nabout Acme\n### 2. Cedar\nabout Cedar\n## Run 2\n### 1. Birch\nabout Birch\n",
+        encoding="utf-8")
+    entries = core.read_digest("2026-11-03")["entries"]
+    assert [(e["n"], e["company"], e["body"]) for e in entries] == [
+        (1, "Acme", "about Acme"), (1, "Birch", "about Birch"), (2, "Cedar", "about Cedar")]
+
+
 # -------------------------------------------------------------- verdicts
 
 def test_verdicts_wait_until_settled_then_append_once(repo):
@@ -158,6 +170,39 @@ def test_verdicts_wait_until_settled_then_append_once(repo):
     assert "| 1 | Acme Energy — Project Engineer | 84 | Sacramento |" in text
     with pytest.raises(ValueError, match="already"):
         core.append_feedback("2026-11-02")
+
+
+def test_apply_and_skip_both_ticked_holds_the_append(repo):
+    """The digest list counts such an entry as to settle, and the verdicts did
+    not, so Append went ahead and left it out of both tables."""
+    core.mark_entry("2026-11-02", 1, apply=True)
+    core.mark_entry("2026-11-02", 1, skip=True, skip_reason="too far")
+    assert core.list_digests()[0]["conflicts"] == 1
+    v = core.verdicts_section("2026-11-02")
+    assert v["settle"] == ["#1 Acme Energy — Project Engineer: apply ticked with skip -- "
+                           "untick skip, or apply"]
+    with pytest.raises(ValueError, match="settle"):
+        core.append_feedback("2026-11-02")
+    assert (repo / "profile" / "feedback.md").read_text(encoding="utf-8") == "# Feedback\n"
+
+    core.mark_entry("2026-11-02", 1, apply=False)
+    assert core.append_feedback("2026-11-02") == "profile/feedback.md"
+    assert "| 1 | Acme Energy — Project Engineer | 84 | too far |" in (
+        repo / "profile" / "feedback.md").read_text(encoding="utf-8")
+
+
+def test_a_later_tick_does_not_let_the_same_date_append_again(repo):
+    """The guard once matched the whole heading, counts included, so any tick
+    after an append let the same date in a second time."""
+    core.mark_entry("2026-11-02", 1, skip=True, skip_reason="too far")
+    core.append_feedback("2026-11-02")
+    core.mark_entry("2026-11-02", 1, skip=False, apply=True)
+    assert core.verdicts_section("2026-11-02")["section"].startswith(
+        "### 2026-11-02 — 3 scored, 2 apply, 1 skip")
+    with pytest.raises(ValueError, match="already has a section for 2026-11-02"):
+        core.append_feedback("2026-11-02")
+    text = (repo / "profile" / "feedback.md").read_text(encoding="utf-8")
+    assert text.count("### 2026-11-02") == 1 and "— 3 scored, 1 apply, 2 skip" in text
 
 
 # ---------------------------------------------------------- applications
@@ -314,6 +359,18 @@ def test_a_key_file_keeps_everything_else_it_holds(fresh):
                                     "agencies": ["DOE"]}
 
 
+@pytest.mark.parametrize("text", ["app_id oldid\napp_key: old\n", "- a list\n"])
+def test_a_key_file_that_does_not_load_is_named_without_the_key(fresh, text):
+    path = fresh / "sources/adzuna.local.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="adzuna.local.yaml does not load") as refused:
+        core.save_keys("adzuna", {"app_id": "abc", "app_key": "TYPEDSECRET"})
+    assert "TYPEDSECRET" not in str(refused.value)
+    assert refused.value.__cause__ is refused.value.__context__ is None
+    assert path.read_text(encoding="utf-8") == text
+    assert not core.key_status()[0]["saved"]
+
+
 @pytest.mark.parametrize("name,values", [
     ("indeed", {"key": "x"}),                                    # takes no key
     ("adzuna", {"app_id": "abc"}),                               # a field missing
@@ -424,7 +481,7 @@ def _serve(health: dict | None):
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     return server
 
 
@@ -593,8 +650,10 @@ server.app.get("/api/stuck")(lambda: threading.Event().wait())   # never returns
 # The real beat and deadline (2 and 30 seconds) scaled down, the deadline still
 # many beats long: a stream cancelled just after a beat ends a whole beat later.
 # With both at 2, the quit below, which lands about on a beat, could cut off the
-# stream as though it would never end.
+# stream as though it would never end. The 3 seconds uvicorn gives open requests
+# are scaled down too.
 server.STREAM_BEAT = 0.25
+server.SHUTDOWN_GRACE = 0.5
 server.EXIT_DEADLINE = 2
 sys.argv = ["server.py", "--no-open", "--port", port]
 server.main()
@@ -745,6 +804,35 @@ def test_starting_a_skill_ends_one_that_waits_for_a_reply(monkeypatch):
         runs.start_skill("cover-letter")
 
 
+def test_skills_start_one_at_a_time_and_not_under_an_update(monkeypatch):
+    import claude_run
+
+    def start(name, *a, **k):
+        time.sleep(0.05)
+        return types.SimpleNamespace(id=str(time.monotonic()), name=name, status="running",
+                                     summary=lambda: {"kind": "claude"})
+    monkeypatch.setattr(claude_run, "start_skill", start)
+    runs = core.Runs()
+    with core._exclusive(runs), pytest.raises(RuntimeError, match="update or a backup"):
+        runs.start_skill("job-scan")
+    with core._git_lock:                       # the page's quiet fetch: it changes no file
+        core.Runs().start_skill("job-scan")
+
+    refused = []
+
+    def click():
+        try:
+            runs.start_skill("job-scan")
+        except RuntimeError as exc:
+            refused.append(str(exc))
+    clicks = [threading.Thread(target=click) for _ in range(2)]
+    for t in clicks:
+        t.start()
+    for t in clicks:
+        t.join()
+    assert len(runs.list()) == 1 and refused == ["job-scan is still running; end it first"]
+
+
 def test_what_a_run_filed_is_listed_by_when_it_was_written(repo):
     apps = repo / "Applications"
     resume = apps / "Acme Energy" / "Project Engineer.pdf"
@@ -815,6 +903,18 @@ def test_a_digest_is_written_whole_through_a_file_beside_it(repo):
     core.mark_entry("2026-11-02", 1, apply=True)
     assert sorted(p.name for p in (repo / "digests").iterdir()) == ["2026-11-02.md"]
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_a_digest_write_that_fails_leaves_the_marks_as_they_were(repo, monkeypatch):
+    def fail(*args):
+        raise OSError("disk full")
+
+    before = digest_text(repo)
+    monkeypatch.setattr(digest_applies.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        core.mark_entry("2026-11-02", 1, apply=True)
+    assert digest_text(repo) == before
+    assert [p.name for p in (repo / "digests").iterdir()] == ["2026-11-02.md"]
 
 
 def _answer(method: str, path: str, body: dict) -> tuple[int, dict]:
@@ -1096,16 +1196,56 @@ def test_the_phones_choices_default_to_profile_kept_and_documents_not():
     assert not doc.match("/api/applications") and not doc.match("/api/applications/status/x/y")
 
 
+def test_a_tab_change_slides_in_tab_order():
+    """app.js slides <main> the way the tabs run (style.css), from the order of
+    TABS, which must be the order the page shows them in. The kit's `overflow:
+    clip` would lose the page's scroll here, so <body> clips sideways only."""
+    import re
+    ui = os.path.join(os.path.dirname(__file__), os.pardir, "ui")
+    read = {}
+    for name in ("index.html", "app.js", "style.css"):
+        with open(os.path.join(ui, name), encoding="utf-8") as fh:
+            read[name] = fh.read()
+    tabs = re.findall(r'"(\w+)"', re.search(r"const TABS = \[(.*?)\]", read["app.js"]).group(1))
+    assert tabs == re.findall(r'<button data-tab="(\w+)">', read["index.html"])
+    assert "slideTo(TABS.indexOf(name) < TABS.indexOf(from), draw)" in read["app.js"]
+    assert "t !== currentTab) showTab(t)" in read["app.js"]
+    assert "body { overflow-x: clip; }" in read["style.css"]
+    assert "overflow: clip" not in read["style.css"]
+
+
 def test_the_page_follows_the_devices_light_or_dark_setting():
     """tokens.css is dark unless the page opts in: data-theme="auto" picks the warm
     off-white palette on a device set to light, here and on the demo landing page."""
     ui = os.path.join(os.path.dirname(__file__), os.pardir, "ui")
     with open(os.path.join(ui, "index.html"), encoding="utf-8") as fh:
         page = fh.read()
-    assert '<html lang="en" data-theme="auto">' in page
+    assert '<html lang="en" data-theme="auto" data-motion>' in page
     assert page.index('href="tokens.css"') < page.index('href="style.css"')
     assert 'content="#f9eee2" media="(prefers-color-scheme: light)"' in page
     with open(os.path.join(ui, "tokens.css"), encoding="utf-8") as fh:
         assert ':root[data-theme="auto"]' in fh.read()
     with open(os.path.join(ui, "build_demo.py"), encoding="utf-8") as fh:
         assert '<html lang="en" data-theme="auto">' in fh.read().split('LANDING = """', 1)[1]
+
+
+def test_a_screen_reader_hears_the_status_line_and_which_tab_is_open():
+    """The status line, where "Saved #3" and errors appear, is a polite live region,
+    so they are read out. The skip-reason box has a name of its own, which a
+    placeholder stops being once something is typed. The open tab, digest,
+    application and profile file carry aria-current beside the class that styles
+    them, set and cleared by the one helper."""
+    import re
+    with open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    assert '<span id="status" class="status" role="status" aria-live="polite"></span>' in page
+    with open(os.path.join(ROOT, "ui", "app.js"), encoding="utf-8") as fh:
+        js = fh.read()
+    reason = re.search(r'const reason = el\("input", \{([^}]*)\}', js).group(1)
+    assert '"aria-label": "Skip reason"' in reason
+    assert 'if (on) node.setAttribute("aria-current", kind); else node.removeAttribute("aria-current");' in js
+    assert 'markCurrent(b, b.dataset.tab === name, "page")' in js
+    for where in ("b.dataset.date === date", "b.dataset.app === appOpen", "b === btn"):
+        assert f"markCurrent(b, {where})" in js
+    # Only the tab panels, which are not announced as current, keep the bare class.
+    assert re.findall(r'(\w+)\.classList\.toggle\("active"', js) == ["node", "t"]

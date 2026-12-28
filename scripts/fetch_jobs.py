@@ -14,7 +14,6 @@ Scale design (built for hundreds to low thousands of boards, not 40):
     night to discard ~99% of it.
   * Per-host concurrency caps (in ats_adapters.HOST_LIMITS). All boards of one
     vendor share a host, so this -- not --workers -- prevents rate limiting.
-  * Board-response hashing: an unchanged board skips its detail work.
   * Per-board isolation: one failing board never aborts a run. Three
     consecutive failures raise a stale_boards warning.
   * Batched SQLite writes in WAL mode.
@@ -630,8 +629,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   url TEXT, posted_at TEXT, first_seen TEXT, last_seen TEXT,
   clusters TEXT, comp_min INT, comp_max INT, status TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-CREATE INDEX IF NOT EXISTS idx_jobs_seen ON jobs(last_seen);
 CREATE TABLE IF NOT EXISTS boards (
   ats TEXT, token TEXT, company TEXT, last_run TEXT, last_ok TEXT,
   consecutive_failures INT DEFAULT 0, last_count INT, list_hash TEXT,
@@ -857,6 +854,10 @@ def main() -> int:
         return adzuna_source.search(active, locations=locations, max_days=max_age,
                                     clusters_cfg=cl_cfg)
 
+    def skipped(source: str, e: BaseException) -> None:
+        kind = "" if isinstance(e, SystemExit) else f"{type(e).__name__}: "
+        log(f"{source} skipped: {kind}{e}")
+
     background = ThreadPoolExecutor(max_workers=3)
     pending: dict[str, object] = {}
     board_status: dict = {}
@@ -882,8 +883,8 @@ def main() -> int:
             pending["usajobs"] = background.submit(
                 timed, usajobs_source.search, active, locations=locations,
                 max_days=max_age, clusters_cfg=cl_cfg, agencies=agencies)
-        except SystemExit as e:
-            log(f"usajobs skipped: {e}")
+        except (SystemExit, Exception) as e:
+            skipped("usajobs", e)
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futs = {pool.submit(list_board, c): c for c in companies}
@@ -997,8 +998,8 @@ def main() -> int:
     for name, fut in pending.items():
         try:
             jobs, took = fut.result()
-        except SystemExit as e:
-            log(f"{name} skipped: {e}")
+        except (SystemExit, Exception) as e:    # one source never ends the scan
+            skipped(name, e)
             continue
         if name == "scraped boards":
             for line in board_status.values():
@@ -1184,13 +1185,15 @@ def main() -> int:
             "last_count=excluded.last_count, list_hash=excluded.list_hash", board_rows)
         con.commit()
 
-    stale = con.execute(
+    # Only boards read this run: one replaced in companies.yaml keeps its old row.
+    read = {(r[0], str(r[1])) for r in board_rows}
+    stale = [r for r in con.execute(
         "SELECT company, ats, token, consecutive_failures FROM boards "
-        "WHERE consecutive_failures >= 3 ORDER BY consecutive_failures DESC").fetchall()
-    empty = con.execute(
+        "WHERE consecutive_failures >= 3 ORDER BY consecutive_failures DESC") if r[1:3] in read]
+    empty = [r for r in con.execute(
         "SELECT company, ats, token, consecutive_empty FROM boards "
         "WHERE consecutive_empty >= ? ORDER BY consecutive_empty DESC",
-        (EMPTY_RUNS_BEFORE_WARNING,)).fetchall()
+        (EMPTY_RUNS_BEFORE_WARNING,)) if r[1:3] in read]
 
     os.makedirs(args.out_dir, exist_ok=True)
     outpath = os.path.join(args.out_dir,
@@ -1227,8 +1230,8 @@ def main() -> int:
         f"dup {st.duplicates} | enriched {st.enriched}")
     log(f"CANDIDATES: {st.candidates}" + (f"  (clipped {st.clipped})" if st.clipped else ""))
     if stale:
-        log(f"WARNING: {len(stale)} board(s) failing 3+ runs: "
-            f"{', '.join(r[0] for r in stale[:6])}")
+        log(f"WARNING: {len(stale)} board(s) failing 3+ runs, may have moved -- "
+            f"re-check with detect_ats.py: {', '.join(r[0] for r in stale[:6])}")
     if empty:
         log(f"WARNING: {len(empty)} board(s) empty {EMPTY_RUNS_BEFORE_WARNING}+ runs in a "
             f"row, probably moved -- re-check with detect_ats.py: "

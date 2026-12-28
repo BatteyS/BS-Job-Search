@@ -113,22 +113,16 @@ def read_digest(date: str) -> dict:
         if digest_applies.RE_HEADING.match(line):
             break
         preamble.append(line)
-    bodies = {n: [l for l in body if not digest_applies.RE_CHECKBOX.match(l)]
-              for n, _, body in digest_applies.entry_blocks(lines)}
-
-    r = digest_applies.parse(path)
-    seen: dict[int, dict] = {}
-    for key in ("apply", "skip", "conflicts", "letter_only", "unmarked"):
-        for e in r[key]:
-            seen.setdefault(e["n"], e)
-    entries = sorted(seen.values(), key=lambda e: e["n"])
-    for e in entries:
-        e["body"] = "\n".join(bodies.get(e["n"], [])).strip("\n")
+    # Paired by place in the file: a second run may have started its numbers again.
+    entries = digest_applies.read_entries(path)
+    for e, (_, _, body) in zip(entries, digest_applies.entry_blocks(lines)):
+        e["body"] = "\n".join(l for l in body
+                              if not digest_applies.RE_CHECKBOX.match(l)).strip("\n")
     return {
         "date": date,
         "preamble": "\n".join(preamble).strip("\n"),
-        "entries": entries,
-        "total_entries": r["total_entries"],
+        "entries": sorted(entries, key=lambda e: e["n"]),
+        "total_entries": len(entries),
     }
 
 
@@ -154,7 +148,8 @@ def verdicts_section(date: str) -> dict:
 
 def append_feedback(date: str) -> str:
     """Append a digest's verdicts to profile/feedback.md. Refuses while anything
-    needs settling, and refuses a second copy of the same date."""
+    needs settling, and refuses a second section for the same date, whatever
+    its counts: the scan would otherwise read that digest's verdicts twice."""
     v = verdicts_section(date)
     if v["settle"]:
         raise ValueError("settle these first: " + "; ".join(v["settle"]))
@@ -165,9 +160,10 @@ def append_feedback(date: str) -> str:
 def _append_feedback(date: str, v: dict) -> str:
     path = os.path.join(ROOT, "profile", "feedback.md")
     existing = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-    heading = v["section"].splitlines()[0]
-    if heading in existing:
-        raise ValueError(f"feedback.md already has a section for {date}")
+    # The date alone, not the whole heading: its counts change with every tick.
+    if re.search(rf"^#+[ \t]+{re.escape(date)}(?!\S)", existing, re.M):
+        raise ValueError(f"feedback.md already has a section for {date}: "
+                         "edit that one by hand")
     with open(path, "a", encoding="utf-8") as fh:
         if existing and not existing.endswith("\n"):
             fh.write("\n")
@@ -514,7 +510,12 @@ def save_keys(name: str, values: dict) -> str:
         if not n:
             text = (text.rstrip("\n") + "\n" if text.strip() else "") + line + "\n"
     import yaml
-    back = yaml.safe_load(text) or {}
+    try:
+        back = yaml.safe_load(text) or {}
+    except yaml.YAMLError:   # its text quotes the line, which may be the key just typed
+        back = None
+    if not isinstance(back, dict):
+        raise ValueError(f"{rel} does not load; fix or delete it, then save again")
     if any(back.get(f) != v for f, v in clean.items()):
         raise ValueError(f"{rel} would not read back as typed, so nothing was saved")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -819,13 +820,16 @@ class Runs:
     def start_skill(self, name: str, params: dict | None = None,
                     resume: str | None = None, prompt: str | None = None):
         import claude_run   # here, not at the top: it needs the Agent SDK only when a run starts
-        active = self.active_claude()
-        if active is not None and active.status in WORKING:
-            raise RuntimeError(f"{active.name} is still {active.status}; end it first")
-        if active is not None:   # idle: its turn is over, and Past runs can resume it
-            active.stop()
-        run = claude_run.start_skill(name, params, resume=resume, prompt=prompt)
-        self.add(run)
+        with _start_lock:
+            if _changing:
+                raise RuntimeError(CHANGING)
+            active = self.active_claude()
+            if active is not None and active.status in WORKING:
+                raise RuntimeError(f"{active.name} is still {active.status}; end it first")
+            if active is not None:   # idle: its turn is over, and Past runs can resume it
+                active.stop()
+            run = claude_run.start_skill(name, params, resume=resume, prompt=prompt)
+            self.add(run)
         return run
 
     def commands(self) -> list[dict]:
@@ -984,6 +988,12 @@ RE_LABEL = re.compile(r"BS-Job-Search-(v\d+(?:\.\d+)*)")
 # Hosts that answer a stranger over https, so a backup there can be checked
 # for being public even when this copy reaches it over ssh.
 PUBLIC_HOSTS = ("github.com", "gitlab.com", "bitbucket.org", "codeberg.org")
+# Their other ssh names, for networks that block port 22.
+SSH_NAMES = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com",
+             "altssh.bitbucket.org": "bitbucket.org"}
+# What git says when a host answered and would not show a stranger the repository.
+REFUSED = re.compile(r"authentication failed|could not read (username|password)"
+                     r"|repository\b.*not found|error: 40[134]\b", re.I)
 
 ABOUT = {
     "clone": "Cloned from the template, so updates come straight from it. It is not backed "
@@ -1012,6 +1022,11 @@ class Stop(Exception):
 
 _git_lock = threading.Lock()                    # one fetch, update or backup at a time
 WRITE_WAIT = 5.0                                # seconds a page write waits for one
+CHANGING = "An update or a backup is changing this copy's files. Try again once it has finished."
+# One skill start at a time, and none while an update or a backup has the files
+# (_changing). The page's own quiet fetch changes none, so it holds up no start.
+_start_lock = threading.Lock()
+_changing = False
 
 
 @contextlib.contextmanager
@@ -1020,8 +1035,7 @@ def writing():
     the git lock, so none lands in the middle of an update's merge or a backup's
     commit. A write waits a few seconds for one to finish, then says so."""
     if not _git_lock.acquire(timeout=WRITE_WAIT):
-        raise Stop("An update or a backup is changing this copy's files. "
-                   "Try again once it has finished.")
+        raise Stop(CHANGING)
     try:
         yield
     finally:
@@ -1187,19 +1201,33 @@ def _shown(url: str) -> str:
     return f"{split[0]}/{split[1]}" if split else url
 
 
+def _ssh_host(host: str) -> str:
+    """The host ssh really reaches for `host`, which may be an alias in
+    ~/.ssh/config; `host` itself when ssh cannot say. Nothing is contacted."""
+    if host.lower() not in PUBLIC_HOSTS + tuple(SSH_NAMES):
+        try:
+            r = subprocess.run(["ssh", "-G", "--", host], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, errors="replace", timeout=5)
+            m = re.search(r"^hostname (\S+)", r.stdout, re.M)
+            host = m.group(1) if m else host
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return SSH_NAMES.get(host.lower(), host.lower())
+
+
 def _readable_by_anyone(url: str) -> bool:
     """Whether anyone can read the repository at `url` without signing in. It
     asks as a stranger would, over https with git's credential helpers off, so
     only an address on a network is asked about, and one found private is not
-    asked about again."""
+    asked about again. Raises Stop when there was no clear answer."""
     split = _split_url(url)
     if split is None:
         return False
     u = url.strip()
     if re.match(r"^https?://", u, re.I):
         address = re.sub(r"^(https?://)[^/@]*@", r"\1", u)
-    elif split[0].lower() in PUBLIC_HOSTS:
-        address = f"https://{split[0]}/{split[1]}.git"
+    elif (host := _ssh_host(split[0])) in PUBLIC_HOSTS:
+        address = f"https://{host}/{split[1]}.git"
     else:
         return False                    # an ssh host of its own: no stranger's way in
     if address in _private:
@@ -1208,6 +1236,8 @@ def _readable_by_anyone(url: str) -> bool:
              address, "HEAD", timeout=30, env={"GIT_ASKPASS": "", "SSH_ASKPASS": ""})
     if r.returncode == 0:
         return True
+    if not REFUSED.search(r.stderr):
+        raise Stop(_network_problem(r, "your backup"))
     _private.add(address)
     return False
 
@@ -1609,15 +1639,19 @@ def _plan_clash(plan: dict, busy: set) -> list[str]:
 def _exclusive(runs=None):
     """One fetch, update or backup at a time, and none while a skill is working,
     so nothing changes files under it."""
-    active = runs.active_claude() if runs is not None else None
-    if active is not None and active.status in ("starting", "running", "waiting"):
-        raise Stop(f"{active.name} is {active.status}. Wait for it to finish, so nothing "
-                   "changes files under it.")
-    if not _git_lock.acquire(blocking=False):
-        raise Stop("An update or a backup is already running. Wait for it to finish.")
+    global _changing
+    with _start_lock:
+        active = runs.active_claude() if runs is not None else None
+        if active is not None and active.status in ("starting", "running", "waiting"):
+            raise Stop(f"{active.name} is {active.status}. Wait for it to finish, so nothing "
+                       "changes files under it.")
+        if not _git_lock.acquire(blocking=False):
+            raise Stop("An update or a backup is already running. Wait for it to finish.")
+        _changing = True
     try:
         yield
     finally:
+        _changing = False
         _git_lock.release()
 
 
@@ -1689,8 +1723,11 @@ def _push(remote: str, branch: str) -> str | None:
     why not, in plain words. Never forced, and never to a repository anyone can
     read."""
     url = _git("remote", "get-url", "--push", remote).stdout.strip()
-    if _readable_by_anyone(url):
-        return PUBLIC.format(url=_shown(url))
+    try:
+        if _readable_by_anyone(url):
+            return PUBLIC.format(url=_shown(url))
+    except Stop as exc:
+        return str(exc)
     r = _git("push", "--quiet", "--porcelain", remote, f"HEAD:refs/heads/{branch}", timeout=120)
     return None if r.returncode == 0 else _network_problem(r, "your backup")
 
@@ -1885,16 +1922,23 @@ def back_up(message: str | None, runs=None) -> dict:
         own = lay["own"]
         if not own:
             raise Stop(NO_BACKUP)
-        paths = sorted({p for _, p in _changes() if _backed_up(p)})
+        changes = [(s, p) for s, p in _changes() if _backed_up(p)]
+        paths = sorted({p for _, p in changes})
         if paths:
             message = _commit_message(message)
         url = _git("remote", "get-url", "--push", own).stdout.strip()
-        if _readable_by_anyone(url):
+        try:
+            public = _readable_by_anyone(url)
+        except Stop:        # no clear answer: commit here, and _push asks again before it pushes
+            public = False
+        if public:
             raise Stop(PUBLIC.format(url=_shown(url)))
         if paths:
             _need_identity()
             listed = "".join(f"{p}\0" for p in paths)
-            _ok("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input=listed)
+            # git add refuses a path whose removal is already staged ("D ").
+            if to_add := "".join(f"{p}\0" for s, p in changes if s[1] != " "):
+                _ok("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input=to_add)
             _ok("commit", "-q", "-m", message, "--pathspec-from-file=-", "--pathspec-file-nul",
                 input=listed)
         saved = f"Saved {_plural(len(paths), 'file')} on this machine"

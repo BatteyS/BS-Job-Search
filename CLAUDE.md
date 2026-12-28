@@ -43,7 +43,8 @@ the user approves it:
   `sources` in `profile/filters.yaml`. Only the user turns one on: `/setup` shows the
   warning, asks about each board separately, and turns on only the boards the user says
   yes to. Scrapers never log in, never use proxies, and keep the fixed pace in
-  `scripts/jobspy_source.py`.
+  `scripts/jobspy_source.py`. `tests/test_jobspy_source.py` holds that pace and the absence
+  of proxies, so a wanted change of pace changes the test too.
 - **US only.** Sources, location matching, and pay parsing assume US postings
   (decided 2026-10-29).
 - **iCIMS was attempted and abandoned.** Its WAF returns HTTP 405 to Python clients.
@@ -55,6 +56,7 @@ the user approves it:
 - **Application statuses are the user's own record.** `profile/applications.yaml` is
   written by the page's Applications tab, or by hand; skills read it and never write it,
   since only the user knows what was sent and what came back (decided 2026-11-03).
+  `.claude/settings.json` denies Claude's edits of it; a script could still write it.
 
 ## Personal data
 

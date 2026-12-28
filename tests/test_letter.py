@@ -91,3 +91,18 @@ def test_stock_phrasing_is_flagged(sources):
     _, errors, warnings = check(letter, sources)
     assert errors == []
     assert any("stock phrasing" in w for w in warnings), warnings
+
+
+def test_a_heading_under_keep_out_stays_kept_out(tmp_path):
+    p = tmp_path / "story.md"
+    p.write_text("## Keep out of letters\n- Salary.\n### Health\n- Surgery.\n## Why\n- Grids.\n",
+                 encoding="utf-8")
+    assert story_passages(str(p)) == (["Grids."], ["Salary.", "Surgery."])
+
+
+@pytest.mark.parametrize("quote, found", [
+    ("5 years of", False), ("15 years", True), ("150", False), ("000 homes", False),
+    ("150,000 homes.", True), ("home", False)])
+def test_a_posting_quote_does_not_start_or_end_inside_a_number_or_word(sources, quote, found):
+    sources.posting = "requires 15 years of work on 150,000 homes."
+    assert bool(sources.resolve("posting", quote)[0]) == found

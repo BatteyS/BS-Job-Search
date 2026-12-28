@@ -9,7 +9,8 @@ Run it again while the page is up and it opens the running page instead.
 
 It listens on 127.0.0.1 only and has no login, because it reads your resume
 facts and your keys' presence: anyone who can reach it can read them. Leave it
-that way. uv installs its packages with the rest; without uv,
+that way. The one other door, off unless it is set up, answers only a web server
+that signs people in (ui/gate.py). uv installs its packages with the rest; without uv,
 `pip install fastapi uvicorn claude-agent-sdk`.
 
 The routes are thin. What they do is in core.py, which the tests cover.
@@ -38,6 +39,7 @@ except ImportError:
                      "which installs them, or: pip install fastapi uvicorn claude-agent-sdk")
 
 import core  # noqa: E402
+import gate  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -85,7 +87,8 @@ SERVER = None
 
 
 class OnlyThisPage:
-    """Refuses what core.refusal() refuses, before any route sees it. Plain
+    """Refuses what core.refusal() refuses, before any route sees it. What
+    came through the gated listener has passed gate.Gate's check instead. Plain
     ASGI rather than a FastAPI middleware, so the runs' streams pass through
     untouched."""
 
@@ -95,6 +98,7 @@ class OnlyThisPage:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             idle.touch()
+        if scope["type"] == "http" and gate.KEY not in scope:
             headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
             why = core.refusal(headers.get("host"), headers.get("origin"),
                                headers.get("tailscale-user-login"),
@@ -161,7 +165,13 @@ def index(request: Request):
     """The page, tagged by what it holds: the phone's copy (ui/sw.js) asks
     again each open and reloads only when the tag changes."""
     import hashlib
-    body = page_html().encode("utf-8")
+    page = page_html()
+    if gate.KEY in request.scope:
+        # app.js then keeps no copy, and the manifest is asked for with the
+        # sign-in's cookie, which a browser otherwise leaves off.
+        page = page.replace("<html ", "<html data-gated ", 1).replace(
+            '<link rel="manifest"', '<link rel="manifest" crossorigin="use-credentials"', 1)
+    body = page.encode("utf-8")
     tag = f'"{hashlib.sha256(body).hexdigest()[:24]}"'
     headers = {**FRESH, "Content-Security-Policy": CSP, "ETag": tag}
     held = [t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")]
@@ -187,10 +197,12 @@ def style_css():
 
 
 @app.get("/sw.js")
-def sw_js():
+def sw_js(request: Request):
     """The phone's copy of the page (ui/sw.js): app.js registers it only off
     the Mac, and it keeps what /api/snapshot sends. Named with the icon's
     fingerprint (icon.stamp_worker), so a new drawing is a new worker."""
+    if gate.KEY in request.scope:
+        raise HTTPException(404, "no copy is kept through the gate")
     import icon as drawn
     with open(os.path.join(HERE, "sw.js"), encoding="utf-8") as fh:
         script = drawn.stamp_worker(fh.read())
@@ -234,12 +246,13 @@ def favicon(v: str = ""):
 # ---------------------------------------------------------------- digests
 
 @app.get("/api/health")
-def health():
+def health(request: Request):
     """Which page this is, and for which folder: a second start reads it, and
     so does ui/launch.sh. `started` tells the page a restarted server from the
     one it loaded from, and `restart` says whether it can restart itself."""
     return {"app": core.APP_NAME, "root": core.ROOT, "started": core.STARTED,
-            "restart": core.launcher() is not None or core.by_launchd(),
+            "restart": (gate.KEY not in request.scope
+                        and (core.launcher() is not None or core.by_launchd())),
             "launchd": core.by_launchd(), "working": runs.working(), "git": core.git_busy(),
             "version": core.version_text()}
 
@@ -639,6 +652,8 @@ def main() -> None:
                     help="serve on the socket launchd holds for the page (ui/phone.py sets that "
                          "up; ui/launch.sh --launchd passes this)")
     args = ap.parse_args()
+    for name in _claude().PARENT_SESSION:
+        os.environ.pop(name, None)
     if args.launchd:
         serve_for_launchd(args.idle_exit)
         return
@@ -665,7 +680,26 @@ def main() -> None:
                                            timeout_graceful_shutdown=SHUTDOWN_GRACE))
     PORT, SERVER = args.port, server
     watch_idle(server, args.idle_exit)
-    server.run()
+    gated = open_gate(args.port)
+    try:
+        server.run()
+    finally:
+        if gated:
+            gated.stop()
+
+
+def open_gate(port: int):
+    """The gated listener when it is set up (ui/gate.py), else None. A setting
+    that is wrong leaves it off, and says why; the page starts all the same."""
+    try:
+        config = gate.from_env(os.environ, port)
+    except ValueError as exc:
+        print(f"The gated listener is off: {exc}.", flush=True)
+        return None
+    if config and config.port == port and config.bind.startswith("127."):
+        print(f"The gated listener is off: {config.bind}:{port} is the page's own.", flush=True)
+        return None
+    return gate.Listener(app, config, SHUTDOWN_GRACE) if config else None
 
 
 def watch_idle(server, minutes: float) -> None:

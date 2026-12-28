@@ -280,7 +280,12 @@ def _creds(path: str, keys: tuple[str, ...], env: tuple[str, ...]) -> str | None
     if not os.path.exists(path):
         return f"{rel(path)} does not exist"
     import yaml
-    c = yaml.safe_load(open(path, encoding="utf-8")) or {}
+    try:
+        c = yaml.safe_load(open(path, encoding="utf-8")) or {}
+    except (ValueError, yaml.YAMLError):
+        c = None
+    if not isinstance(c, dict):
+        return f"{rel(path)} does not load"        # no more: the error could quote the key
     bad = [k for k in keys if str(c.get(k, "")).strip().lower() in PLACEHOLDERS]
     return f"{rel(path)} still has the example's {', '.join(bad)}" if bad else None
 
@@ -304,12 +309,16 @@ def check_sources(filters: dict) -> None:
     if "boards" in on:
         if os.path.exists(companies):
             import yaml
-            d = yaml.safe_load(open(companies, encoding="utf-8")) or {}
-            n = len(d.get("companies") or []) + len(d.get("manual") or [])
-            report("ok" if n else "optional", "company boards",
-                   f"{n} in {rel(companies)}" if n else
-                   "none listed yet; the aggregators still search",
-                   "" if n else EMPLOYERS)
+            try:
+                d = yaml.safe_load(open(companies, encoding="utf-8")) or {}
+                n = len(d.get("companies") or []) + len(d.get("manual") or [])
+                report("ok" if n else "optional", "company boards",
+                       f"{n} in {rel(companies)}" if n else
+                       "none listed yet; the aggregators still search",
+                       "" if n else EMPLOYERS)
+            except Exception as e:                               # noqa: BLE001
+                report("MISSING", "company boards", f"{rel(companies)} does not load: "
+                       + " ".join(str(e).split()), "fix the line it names")
         else:
             report("optional", "company boards", f"no {rel(companies)}", EMPLOYERS)
 

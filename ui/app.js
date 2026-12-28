@@ -22,6 +22,10 @@ if (location.protocol === "https:" && location.hostname.endsWith(".ts.net")) {
   const mark = $(".brand-mark-link");
   if (mark) mark.href = "https://seanbattey.com/#phone=job-search@" + encodeURIComponent(location.origin + "/");
 }
+// Through the gated listener (ui/gate.py): signed in at a web server, and
+// nothing is kept on this device.
+const GATED = document.documentElement.hasAttribute("data-gated");
+const GATE_GONE = "The page is not answering. Reload to sign in again; if that does not help, it is not running or cannot be reached.";
 // Off the Mac, a service worker (sw.js) keeps a copy of this page and of what
 // it reads on this device, so the icon opens and shows the digests, the
 // applications and the profile files while the Mac cannot be reached. A
@@ -31,7 +35,7 @@ if (location.protocol === "https:" && location.hostname.endsWith(".ts.net")) {
 const NO_COPY_KEY = "bs-job-search.nocopy";
 let noCopy = false;
 try { noCopy = localStorage.getItem(NO_COPY_KEY) === "1"; } catch (e) { /* storage blocked: keep the copy */ }
-const CAN_COPY = !ON_MAC && !DEMO && "serviceWorker" in navigator;
+const CAN_COPY = !ON_MAC && !DEMO && !GATED && "serviceWorker" in navigator;
 const COPY = CAN_COPY && !noCopy;
 if (COPY) {
   navigator.serviceWorker.register("sw.js").catch(() => { /* the Mac answers as before */ });
@@ -56,11 +60,12 @@ async function api(path, opts = {}) {
   // Off the Mac, a change waits a bounded time rather than hanging on a Mac
   // that is asleep, and a short one once the page has seen the Mac away.
   const write = (opts.method || "GET").toUpperCase() !== "GET";
-  const ctl = write && !ON_MAC && window.AbortController ? new AbortController() : null;
+  // Through the gate nothing is cut off: an update or a backup runs for minutes.
+  const ctl = write && !ON_MAC && !GATED && window.AbortController ? new AbortController() : null;
   const timer = ctl && setTimeout(() => ctl.abort(), fromPhone ? 3000 : WRITE_WAIT);
   let r;
   try { r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, ...(ctl ? { signal: ctl.signal } : {}) }); }
-  catch (e) { throw new Error(write && !ON_MAC ? NEEDS_MAC : e.message); }
+  catch (e) { throw new Error(GATED ? GATE_GONE : write && !ON_MAC ? NEEDS_MAC : e.message); }
   finally { if (timer) clearTimeout(timer); }
   noteServed(r);
   if (!r.ok) {
@@ -91,20 +96,57 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+// The open tab or item: the class shows it, aria-current tells a screen reader.
+function markCurrent(node, on, kind = "true") {
+  node.classList.toggle("active", on);
+  if (on) node.setAttribute("aria-current", kind); else node.removeAttribute("aria-current");
+}
+
 // ------------------------------------------------------------------ tabs
 
 for (const b of document.querySelectorAll("nav button")) {
   b.addEventListener("click", () => showTab(b.dataset.tab));
 }
 const loaded = {};
+// The tab asked for, set on the tap: its pane is drawn a moment later.
+let currentTab = null;
 function showTab(name) {
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
-  for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.id === "tab-" + name);
+  const from = currentTab;
+  currentTab = name;
+  for (const b of document.querySelectorAll("nav button")) markCurrent(b, b.dataset.tab === name, "page");
+  const draw = () => {
+    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.id === "tab-" + currentTab);
+    if (NARROW.matches) window.scrollTo(0, 0);
+    document.documentElement.style.setProperty("--slide-top", Math.max(0, $("main").getBoundingClientRect().top) + "px");
+  };
+  // No slide on the first load, or for the tab already shown.
+  if (from === null) draw();
+  else if (from !== name) slideTo(TABS.indexOf(name) < TABS.indexOf(from), draw);
+  else if (NARROW.matches) window.scrollTo(0, 0);
   // Setup checks again each time it is shown: setup runs elsewhere, in Runs.
   if (name === "setup") loadSetup();
   else if (!loaded[name]) { loaded[name] = true; ({ digests: loadDigests, applications: loadApplications, runs: loadRuns, profile: loadProfile })[name](); }
   location.hash = name;
-  if (NARROW.matches) window.scrollTo(0, 0);
+}
+
+// Slides <main> when the tab changes (style.css). From the SB design system
+// (snippets/tab-slide.js). `draw` runs without the slide where the browser
+// cannot animate, or the person asks for less motion.
+let lastSlide = null;
+function slideTo(back, draw) {
+  const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (calm || !document.startViewTransition) return draw();
+  const root = document.documentElement;
+  root.classList.remove("slide-forward", "slide-back", "slide-live");
+  root.classList.add(back ? "slide-back" : "slide-forward");
+  const slide = (lastSlide = document.startViewTransition(() => {
+    draw();
+    if (lastSlide === slide) root.classList.add("slide-live"); // from here the new content moves, and takes taps
+  }));
+  slide.ready.catch(() => {}); // a newer tap cut this one short: the tab still changes
+  slide.finished.catch(() => {}).then(() => {
+    if (lastSlide === slide) root.classList.remove("slide-forward", "slide-back", "slide-live");
+  });
 }
 
 // ------------------------------------------------------------- sidebars
@@ -149,13 +191,15 @@ let currentDigest = null;
 
 async function loadDigests() {
   const list = $("#digest-list");
-  list.replaceChildren();
   let digests;
   try { digests = await api("/api/digests"); } catch (e) { say(e.message, true); return; }
-  if (!digests.length) { list.append(el("p", { class: "muted" }, "No digests yet. A scan writes one: Job scan, in the Runs tab.")); return; }
-  for (const d of digests) {
-    list.append(el("button", { class: "item", "data-date": d.date, onclick: () => openDigest(d.date) }, d.date, el("small", {}, digestCounts(d))));
-  }
+  if (!digests.length) { list.replaceChildren(el("p", { class: "muted" }, "No digests yet. A scan writes one: Job scan, in the Runs tab.")); return; }
+  // In one go, with the open one marked: two of these can overlap.
+  list.replaceChildren(...digests.map(d => {
+    const b = el("button", { class: "item", "data-date": d.date, onclick: () => openDigest(d.date) }, d.date, el("small", {}, digestCounts(d)));
+    markCurrent(b, d.date === currentDigest);
+    return b;
+  }));
   if (!currentDigest) openDigest(digests[0].date);
 }
 
@@ -171,13 +215,14 @@ function refreshDigestCounts(d) {
 
 async function openDigest(date) {
   currentDigest = date;
-  for (const b of document.querySelectorAll("#digest-list .item")) b.classList.toggle("active", b.dataset.date === date);
+  for (const b of document.querySelectorAll("#digest-list .item")) markCurrent(b, b.dataset.date === date);
   const counts = $(`#digest-list [data-date="${date}"] small`);
   pickSide("digests", date, " ", el("small", {}, counts ? counts.textContent : ""));
   const view = $("#digest-view");
   view.replaceChildren(el("p", { class: "muted" }, "Loading…"));
   let d;
-  try { d = await api("/api/digests/" + date); } catch (e) { view.replaceChildren(el("p", { class: "muted" }, e.message)); return; }
+  try { d = await api("/api/digests/" + date); } catch (e) { if (currentDigest === date) view.replaceChildren(el("p", { class: "muted" }, e.message)); return; }
+  if (currentDigest !== date) return;   // another was opened meanwhile
   // Ticks made on this phone that the Mac has not taken yet show as made.
   for (const o of outbox) {
     const m = o.kind === "mark" && o.path.match(/^\/api\/digests\/([^/]+)\/entries\/(\d+)$/);
@@ -198,7 +243,11 @@ async function openDigest(date) {
 
 function entryCard(date, e) {
   const card = el("div", { class: "entry" });
-  const state = () => { card.classList.toggle("applied", e.marked_apply && !e.marked_skip); card.classList.toggle("skipped", e.marked_skip && !e.marked_apply); };
+  const both = el("span", { class: "chip bad" }, "apply and skip both ticked"), alone = el("span", { class: "chip bad" }, "letter without apply");
+  const state = () => {
+    card.classList.toggle("applied", e.marked_apply && !e.marked_skip); card.classList.toggle("skipped", e.marked_skip && !e.marked_apply);
+    both.hidden = !(e.marked_apply && e.marked_skip); alone.hidden = !e.marked_letter || e.marked_apply;
+  };
   state();
 
   const meta = [e.metro, e.comp].filter(Boolean).join(" · ");
@@ -210,7 +259,7 @@ function entryCard(date, e) {
   const apply = el("input", { type: "checkbox" }); apply.checked = e.marked_apply;
   const skip = el("input", { type: "checkbox" }); skip.checked = e.marked_skip;
   const letter = el("input", { type: "checkbox" }); letter.checked = e.marked_letter;
-  const reason = el("input", { type: "text", placeholder: "skip — reason (say why: it teaches the scorer)", value: e.skip_reason || "" });
+  const reason = el("input", { type: "text", "aria-label": "Skip reason", placeholder: "skip — reason (say why: it teaches the scorer)", value: e.skip_reason || "" });
 
   // Each change says what this card showed in the boxes it changes, and which
   // role it is for, so one made against a digest changed since (by a scan, a
@@ -244,8 +293,7 @@ function entryCard(date, e) {
   apply.onchange = () => save({ apply: apply.checked });
   skip.onchange = () => save({ skip: skip.checked, skip_reason: reason.value });
   letter.onchange = () => save({ letter: letter.checked });
-  let lastReason = reason.value;
-  const saveReason = () => { if (reason.value !== lastReason) { lastReason = reason.value; save({ skip_reason: reason.value, ...(reason.value && !skip.checked ? { skip: (skip.checked = true) } : {}) }); } };
+  const saveReason = () => { if (reason.value !== (e.skip_reason || "")) save({ skip_reason: reason.value, ...(reason.value && !skip.checked ? { skip: (skip.checked = true) } : {}) }); };
   reason.onblur = saveReason;
   reason.onkeydown = ev => { if (ev.key === "Enter") reason.blur(); };
 
@@ -264,9 +312,8 @@ function entryCard(date, e) {
   if (e.letter_built) chips.append(el("span", { class: "chip ok" }, "letter filed"));
   if (e.suggested_variant) chips.append(el("span", { class: "chip" }, "resume: " + e.suggested_variant));
   if (e.folder_note) chips.append(el("span", { class: "chip warn" }, e.folder_note));
-  if (e.marked_apply && e.marked_skip) chips.append(el("span", { class: "chip bad" }, "apply and skip both ticked"));
-  if (e.marked_letter && !e.marked_apply) chips.append(el("span", { class: "chip bad" }, "letter without apply"));
-  if (chips.childElementCount) card.append(chips);
+  chips.append(both, alone);
+  card.append(chips);
 
   card.append(el("div", { class: "body md", html: markdown(e.body) }));
   return card;
@@ -334,7 +381,7 @@ function renderAppList() {
   for (const f of here) list.append(item(f));
   if (away.length) { list.append(el("h3", {}, "Not on this machine")); for (const f of away) list.append(item(f)); }
   if (other.length) { list.append(el("h3", {}, "Not employers")); for (const f of other) list.append(item(f, f.company.replace(/^_[^/]*\//, ""))); }
-  for (const b of list.querySelectorAll(".item")) b.classList.toggle("active", b.dataset.app === appOpen);
+  for (const b of list.querySelectorAll(".item")) markCurrent(b, b.dataset.app === appOpen);
 }
 
 function appProblems() {
@@ -508,13 +555,15 @@ function fmtSize(n) { return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).t
 
 let activeClaude = null;   // the skill run still going, if any
 
+let runsLoad = 0;          // the newest loadRuns: an older one draws nothing
 async function loadRuns() {
-  const side = $("#run-commands");
+  const side = $("#run-commands"), mine = ++runsLoad;
   side.replaceChildren();
   let cmds, status = { available: false, reason: "" }, skills = [];
   try { cmds = await api("/api/commands"); }
   catch (e) { side.replaceChildren(el("p", { class: "banner" }, fromPhone ? "Runs need your Mac, and it is not answering." : e.message)); return; }
   try { status = await api("/api/claude/status"); if (status.available) skills = await api("/api/skills"); } catch (e) { status = { available: false, reason: e.message }; }
+  if (mine !== runsLoad) return;
 
   side.append(el("h3", {}, "Skills"));
   if (status.available) {
@@ -532,7 +581,7 @@ async function loadRuns() {
 
   let old = [];
   try { old = await api("/api/runs"); } catch (e) { /* the Mac is away: nothing to attach */ }
-  for (const r of old) attachRun(r, false);
+  for (const r of old) attachRun(r, ACTIVE.includes(r.status));
   // Opened with a run still going, as a phone checking on one: show the run.
   if (old.some(r => ACTIVE.includes(r.status))) pickSide("runs");
   refreshSkillButtons();
@@ -587,8 +636,10 @@ function refreshSkillButtons() {
 
 async function loadPastRuns(side) {
   let past = [];
+  const load = runsLoad;
   try { past = await api("/api/claude/runs"); } catch (e) { return; }
-  const old = past.filter(p => p.session_id && !["starting", "running", "waiting", "idle"].includes(p.status) || !document.querySelector(`[data-run="${p.id}"]`));
+  if (load !== runsLoad) return;
+  const old = past.filter(p => p.session_id && (!ACTIVE.includes(p.status) || !document.querySelector(`[data-run="${p.id}"]`)));
   if (!old.length) return;
   side.append(el("h3", {}, "Past runs"));
   for (const p of old.slice(0, 8)) {
@@ -613,7 +664,7 @@ async function startSkill(name, params) {
   let run;
   try { run = await api("/api/skills/" + name, { method: "POST", body: JSON.stringify({ ...(params || {}), ...activePick() }) }); }
   catch (e) { say(e.message, true); return; }
-  loaded.runs = true;
+  if (!loaded.runs) { loaded.runs = true; loadRuns(); }
   attachRun(run, true);
   showTab("runs");
   pickSide("runs");
@@ -624,7 +675,7 @@ async function startRun(name, params, switchTab = false) {
   let run;
   try { run = await api("/api/runs/" + name, { method: "POST", body: JSON.stringify(params || {}) }); }
   catch (e) { say(e.message, true); return; }
-  loaded.runs = true;
+  if (!loaded.runs) { loaded.runs = true; loadRuns(); }
   attachRun(run, true);
   if (switchTab) showTab("runs");
   pickSide("runs");
@@ -632,7 +683,7 @@ async function startRun(name, params, switchTab = false) {
 
 function attachRun(run, live) {
   if (document.querySelector(`[data-run="${run.id}"]`)) return;
-  if (run.kind === "claude") { attachClaudeRun(run, live); return; }
+  if (run.kind === "claude") { attachClaudeRun(run); return; }
   const view = $("#run-view");
   if (view.firstElementChild && view.firstElementChild.classList.contains("muted")) view.replaceChildren();
   const st = el("span", { class: "st " + run.status }, run.status);
@@ -689,7 +740,7 @@ const WORKING = ["starting", "running", "waiting"];   // idle: the turn is over
 // line and the Send button sends; on a Mac, Return sends, as in a chat.
 const TOUCH = !!(window.matchMedia && matchMedia("(pointer: coarse)").matches);
 
-async function attachClaudeRun(run, live) {
+async function attachClaudeRun(run) {
   const view = $("#run-view");
   if (view.firstElementChild && view.firstElementChild.classList.contains("muted")) view.replaceChildren();
   const st = el("span", { class: "st " + run.status }, run.status);
@@ -803,7 +854,7 @@ async function attachClaudeRun(run, live) {
     if (over || es) return;
     es = new EventSource(`/api/runs/${run.id}/stream?start=${state.seen}`);
     es.onmessage = ev => { backoff = 1500; try { render(JSON.parse(ev.data)); } catch (e) { /* a malformed line */ } };
-    es.addEventListener("done", ev => { es.close(); es = null; setStatus(ev.data); finish(); });
+    es.addEventListener("done", ev => { es.close(); es = null; cardArea.replaceChildren(); setStatus(ev.data); finish(); });
     es.onerror = () => { es.close(); es = null; later(connect); };
   };
   const replay = async () => {
@@ -1084,7 +1135,7 @@ async function loadSetup() {
   view.replaceChildren(
     el("div", { class: "toolbar" }, el("h2", {}, "Set up"), el("button", { class: "action small", onclick: () => loadSetup() }, "Check again")),
     DEMO ? el("p", { class: "banner" }, DEMO.setupNote) : "",
-    !DEMO && !ON_MAC ? el("p", { class: "banner" }, "These steps run on your Mac: this page is open on another device, and each command here goes in Terminal on the Mac.") : "",
+    !DEMO && !ON_MAC && !GATED ? el("p", { class: "banner" }, "These steps run on your Mac: this page is open on another device, and each command here goes in Terminal on the Mac.") : "",
     fromPhone ? el("p", { class: "banner bad" }, "Setup needs your Mac, and it is not answering.") : "",
     ready,
     CAN_COPY ? el("section", { id: "this-phone", class: "copy" }, ...thisPhoneView(null)) : "",
@@ -1424,25 +1475,29 @@ function copyResult(kind, text, reload = false) {
 
 // --------------------------------------------------------------- profile
 
+let currentFile = null;
+
 async function loadProfile() {
-  const list = $("#profile-list");
-  list.replaceChildren();
   let files;
   try { files = await api("/api/profile"); } catch (e) { say(e.message, true); return; }
-  for (const f of files) {
-    list.append(el("button", { class: "item", disabled: f.exists ? null : "", onclick: ev => openProfileFile(f.path, ev.currentTarget) }, f.path, el("small", {}, f.exists ? f.about : "not written yet")));
-  }
+  $("#profile-list").replaceChildren(...files.map(f => {
+    const b = el("button", { class: "item", disabled: f.exists ? null : "", onclick: ev => openProfileFile(f.path, ev.currentTarget) }, f.path, el("small", {}, f.exists ? f.about : "not written yet"));
+    markCurrent(b, f.path === currentFile);
+    return b;
+  }));
 }
 
 async function openProfileFile(path, btn) {
-  for (const b of document.querySelectorAll("#profile-list .item")) b.classList.toggle("active", b === btn);
+  currentFile = path;
+  for (const b of document.querySelectorAll("#profile-list .item")) markCurrent(b, b === btn);
   pickSide("profile", path);
   const view = $("#profile-view");
   view.replaceChildren(el("p", { class: "muted" }, "Loading…"));
   try {
     const text = await api("/api/profile/" + path);
+    if (currentFile !== path) return;
     view.replaceChildren(path.endsWith(".md") ? el("div", { class: "md", html: markdown(text) }) : el("pre", { class: "text" }, text));
-  } catch (e) { view.replaceChildren(el("p", { class: "muted" }, e.message)); }
+  } catch (e) { if (currentFile === path) view.replaceChildren(el("p", { class: "muted" }, e.message)); }
 }
 
 // -------------------------------------------------------------- markdown
@@ -1456,8 +1511,9 @@ function inline(s) {
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
     .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,;:]|$)/g, "$1<i>$2</i>")
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s)<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+    // Both kinds of link in one pass, so a tag made here is never matched again.
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)|(^|[\s(])(https?:\/\/[^\s)<]+)/g, (_, text, href, before = "", bare) =>
+      `${before}<a href="${href || bare}" target="_blank" rel="noopener">${text || bare}</a>`);
 }
 
 function markdown(text) {
@@ -1581,6 +1637,7 @@ function serverBanner(text, bad = false) {
 function restartHow() { return HEALTH && HEALTH.restart ? RESTART_APP : RESTART_HOW; }
 
 function goneText() {
+  if (GATED) return GATE_GONE;
   if (!ON_MAC) return "Can't reach your Mac. It may be asleep or offline, or Tailscale may be off on this phone or on the Mac. This page picks up by itself once it answers.";
   if (HEALTH && HEALTH.launchd) return "The page is not answering. Open Job Search on your Desktop, or restart the Mac if that does not bring it back, and this tab picks up by itself.";
   if (HEALTH && HEALTH.restart) return "The page has stopped: it stops by itself ten minutes after its last tab closes, and a browser can pause a tab it has hidden for long. Open Job Search on your Desktop to start it again, and this tab picks up by itself.";
@@ -1698,8 +1755,17 @@ function enqueue(edit) {
 async function send(edit) {
   const queued = () => { enqueue(edit); return Object.assign(new Error(QUEUED), { queued: true }); };
   if (COPY && serverGone) throw queued();
-  try { return await api(edit.path, { method: "PUT", body: JSON.stringify(edit.body) }); }
+  try { const r = await api(edit.path, { method: "PUT", body: JSON.stringify(edit.body) }); copySoon(); return r; }
   catch (err) { throw COPY && !err.status ? queued() : err; }
+}
+
+// The worker's copy takes in what was just saved, once a run of ticks is over:
+// longer than SNAPSHOT_EVERY (sw.js), so the last one is never passed over.
+let copyTimer = null;
+function copySoon() {
+  if (!COPY) return;
+  clearTimeout(copyTimer);
+  copyTimer = setTimeout(() => { const sw = navigator.serviceWorker.controller; if (sw) sw.postMessage({ type: "refresh", quiet: true }); }, 6000);
 }
 
 function drop(edit) { outbox = outbox.filter(o => o !== edit); keepOutbox(); }
@@ -1743,6 +1809,7 @@ async function replay() {
   if (sent) {
     say(`Sent ${sent === 1 ? "a change" : `${sent} changes`} from this phone to your Mac.`);
     if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage({ type: "refresh" });
+    copySoon();                        // the worker passes over the one above right after macBack's
     refreshSoon();
   }
   showOutbox();
@@ -1776,7 +1843,7 @@ function outboxView() {
     if (!o.conflict) { item.append(el("span", { class: "chip warn" }, serverGone ? "waiting for your Mac" : "sending")); return item; }
     item.append(el("div", { class: "small" }, o.conflict.message));
     const mine = o.conflict.current && !o.conflict.moved ? el("button", { class: "action small primary", onclick: () => useMine(o) }, "Use this phone's") : null;
-    item.append(el("div", { class: "toolbar" }, mine, el("button", { class: "action small", onclick: () => drop(o) }, mine ? "Keep the Mac's" : "Drop it")));
+    item.append(el("div", { class: "toolbar" }, mine, el("button", { class: "action small", onclick: () => { drop(o); refreshSoon(); } }, mine ? "Keep the Mac's" : "Drop it")));
     return item;
   });
   return [el("div", { class: "outbox-head" }, el("b", {}, "From this phone"),
@@ -1900,4 +1967,4 @@ firstState.then(s => {
   const asked = location.hash.slice(1);
   showTab(TABS.includes(asked) ? asked : s && !s.ready ? "setup" : "digests");
 });
-window.addEventListener("hashchange", () => { const t = location.hash.slice(1); if (TABS.includes(t) && !$("#tab-" + t).classList.contains("active")) showTab(t); });
+window.addEventListener("hashchange", () => { const t = location.hash.slice(1); if (TABS.includes(t) && t !== currentTab) showTab(t); });

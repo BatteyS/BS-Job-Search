@@ -476,7 +476,7 @@ You can write them by hand instead, starting from an example.
 Setup also adds your API keys, the employers you most want to work for, and any scraped
 boards you choose, then tunes the role clusters against real postings.
 
-**`contact.local.md` is the one file that never syncs.** It is the only file holding
+**`contact.local.md` never syncs.** It is the only file holding
 personal contact details, which is what lets the repository stay scrubbed, so it is
 gitignored and has to be created once on each machine. `build_resume.py` stops with an
 explicit message if it is missing rather than emitting a resume addressed from
@@ -523,7 +523,8 @@ scan reads too, but not an email address or a phone number, since the file is tr
 It answers only requests addressed to `127.0.0.1` or `localhost` or, with phone access on,
 requests Tailscale forwards from your own account at your Mac's tailnet address; and none
 from a page on another site, so a website open in the same browser can neither read it nor
-start a skill or answer a card.
+start a skill or answer a card. The one exception is off unless you set it up:
+[Behind a sign-in on your own network](#behind-a-sign-in-on-your-own-network).
 
 Each skill runs on a model and effort level picked for it, shown on its button and at
 the top of its run with the reason:
@@ -594,7 +595,7 @@ scrape them. Each is off until you turn it on under `sources` in `profile/filter
 and every scan prints a warning for each one it runs. Two things limit the risk and are
 not settings: nothing logs in, so no account of yours is involved, and each board runs at
 a fixed, polite pace, stopping for the rest of the run if the board starts refusing
-requests or two queries in a row fail. LinkedIn is the touchiest: it fetches each
+requests or, on every board but Indeed, if two queries in a row fail. LinkedIn is the touchiest: it fetches each
 posting's page and is capped at 40 queries a run. There is no proxy support, on purpose.
 Google Jobs is not offered: JobSpy lists it as currently unavailable.
 
@@ -683,6 +684,31 @@ It will not while a run is working in the page, since turning it off stops the p
 stops Tailscale forwarding Job Search's port, `:8443`, and leaves the rest of what
 Tailscale serves as it was.
 
+### Behind a sign-in on your own network
+
+For a page that runs on a machine of your own with a web server elsewhere on the network,
+which signs you in and forwards to it. This is not phone access: that one is Tailscale
+forwarding to `127.0.0.1` on a Mac, naming your account, and your phone keeps a copy of
+the page. Here a second listener opens beside the one on `127.0.0.1`, which stays as it
+was; the phone keeps no copy, and the page cannot be quit or restarted from it.
+
+**Whoever gets through can run skills and commands on this machine, so the web server's
+sign-in is the only lock.** Set these where the page is started, a systemd unit's
+`Environment=` lines for example (addresses and names made up):
+
+```ini
+BS_GATE_BIND=192.0.2.10        # this machine's address
+BS_GATE_PEER=192.0.2.20        # the web server's, the only one answered
+BS_GATE_HOST=jobs.example.com  # the name you open
+```
+
+`BS_GATE_PORT` is the page's own port unless set. The web server sends a secret as the
+`X-App-Gate` header, the same one this machine holds in `~/.config/app-gate/secret` (or
+`BS_GATE_SECRET_FILE`): at least 32 characters, readable by you alone (`chmod 600`). With
+a setting missing or wrong the listener stays off and the page says why as it starts. It
+answers only that address, with that secret, for that name, and no page on another site.
+The traffic between the two machines is plain HTTP.
+
 ### Backing up, and a second machine
 
 Your copy is a clone of the public template, so nothing in it leaves this machine until
@@ -751,7 +777,7 @@ a notice beside the tabs says how many, and the Setup tab shows what each one ch
 touches your profile, resume facts, or digests. When one changes the page's own code or
 packages, the page says to start it again, which installs anything new.
 
-An update never forces anything and never rebases. If it would write over a change of
+An update never forces a push and never rebases. If it would write over a change of
 yours that is not committed, or a change of yours conflicts with one of the template's,
 it stops, changes nothing, and names the files.
 

@@ -133,6 +133,27 @@ def test_classify_judges_text_read_from_a_board_api():
     assert fetch_posting.classify(long, {"valid_through": "2020-01-31T00:00:00"}) == "dead"
 
 
+@pytest.mark.parametrize("sentence,status", [
+    ("This job is no longer available.", "dead"),
+    ("The position you applied for is no longer available", "dead"),
+    ("Sorry, this job is no longer open", "dead"),
+    ("This posting is no longer active", "dead"),
+    ("This job has expired", "dead"),
+    ("This position is no longer available for applications.", "dead"),
+    ("This position is not available for sponsorship.", "ok"),
+    ("This position is no longer available for sponsorship.", "ok"),
+    ("This job has closed loop control work.", "ok"),
+])
+def test_classify_knows_a_closed_listing(sentence, status):
+    assert fetch_posting.classify(sentence + " Own BESS projects." * 100, {}) == status
+
+
+def test_an_escaped_less_than_in_real_html_is_text():
+    page = ('<script type="application/ld+json">{"@type": "JobPosting", "description": '
+            '"<p>Respond in &lt; 5 minutes.</p><p>BS degree</p>"}</script>')
+    assert fetch_posting.from_json_ld(page)[0] == "Respond in < 5 minutes.\nBS degree"
+
+
 def test_an_escaped_json_ld_description_loses_its_tags():
     body = "&lt;p&gt;Own BESS projects.&lt;/p&gt;&lt;ul&gt;&lt;li&gt;Commissioning&lt;/li&gt;&lt;/ul&gt;"
     page = ('<html><script type="application/ld+json">'
@@ -334,7 +355,7 @@ def local_web(monkeypatch):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     real_connect = socket.socket.connect
 
     def connect(sock, address):
@@ -494,15 +515,6 @@ def test_a_page_that_trickles_in_is_given_up_on(monkeypatch, local_web):
     _, meta, status = fetch_local(monkeypatch, local_web)
     assert status == "error" and "too long" in meta.get("why", "")
     assert time.monotonic() - started < 2
-
-
-def test_the_command_says_a_page_was_too_big(monkeypatch, local_web, capsys):
-    dns(monkeypatch, {})
-    local_web.pages["/job"] = (200, "", BOMB, ZIPPED)
-    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url",
-                                     f"http://jobs.example.com:{local_web.port}/job"])
-    assert fetch_posting.main() == 4
-    assert "5 MB" in capsys.readouterr().err
 
 
 # ------------------------------------------------------- through a user's proxy

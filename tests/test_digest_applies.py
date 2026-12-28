@@ -131,6 +131,15 @@ def test_verdicts_read_as_a_feedback_section(tmp_path, monkeypatch):
     assert "#4 Dune Solar — Developer: unmarked, but its resume is filed" in text
 
 
+def test_boxes_that_contradict_each_other_are_settled_first(result):
+    """Such an entry is in neither table, so appending as it stands would drop it."""
+    text = digest_applies.verdicts(result)
+    section, _, settle = text.partition("Settle before appending:")
+    assert "Cedar Power" not in section and "Dune Solar" not in section
+    assert "#3 Cedar Power — Analyst: cover letter ticked with skip" in settle
+    assert "#4 Dune Solar — Developer: cover letter ticked, apply not" in settle
+
+
 class Posting:
     def __init__(self, title, description=""):
         self.title, self.description, self.ats = title, description, "greenhouse"
@@ -184,11 +193,40 @@ def test_a_skip_reason_cannot_add_lines_or_break_the_table(tmp_path, monkeypatch
     assert len(rows) == 1 and rows[0].endswith("Role \\| x |")
 
 
+def test_a_reason_written_by_hand_is_edited_as_it_is_read(tmp_path):
+    path = tmp_path / "2026-11-02.md"
+    for box, line in ((True, "- [x] skip — too senior"), (False, "- [ ] skip — reason: too senior")):
+        path.write_text(f"### 1. Acme — Engineer · **80** · Austin\n- [ ] apply\n{line}\n",
+                        encoding="utf-8")
+        seen = digest_applies.read_entries(str(path))[0]["skip_reason"]
+        assert seen == "too senior"
+        digest_applies.write_marks(str(path), 1, skip=True)
+        assert "- [x] skip — reason: too senior\n" in path.read_text(encoding="utf-8")
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "- [x] skip — reason: too senior", line), encoding="utf-8")
+        digest_applies.write_marks(str(path), 1, skip=True, skip_reason="too far",
+                                   expect={"skip": box, "skip_reason": seen})
+        assert "- [x] skip — reason: too far\n" in path.read_text(encoding="utf-8")
+
+
+def test_a_posting_already_saved_is_left_alone(tmp_path, monkeypatch):
+    import fetch_posting
+    monkeypatch.setattr(digest_applies, "ROOT", str(tmp_path))
+    monkeypatch.setattr(fetch_posting, "fetch_description", lambda url: ("new", {}, "ok"))
+    (tmp_path / "p.txt").write_text("pasted", encoding="utf-8")
+    entry = {"n": 1, "company": "Acme", "title": "Engineer", "url": "https://example.com/1"}
+    assert digest_applies.fetch_postings([{**entry, "posting": "p.txt"},
+                                          {**entry, "posting": "q.txt"}]) == 0
+    assert (tmp_path / "p.txt").read_text(encoding="utf-8") == "pasted"
+    assert "new" in (tmp_path / "q.txt").read_text(encoding="utf-8")
+
+
 def test_a_pipe_or_newline_in_a_title_keeps_the_verdicts_table_intact():
     entry = {"n": 1, "company": "Acme | Co", "title": "Engineer | Platform\n  II", "score": 90,
              "metro": "Austin | TX", "skip_reason": "", "status": None, "already_built": False}
     result = {"date": "2026-11-03", "total_entries": 2, "apply": [entry],
-              "skip": [dict(entry, n=2, skip_reason="no | fit")], "unmarked": []}
+              "skip": [dict(entry, n=2, skip_reason="no | fit")], "unmarked": [],
+              "conflicts": [], "letter_only": []}
     rows = [l for l in digest_applies.verdicts(result).splitlines() if l.startswith("| ")
             and not l.startswith("| #")]
     assert rows == ["| 1 | Acme \\| Co — Engineer \\| Platform II | 90 | Austin \\| TX |",

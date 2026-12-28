@@ -201,9 +201,11 @@ def ready(exe: str, can_add: bool) -> int:
             "with nothing to restart.")
         return 0
     need = missing_files(log)
-    if need and not can_add:
-        say(f"\nThis TeX lacks {', '.join(need)}. Run this again to install TinyTeX, which has "
-            "them, in your own folder with no password; this TeX is left as it is.")
+    if need and latex.is_tinytex(exe):
+        say(f"\nThis TinyTeX lacks {', '.join(need)}. Run this again without --check to add it.")
+    elif need and not can_add:
+        say(f"\nThis TeX lacks {', '.join(need)}. Add what is missing with this TeX's own "
+            "package manager, then run this again.")
     else:
         say("\nThe test page did not build: see above.")
     return 1

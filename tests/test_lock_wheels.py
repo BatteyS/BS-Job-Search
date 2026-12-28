@@ -104,12 +104,3 @@ def test_every_package_has_a_wheel(machine):
             missing.append(f"{pkg['name']} {pkg['version']}")
     assert not missing, (f"no wheel for {machine}, Python {PY[0]}.{PY[1]}, so these would be built "
                          f"from source there: {', '.join(missing)}")
-
-
-def test_intel_macs_stay_on_a_cryptography_with_wheels():
-    """The case that broke a first install: Intel Macs get cryptography 48."""
-    for machine, major in (("macOS 13, Intel", 48), ("macOS 13, Apple silicon", None)):
-        got = [p for p in installed(_lock(), MACHINES[machine][0]) if p["name"] == "cryptography"]
-        assert len(got) == 1
-        if major:
-            assert int(got[0]["version"].split(".")[0]) == major

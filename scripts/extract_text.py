@@ -55,6 +55,8 @@ def own_text(p):
             yield node.text
         elif node.tag == f"{W}tab":
             yield "\t"
+        elif node.tag == f"{W}noBreakHyphen":
+            yield "-"
         elif node.tag in (f"{W}br", f"{W}cr"):
             yield "\n"
         else:
@@ -124,6 +126,7 @@ def main() -> int:
         print("warning: almost no text came out -- a scanned resume is an image, and "
               "needs its text pasted instead", file=sys.stderr)
     if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"wrote {len(text.split())} words to {args.out}", file=sys.stderr)
     else:

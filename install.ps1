@@ -488,7 +488,10 @@ function Sync-Packages {
       $toml = Join-Path $config 'uv.toml'
       New-Item -ItemType Directory -Path $config -Force | Out-Null
       if (-not ((Test-Path -LiteralPath $toml) -and (Select-String -LiteralPath $toml -Pattern 'native-tls' -Quiet))) {
-        [IO.File]::AppendAllText($toml, "native-tls = true`n", $Utf8)
+        # First in the file: at its end, the key could land inside a table.
+        $had = ''
+        if (Test-Path -LiteralPath $toml) { $had = [IO.File]::ReadAllText($toml) }
+        [IO.File]::WriteAllText($toml, "native-tls = true`n$had", $Utf8)
       }
       Note "This network inspects HTTPS, so uv now uses Windows' own certificates"
       Note '(native-tls = true, in %APPDATA%\uv\uv.toml).'

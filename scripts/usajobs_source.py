@@ -189,6 +189,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
         clusters, scan_config.cluster_terms(clusters_cfg, "usajobs_terms"),
         locations)
 
+    failed: list = []
+
     def run(t) -> list[Job]:
         term, mkey, place = t
         params = {"Keyword": term, "ResultsPerPage": per_page,
@@ -199,6 +201,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
             params.update({"LocationName": usajobs_place(place), "Radius": 40})
         headers = {"Host": "data.usajobs.gov", "User-Agent": email, "Authorization-Key": key}
         d = api_json(BASE + "?" + urllib.parse.urlencode(params), headers, "USAJOBS")
+        if d is None:
+            failed.append(t)
         if not d:
             return []
         items = ((d.get("SearchResult") or {}).get("SearchResultItems") or [])
@@ -209,6 +213,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
         for batch in pool.map(run, tasks):
             for j in batch:
                 seen.setdefault(j.uid, j)   # same req across queries/metros
+    if failed:
+        print(f"usajobs: {len(failed)} of {len(tasks)} queries failed", file=sys.stderr, flush=True)
     return list(seen.values())
 
 

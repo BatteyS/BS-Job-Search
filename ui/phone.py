@@ -157,6 +157,8 @@ def _launchctl(*args: str) -> subprocess.CompletedProcess:
 
 
 def agent_loaded(label: str = LABEL) -> bool:
+    if sys.platform != "darwin":
+        return False
     try:
         return _launchctl("print", f"gui/{os.getuid()}/{label}").returncode == 0
     except (OSError, subprocess.SubprocessError):

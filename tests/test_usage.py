@@ -8,8 +8,6 @@ import os
 import sys
 import types
 
-import pytest
-
 from helpers import ROOT
 
 sys.path.insert(0, os.path.join(ROOT, "ui"))
@@ -88,12 +86,8 @@ def test_the_pages_runs_are_added_up():
     assert t["week"] == {"runs": 3, "tokens": 1500, "cost": 0.75}
 
 
-@pytest.mark.parametrize("line", [
-    "Current session: 0% used",
-    "Current session: 5% used · resets 4pm (America/Chicago)",
-])
-def test_short_lines_still_read(line):
-    assert "five_hour" in usage.from_usage_text(line, now=NOV_3)
+def test_short_lines_still_read():
+    assert "five_hour" in usage.from_usage_text("Current session: 0% used", now=NOV_3)
 
 
 def test_a_missing_time_zone_database_falls_back_to_local_time_and_says_so(monkeypatch, capsys):

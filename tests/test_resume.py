@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import sys
 
 import pytest
 
@@ -106,7 +108,9 @@ def test_a_compiler_hook_replaces_pdflatex(tmp_path, monkeypatch):
 
 
 def test_a_compiler_hook_that_writes_no_pdf_reports_the_tex_errors(tmp_path, monkeypatch):
+    (tmp_path / "cv.pdf").write_bytes(b"the last build's")   # must not pass for this one
     monkeypatch.setattr(build_resume, "BUILD", str(tmp_path))
+    monkeypatch.setattr(build_resume, "page_count", lambda pdf: (1, ""))
     monkeypatch.setattr(build_resume, "COMPILER",
                         lambda texpath, build: "cv.tex:12: Undefined control sequence\nother\n")
     ok, pages, err = build_resume.compile_pdf(str(tmp_path / "cv.tex"))
@@ -125,3 +129,62 @@ def test_compiler_output_is_read_with_bad_bytes_replaced(tmp_path, monkeypatch):
     build_resume.run_pdflatex(str(tmp_path / "a.tex"), str(tmp_path))
     build_resume.page_count(str(tmp_path / "a.pdf"))
     assert seen and all(kw.get("errors") == "replace" for kw in seen)
+
+
+@needs_latex
+def test_a_long_path_does_not_cut_the_tex_error_short(tmp_path, monkeypatch):
+    folder = tmp_path / ("long" * 15)
+    folder.mkdir()
+    monkeypatch.setattr(build_resume, "BUILD", str(folder))
+    (folder / "cv.tex").write_text("\\documentclass{article}\\begin{document}\u4e8c\\end{document}",
+                                   encoding="utf-8")
+    assert "U+4E8C" in build_resume.compile_pdf(str(folder / "cv.tex"))[2]
+
+
+def test_an_entry_without_bullets_has_no_empty_list(tmp_path):
+    p = tmp_path / "master.md"
+    p.write_text("# Experience\n\n## Acme | Analyst | 2024 – Present\n\n- [S] Kept.\n\n"
+                 "# Licenses\n\n## PE License | Texas | 2024\n", encoding="utf-8")
+    _, entries = entries_of(str(p))
+    plan = build_resume.plan_everything(entries)
+    assert [b.text for b in plan.experience[0].bullets] == ["Kept."]
+    assert "itemize" not in build_resume.render_entry(plan.extra["Licenses"][0],
+                                                      build_resume.Fmt("text"))
+
+
+def test_a_relevant_role_without_bullets_is_as_thin_as_one_with_one():
+    roles = [build_resume.Entry("Experience", ["Acme", "Analyst"]),
+             build_resume.Entry("Experience", ["Beta", "Clerk"], meta={"additional": True})]
+    plan = build_resume.Plan(variant="split", experience=roles)
+    assert build_resume.thin_relevant_roles(plan) == roles[:1]
+
+
+def test_the_report_says_what_was_cut_and_what_did_not_build(tmp_path, monkeypatch, capsys):
+    def compiler(texpath, build):
+        tex = open(texpath, encoding="utf-8").read()
+        if "Broken" in tex:
+            return "cv.tex:9: Bad character\n"
+        (tmp_path / "cv.pdf").write_bytes(b"%PDF-1.5 not a real one")
+        (tmp_path / "cv.log").write_text(
+            f"Output written on cv.pdf ({2 if 'Later' in tex else 1} pages, 1234 bytes).\n")
+        return ""
+
+    for name in ("BUILD", "LATEX", "PDFDIR"):
+        monkeypatch.setattr(build_resume, name, str(tmp_path))
+    monkeypatch.setattr(build_resume, "COMPILER", compiler)
+    monkeypatch.setattr(build_resume.shutil, "copy", lambda *a: None)
+    master, plan = tmp_path / "master.md", tmp_path / "plan.json"
+    master.write_text("# Experience\n\n## Acme | Analyst | 2024 – Present\n\n"
+                      "- [P1] One.\n- [P1] Two.\n- [P1] Three.\n", encoding="utf-8")
+    plan.write_text(json.dumps({
+        "experience": [{"employer": "Acme", "bullets": [
+            {"match": "One", "text": "Cut CO₂ at ≥3 sites"}, {"match": "Two", "text": "Later"}]}],
+        "fill": [{"employer": "Acme", "bullets": [{"match": "Three", "text": "Broken"}]}]}),
+        encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [
+        "build_resume.py", "--manifest", str(plan), "--out", "cv", "--master", str(master),
+        "--contact", example("nurse-sacramento", "contact.md")])
+    assert build_resume.main() == 0
+    out = capsys.readouterr().out
+    assert out.count("[CUT") == 1 and "[CUT - did not reach the page]\n    was: Two." in out
+    assert "[did not build: cv.tex:9: Bad character]" in out and "[no room]" not in out

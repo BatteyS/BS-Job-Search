@@ -211,7 +211,7 @@ def load(path: str | None = None) -> Tracker:
     try:
         with open(path, encoding="utf-8") as fh:
             data = yaml.safe_load(fh)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         first = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
         return Tracker(problem=f"{TRACKER} does not load ({first}). Fix it by hand: "
                                "nothing is written to it until then.")
@@ -379,7 +379,8 @@ def set_status(company: str, role: str = "", *, status: str | None = None,
             raise ValueError(f"{label(company, role)} cannot change until its entry in "
                              f"{TRACKER} is fixed by hand: {e.problem}")
         moved = expect_last is not None and last_line(e) != expect_last.strip()
-        renoted = expect_note is not None and e.note != clean_note(expect_note)
+        renoted = expect_note is not None and (
+            " ".join(e.note.split()) != " ".join(expect_note.split()))
         if moved or renoted:
             if _already(e, status, date, note, undo):
                 return e if (e.history or e.note or e.extra) else None

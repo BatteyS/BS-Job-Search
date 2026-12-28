@@ -558,6 +558,20 @@ def test_the_installers_it_runs_leave_the_window_as_it_was(pc):
 
 
 @needs_pwsh
+def test_a_network_that_inspects_https_gets_windows_certificates(pc):
+    """The key goes above what uv.toml held: below, it would land in its last table."""
+    script(str(pc.state / "uv"), UV.replace(
+        "sync)", 'sync) [ -n "$UV_NATIVE_TLS" ] || { echo "invalid peer certificate" >&2; exit 2; };'))
+    had = '[[index]]\nurl = "https://mirror.example.com/simple"'
+    toml = pc.tmp / "roaming/uv/uv.toml"
+    toml.parent.mkdir()
+    toml.write_text(had)
+    r = pc.run("-NoLatex", "-NoOpen")
+    assert r.returncode == 0 and "inspects HTTPS" in r.stdout, r.all
+    assert toml.read_text() == "native-tls = true\n" + had
+
+
+@needs_pwsh
 def test_a_free_plan_is_not_taken_for_signed_in(pc):
     (pc.state / "free").touch()
     r = pc.run("-NoLatex", "-NoOpen")

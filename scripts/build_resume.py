@@ -418,10 +418,12 @@ def render_entry(e: Entry, fmt: Fmt) -> str:
     if e.dates:
         head += f"\n\\hfill \\textit{{{fmt.label(e.dates)}}}"
     lines.append(head)
-    lines.append("\\begin{itemize}")
-    for b in e.bullets:
-        lines.append(f"  \\item {fmt.prose(b.text)}")
-    lines.append("\\end{itemize}")
+    if e.bullets:       # LaTeX stops on an empty list
+        lines.append("\\begin{itemize}")
+        lines += [f"  \\item {fmt.prose(b.text)}" for b in e.bullets]
+        lines.append("\\end{itemize}")
+    else:
+        lines.append("\\par")
     lines.append("\\vspace{2pt}")
     return "\n".join(lines)
 
@@ -605,23 +607,29 @@ COMPILER = None
 
 def run_pdflatex(texpath: str, build: str) -> str:
     """The default compiler: the pdflatex scripts/latex.py picks, one that has
-    every package, wherever it is installed, so PATH need not name it."""
+    every package, wherever it is installed, so PATH need not name it.
+    max_print_line keeps TeX from cutting its error lines at 79 columns."""
     r = subprocess.run(
         [latex.pdflatex(), "-interaction=nonstopmode", "-halt-on-error",
          "-file-line-error", "-output-directory", build, texpath],
-        capture_output=True, text=True, errors="replace", timeout=180)
+        capture_output=True, text=True, errors="replace", timeout=180,
+        env={**os.environ, "max_print_line": "1000"})
     return r.stdout or ""
 
 
 def compile_pdf(texpath: str) -> tuple[bool, int, str]:
     """Build one .tex into BUILD and count its pages."""
     os.makedirs(BUILD, exist_ok=True)
+    pdf = os.path.join(BUILD, os.path.splitext(os.path.basename(texpath))[0] + ".pdf")
+    try:
+        Path(pdf).unlink(missing_ok=True)   # an earlier PDF must not pass for this one
+    except OSError as e:
+        return (False, 0, f"could not replace {pdf}: {e}")
     try:
         printed = (COMPILER or run_pdflatex)(texpath, BUILD)
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
         return (False, 0, f"pdflatex unavailable or timed out: {e}")
 
-    pdf = os.path.join(BUILD, os.path.splitext(os.path.basename(texpath))[0] + ".pdf")
     if not os.path.exists(pdf):
         err = "\n".join(l for l in (printed or "").splitlines()
                         if re.search(r"^.*:\d+:|^!", l))[:1200]
@@ -933,16 +941,16 @@ def resolve_fill(entries: list[Entry], man: dict, mode: str = "latex",
 
 
 def single_bullet_roles(plan: Plan) -> list[Entry]:
-    """Experience entries carrying exactly one bullet.
+    """Experience entries carrying one bullet, or none.
 
     Projects are excluded: a one-line project reads as a project, not as a job
     the page could not say anything about.
     """
-    return [e for e in plan.experience if len(e.bullets) == 1]
+    return [e for e in plan.experience if len(e.bullets) < 2]
 
 
 def thin_relevant_roles(plan: Plan) -> list[Entry]:
-    """Roles under "Relevant Experience" with a single bullet.
+    """Roles under "Relevant Experience" with a single bullet, or none.
 
     Only meaningful in the split layout, and only when an Additional section
     actually exists -- without one the heading renders as plain "Experience"
@@ -956,7 +964,7 @@ def thin_relevant_roles(plan: Plan) -> list[Entry]:
     if not any(e.meta.get("additional") for e in plan.experience):
         return []
     return [e for e in plan.experience
-            if not e.meta.get("additional") and len(e.bullets) == 1]
+            if not e.meta.get("additional") and len(e.bullets) < 2]
 
 
 def already_on_page(plan: Plan, cand: dict) -> bool:
@@ -1052,7 +1060,7 @@ def plan_everything(entries: list[Entry], kinds: dict[str, str] | None = None) -
         if e.section == "Experience":
             plan.experience.append(
                 Entry(e.section, e.title_parts,
-                      [b for b in e.bullets if b.priority != "S"], dict(e.meta)))
+                      [b for b in e.bullets if b.priority != "S"] or e.bullets, dict(e.meta)))
         elif e.section == "Projects":
             plan.projects.append(e)
         elif e.section == "Skills":
@@ -1179,9 +1187,6 @@ def main() -> int:
     dropped: list[str] = []
     density = DENSITY_TIERS[0]
     pages, err = attempt(density)
-    if not pages:
-        print(f"build failed:\n{err}", file=sys.stderr)
-        return 1
 
     for tier in DENSITY_TIERS[1:]:
         if pages <= max_pages:
@@ -1211,7 +1216,7 @@ def main() -> int:
     # candidate goes, not the content the author chose.
     added: list[str] = []
     rejected: list[str] = []
-    if fill and pages <= max_pages:
+    if fill and 0 < pages <= max_pages:
         for cand in fill:
             if already_on_page(plan, cand):
                 rejected.append(f"{cand['label']}  [already on the page]")
@@ -1230,12 +1235,12 @@ def main() -> int:
                     f"{cand['label']}  [would be a 4th single-bullet role]")
                 continue
             undo = apply_fill(plan, cand)
-            trial, _ = attempt(density)
+            trial, err = attempt(density)
             landed = density
-            if not (trial and trial <= max_pages):
+            if trial > max_pages:
                 start = DENSITY_TIERS.index(density) + 1
                 for tier in DENSITY_TIERS[start:]:
-                    trial, _ = attempt(tier)
+                    trial, err = attempt(tier)
                     if trial and trial <= max_pages:
                         landed = tier
                         break
@@ -1244,12 +1249,16 @@ def main() -> int:
                 added.append(cand.get("applied", cand["label"]))
                 plan.rewrites += cand["rewrites"]
             else:
-                rejected.append(cand.get("applied", cand["label"]))
+                rejected.append(cand.get("applied", cand["label"]) + (
+                    "" if trial else f"  [did not build: {err.splitlines()[0]}]"))
                 # Keep going rather than stopping at the first refusal -- a
                 # one-line skills entry still fits where a three-bullet role did
                 # not, and the author ordered the list by value, not by size.
                 undo()
         pages, err = attempt(density)
+    if not pages:
+        print(f"build failed:\n{err}", file=sys.stderr)
+        return 1
 
     pdf_src = os.path.join(BUILD, base + ".pdf")
     os.makedirs(PDFDIR, exist_ok=True)
@@ -1282,7 +1291,7 @@ def main() -> int:
                       open(texpath, encoding="utf-8").read().lower())
         print("\nbullets reworded for this posting (content/master.md unchanged):")
         for where, old, new in plan.rewrites:
-            on_page = re.sub(r"[^a-z0-9]", "", new.lower())[:60] in flat
+            on_page = re.sub(r"[^a-z0-9]", "", fmt.prose(new).lower())[:60] in flat
             print(f"  {where}" + ("" if on_page else "   [CUT - did not reach the page]"))
             print(f"    was: {old}")
             print(f"    now: {new}")
@@ -1312,9 +1321,13 @@ def main() -> int:
         print(f"\nWARNING: still {pages} pages with nothing left to trim.",
               file=sys.stderr)
 
+    for e in plan.experience:
+        if not e.bullets:
+            print(f"\nWARNING: {e.employer} - {e.role} has no bullets on the page.", file=sys.stderr)
+
     thin = thin_relevant_roles(plan)
     if thin:
-        print("\nNOT FILED -- these sit under Relevant Experience with one bullet:",
+        print("\nNOT FILED -- these sit under Relevant Experience with one bullet or none:",
               file=sys.stderr)
         for e in thin:
             print(f"  {e.employer} - {e.role}", file=sys.stderr)

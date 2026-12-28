@@ -100,6 +100,8 @@ NUMBER_WORDS = {w: str(i) for i, w in enumerate(
 NUMBER_WORDS.update({"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60",
                      "seventy": "70", "eighty": "80", "ninety": "90", "dozen": "12"})
 NUMBER_WORD = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.I)
+# Not inside a word or a number: "5 years" is not a quote from "15 years".
+_EDGE = r"(?!(?<=[^\W_])[^\W_]|(?<=\d[.,])\d|(?<=\d)[.,]\d)"
 _FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
                        "–": "-", "—": "-"})
 
@@ -129,6 +131,7 @@ def story_passages(path: str) -> tuple[list[str], list[str]]:
     cite: list[str] = []
     kept_out: list[str] = []
     out = cite
+    keep_level = 0      # the "Keep out" heading's level; deeper ones stay in it
     buf: list[str] = []
 
     def flush() -> None:
@@ -140,8 +143,10 @@ def story_passages(path: str) -> tuple[list[str], list[str]]:
         s = line.strip()
         if not s or s.startswith("#"):
             flush()
-            if s.startswith("#"):
-                out = kept_out if re.match(r"keep out\b", s.lstrip("#").strip(), re.I) else cite
+            level = len(s) - len(s.lstrip("#"))
+            if level and (not keep_level or level <= keep_level):
+                keep_level = level if re.match(r"keep out\b", s[level:].strip(), re.I) else 0
+                out = kept_out if keep_level else cite
             continue
         if re.match(r"[-*]\s+", s):
             flush()
@@ -177,7 +182,8 @@ class Sources:
             if self.posting is None:
                 return None, ("cannot be checked: no posting file. Save it with "
                               "fetch_posting.py, or pass --posting")
-            return (fragment, "") if f in self.posting else (None, "is not in the posting")
+            return ((fragment, "") if re.search(_EDGE + re.escape(f) + _EDGE, self.posting)
+                    else (None, "is not in the posting"))
         if kind == "story":
             if self.story is None:
                 return None, f"cannot be checked: {os.path.relpath(self.story_path, ROOT)} does not exist"

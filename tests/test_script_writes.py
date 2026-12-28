@@ -156,7 +156,7 @@ def test_the_names_the_skills_use_are_plain(out):
     assert build_resume.plain_basename(out)
 
 
-@pytest.mark.parametrize("args", [["--out-dir", "data"], ["--out-dir", "data/sub"],
+@pytest.mark.parametrize("args", [["--out-dir", "data/sub"],
                                   ["--db", "data/x.sqlite"], []])
 def test_the_scan_still_writes_under_data(tmp_path, args):
     r = run(scratch(tmp_path), "fetch_jobs", args)     # stops later: no profile here

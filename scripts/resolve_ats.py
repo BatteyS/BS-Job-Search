@@ -301,10 +301,10 @@ def main() -> int:
             lines.append(f"    sample: {json.dumps(r.sample)}")
     lines += [
         "",
-        "# Not resolved by automated probing. These use Workday, iCIMS, SmartRecruiters,",
-        "# SuccessFactors, or a custom board -- none of which expose a free JSON API.",
-        "# To add one: open its careers page, look for a boards.greenhouse.io/<token>,",
-        "# jobs.lever.co/<token>, or jobs.ashbyhq.com/<token> URL, and add it under `manual:`.",
+        "# Not resolved by automated probing, which tries Greenhouse, Lever and Ashby only.",
+        "# Many of these use Workday or SuccessFactors, which a scan can read, or iCIMS and",
+        "# others, which it cannot. To add one: python scripts/detect_ats.py <domain>, then",
+        "# paste the entry it prints under `manual:`.",
         "unresolved:",
     ]
     for r in sorted(missing, key=lambda r: r.name.lower()):

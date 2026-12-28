@@ -133,9 +133,13 @@ def resume_text(path: str) -> str:
         try:
             out = subprocess.run(["pdftotext", "-layout", path, "-"],
                                  capture_output=True, timeout=30)
-            return out.stdout.decode("utf-8", "ignore")
-        except Exception:
-            return ""
+            text = out.stdout.decode("utf-8", "ignore")
+            why = "pdftotext found no text in it"
+        except (OSError, subprocess.SubprocessError) as e:
+            text, why = "", f"pdftotext unavailable ({e})"
+        if not text.strip():
+            raise SystemExit(f"could not read {path}: {why}. Pass the .tex filed beside it.")
+        return text
     raw = open(path, encoding="utf-8", errors="ignore").read()
     raw = re.sub(r"^\s*%.*$", " ", raw, flags=re.M)          # comments
     raw = re.sub(r"\\(begin|end)\{[^}]*\}", " ", raw)
@@ -163,6 +167,13 @@ def stem(w: str) -> str:
     return w
 
 
+def content_words(text: str) -> list[str]:
+    """The words of normalized text that can be keywords."""
+    return [w for w in text.split()
+            if w not in STOP and w not in COMPANY_TOKENS
+            and len(w) > 2 and not w.isdigit()]
+
+
 def keyword_candidates(jd: str) -> Counter:
     """Terms the posting actually leans on, weighted by how hard it leans."""
     text = normalize(jd)
@@ -173,9 +184,7 @@ def keyword_candidates(jd: str) -> Counter:
         if n:
             counts[p] += n * 3          # multi-word matches are high-signal
 
-    words = [w for w in text.split()
-             if w not in STOP and w not in COMPANY_TOKENS
-             and len(w) > 2 and not w.isdigit()]
+    words = content_words(text)
     for w in words:
         counts[w] += 1
 
@@ -197,7 +206,8 @@ def bg_not_phrase(k: str) -> bool:
 
 def present(term: str, hay_stems: set[str], hay_text: str) -> bool:
     if " " in term:
-        return term in hay_text
+        # A bigram was made from the content words, so it is looked for in those.
+        return term in (hay_text if term in PHRASES else " ".join(content_words(hay_text)))
     return stem(term) in hay_stems
 
 

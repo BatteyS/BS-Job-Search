@@ -141,6 +141,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
     tasks = scan_config.plan_queries(
         clusters, scan_config.cluster_terms(clusters_cfg), locations)
 
+    failed: list = []
+
     def run(t) -> list[Job]:
         term, mkey, place = t
         params = {
@@ -158,6 +160,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
             params.update({"what": term, "where": place, "distance": 40})
             hint = place
         d = api_json(BASE + "?" + urllib.parse.urlencode(params), {"User-Agent": UA}, "Adzuna")
+        if d is None:
+            failed.append(t)
         if not d:
             return []
         out = []
@@ -177,6 +181,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
         for batch in pool.map(run, tasks):
             for j in batch:
                 seen.setdefault(j.uid, j)     # same req across queries/metros
+    if failed:
+        print(f"adzuna: {len(failed)} of {len(tasks)} queries failed", file=sys.stderr, flush=True)
     return list(seen.values())
 
 

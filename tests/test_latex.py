@@ -119,7 +119,7 @@ def test_tinytex_is_asked_for_no_path_after_its_folder(monkeypatch):
     assert calls[1] == ["sh", script, os.path.dirname(script), "--no-path"]
 
 
-def test_a_file_the_test_page_lacks_is_found_and_added(monkeypatch):
+def test_a_file_the_test_page_lacks_is_found_and_added(monkeypatch, capsys):
     import subprocess
     import install_latex
     builds = iter([(False, "! LaTeX Error: File `xpatch.sty' not found.\n"), (True, "")])
@@ -136,3 +136,4 @@ def test_a_file_the_test_page_lacks_is_found_and_added(monkeypatch):
     builds = iter([(False, "! LaTeX Error: File `scalefnt.sty' not found.\n")])
     monkeypatch.setattr(install_latex, "test_build", lambda exe: next(builds))
     assert install_latex.ready("/Library/TeX/texbin/pdflatex", can_add=False) == 1
+    assert "again to install TinyTeX" not in capsys.readouterr().out    # it never would

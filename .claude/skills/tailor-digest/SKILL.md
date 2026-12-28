@@ -21,7 +21,8 @@ python scripts/digest_applies.py
 ```
 
 Defaults to the newest `digests/*.md`. Add `--date YYYY-MM-DD` for an older one, or
-`--pending` to skip roles whose `.tex` and `.pdf` are both already filed.
+`--pending` to skip roles with nothing left to build: the `.tex` and `.pdf` are filed, and so is
+the letter where `cover letter` is ticked.
 
 Each digest entry has three boxes: `apply`, `skip — reason:`, and `cover letter`, which
 asks for a letter beside that role's resume. The parser is mechanical — it reports what

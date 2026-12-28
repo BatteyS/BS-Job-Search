@@ -45,7 +45,6 @@ early_career:
     - '\b(senior|sr\.?)\b'
     - '\blead,?\s+([\w&,-]+\s+){0,3}(engineer|scientist|architect|manager|analyst|technician)\b'
     - '\b(\d{2}\+?\s*years)\b'
-    - '\bmanager,?\s+(director|senior\s+director)\b'
 
 mid_career:
   description: About 4-10 years. Keeps senior, staff, and lead. Drops principal, director and above, and entry-level titles.

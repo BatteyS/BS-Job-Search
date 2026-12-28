@@ -72,8 +72,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # that merely mentions "closed loop" must not trip this.
 DEAD_PATTERNS = [
     r"no longer accepting applications",
-    r"this (job|position|posting) (is|has been) (closed|filled|expired)",
+    r"this (job|position|posting) (is|has been|has) (closed(?![ -]loop)|filled|expired)",
     r"(job|position|posting) (no longer|not) available",
+    # "is not available" is left out: "... is not available for sponsorship" is live.
+    r"(job|position|posting)( you applied for)? (is|has been) no longer (available|active|open)(?! (for|to) (?!(new )?appl))",
     r"we are no longer accepting",
     r"this job posting has expired",
     r"the page you.{0,20}looking for.{0,20}(cannot be found|does not exist)",
@@ -130,9 +132,11 @@ def from_json_ld(html: str) -> tuple[str, dict]:
             types = types if isinstance(types, list) else [types]
             if "JobPosting" not in types:
                 continue
-            # Many boards HTML-escape the field (`&lt;p&gt;`); unescape first so
-            # the tags are real tags by the time they are turned into text.
-            desc = html_to_text(unescape(str(node.get("description", ""))))
+            # Many boards HTML-escape the field (`&lt;p&gt;`); unescape those first
+            # so the tags are real tags by the time they are turned into text. In
+            # one with real tags, an escaped "<" is text.
+            desc = str(node.get("description", ""))
+            desc = html_to_text(desc if re.search(r"<[a-zA-Z/]", desc) else unescape(desc))
             if len(desc) > len(best):
                 best = desc
                 org = node.get("hiringOrganization") or {}

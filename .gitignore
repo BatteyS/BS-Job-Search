@@ -15,13 +15,10 @@ Resume/LaTeX/*.tex
 !Resume/LaTeX/template.tex
 !Resume/LaTeX/letter.tex
 
-# Local scan state. Per-machine by design -- tracking it would conflict on
-# every pull for no benefit.
-data/last-run.json
-# The page's list of skill runs, with their Claude session ids, and the plan
-# usage Claude Code last reported. Per machine.
-data/ui-runs.json
-data/ui-usage.json*
+# Scan state, the page's records, phone access, and any text saved here, such as
+# a resume's. Per-machine by design -- tracking it would conflict on every pull
+# for no benefit. Anchored, like /Applications/ below.
+/data/
 
 # LaTeX build artifacts -- regenerated on every build
 Resume/build/
@@ -34,13 +31,6 @@ Resume/build/
 
 # Generated PDFs: outputs, which would otherwise churn the diff on every build.
 Resume/pdf/
-
-# Scan state. seen.sqlite is a local cache -- losing it only re-surfaces old
-# postings once. The WAL/SHM files are never meaningful to track.
-data/*.sqlite
-data/*.sqlite-wal
-data/*.sqlite-shm
-data/candidates-*.json
 
 # Python
 __pycache__/
@@ -67,7 +57,3 @@ Previous Employment Records/
 # Personal Claude Code settings for this folder: hooks, and the permissions
 # "Allow always" saves. Per machine.
 .claude/settings.local.json
-
-# Phone access (ui/phone.py): this Mac's Tailscale address and the account the
-# page answers. Per machine.
-data/ui-remote.json

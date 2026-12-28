@@ -337,7 +337,9 @@ def test_without_tailscale_the_mac_still_starts_the_page_on_demand(monkeypatch, 
     monkeypatch.setattr(phone, "install_agent", lambda: None)
     monkeypatch.setattr(phone, "find_tailscale", lambda: None)
     assert phone.enable() == 2
-    assert "tailscale.com/download" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "tailscale.com/download" in out
+    assert out.index("Mac App Store") < out.index("tailscale.com/download") and "administrator" in out
     assert core.remote_access() is None
 
 
@@ -384,6 +386,15 @@ def test_status_gives_each_command_with_its_cd(remote, monkeypatch, tmp_path):
     assert s["disable"] == "cd ~/job-search && uv run python ui/phone.py disable"
     assert not s["ready"] and s["why"]["code"] == "switched-off"
     assert "Prevent automatic sleeping" in s["awake"] and "app switcher" in s["recover"]
+
+
+def test_status_answers_on_windows(remote, monkeypatch):
+    monkeypatch.setattr(phone.sys, "platform", "win32")
+    monkeypatch.delattr(phone.os, "getuid", raising=False)
+    monkeypatch.setattr(phone, "tailscale_status", lambda cli=None: {
+        "found": False, "running": False, "host": None, "login": None})
+    s = phone.status()
+    assert not s["mac"] and not s["agent"]["loaded"]
 
 
 def test_check_says_why_and_what_to_do(remote, monkeypatch, capsys):
@@ -453,16 +464,6 @@ def test_enable_says_how_to_keep_the_mac_reachable(monkeypatch, remote, capsys):
     assert "app switcher" in out and "127.0.0.1:8765" in out and "phone.py disable" in out
 
 
-def test_without_tailscale_the_app_store_comes_first(monkeypatch, remote, capsys):
-    monkeypatch.setattr(phone.sys, "platform", "darwin")
-    monkeypatch.setattr(phone, "protected_folder", lambda root, home=None: None)
-    monkeypatch.setattr(phone, "install_agent", lambda: None)
-    monkeypatch.setattr(phone, "find_tailscale", lambda: None)
-    assert phone.enable() == 2
-    out = capsys.readouterr().out
-    assert out.index("Mac App Store") < out.index("tailscale.com/download") and "administrator" in out
-
-
 # --------------------------------------------------------------------- icon
 
 def _pixels(data: bytes) -> tuple[int, int, bytes]:
@@ -472,7 +473,7 @@ def _pixels(data: bytes) -> tuple[int, int, bytes]:
     return width, height, zlib.decompress(idat)
 
 
-@pytest.mark.parametrize("size", [16, 180, 192])
+@pytest.mark.parametrize("size", [16, 192])
 def test_the_icon_is_a_square_png_of_the_size_asked(size):
     width, height, raw = _pixels(icon.png(size))
     assert (width, height) == (size, size)

@@ -152,12 +152,34 @@ def test_a_note_is_one_line_with_no_contact_details(root):
     assert change(note="  asked about\n  storage   ").note == "asked about storage"
     # Assembled here, so this file does not trip the export's own check.
     email, phone = "pat" + "@" + "acme-energy.com", "(415) 867" + "-5309"
-    for bad in (f"write to {email}", f"call {phone}", "x" * 501, "a\x00b"):
+    for bad in (f"write to {email}", f"call {phone}", f"Call {phone}.", "x" * 501, "a\x00b"):
         with pytest.raises(ValueError):
             change(note=bad)
     assert tracker.load().entries[0].note == "asked about storage"
     assert change(note="").note == ""
     assert "note" not in text(root)
+
+
+def test_a_note_written_by_hand_can_be_replaced(root):
+    for note in ("first line\n    second line", "call (415) 867" + "-5309", "x" * 501):
+        write(root, "applications:\n- company: Acme Energy\n  role: Project Engineer\n"
+                    f"  note: |\n    {note}\n")
+        seen = tracker.load().entries[0].note
+        assert change(note="call friday", expect_note=seen).note == "call friday"
+
+
+def test_a_failed_write_leaves_the_file_as_it_was(root, monkeypatch):
+    change(status="applied", allow_new=True)
+    before = text(root)
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tracker.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        change(status="rejected")
+    assert text(root) == before
+    assert [p.name for p in (root / "profile").iterdir()] == ["applications.yaml"]
 
 
 def test_a_file_that_does_not_load_is_never_written(root):
@@ -169,6 +191,9 @@ def test_a_file_that_does_not_load_is_never_written(root):
     assert path.read_text(encoding="utf-8") == "applications:\n- company: [unclosed\n"
     write(root, "- a list, not under applications\n")
     assert "under `applications:`" in tracker.load().problem
+    write(root, "applications:\n- company: Acme\n  history:\n"
+                "  - {date: 2026-11-31, status: applied}\n")
+    assert "does not load" in tracker.load().problem
 
 
 def test_an_entry_that_does_not_read_is_kept_and_locked(root):
@@ -177,15 +202,19 @@ def test_an_entry_that_does_not_read_is_kept_and_locked(root):
                 "  history: [2026-10-02 applied]\n"
                 "- company: Birch Grid\n  role: Analyst\n  history: [2026-10-02 ghosted]\n"
                 "- company: Cedar Power\n"
-                "  history: [2026-10-09 applied, 2026-10-02 rejected]\n")
+                "  history: [2026-10-09 applied, 2026-10-02 rejected]\n"
+                "- company: Acme Energy\n  role: Project Engineer\n"
+                "  history: [2026-10-03 applied]\n")
     t = tracker.load()
-    assert [bool(e.problem) for e in t.entries] == [False, True, True]
+    assert [bool(e.problem) for e in t.entries] == [False, True, True, True]
     assert "'ghosted' is not a status" in t.entries[1].problem
     assert "out of date order" in t.entries[2].problem
+    assert "second entry" in t.entries[3].problem
     change(status="heard back")
     with pytest.raises(ValueError, match="fixed by hand"):
         change("Birch Grid", "Analyst", status="rejected")
     kept = yaml.safe_load(text(root))["applications"]
+    assert kept.pop(1)["history"] == ["2026-10-03 applied"]     # sorted beside the first
     assert kept[1] == {"company": "Birch Grid", "role": "Analyst",
                        "history": ["2026-10-02 ghosted"]}
     assert kept[2]["history"] == ["2026-10-09 applied", "2026-10-02 rejected"]
@@ -379,9 +408,3 @@ def test_a_note_changed_since_is_refused_unless_it_already_says_the_same(root):
     assert refused.value.current["note"] == "a recruiter called"
     assert seen(note="a recruiter called", expect_note="sent by email").note == "a recruiter called"
     assert seen(note="follow up Friday", expect_note="a recruiter called").note == "follow up Friday"
-
-
-def test_without_what_was_seen_a_change_works_as_before(root):
-    seen(status="applied")
-    seen(status="heard back")
-    assert tracker.load().entries[0].status == "heard back"

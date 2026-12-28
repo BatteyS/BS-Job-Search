@@ -100,6 +100,13 @@ BUNDLED = "the Agent SDK's own copy"
 INSTALL = {"Windows": "irm https://claude.ai/install.ps1 | iex"}
 INSTALL_UNIX = "curl -fsSL https://claude.ai/install.sh | bash"
 
+# What a page started from inside a Claude Code session inherits from it.
+# server.main() takes these out of its own environment, since the SDK hands all
+# of that to a run. By name: other CLAUDE_CODE_* may be how the user signs in.
+PARENT_SESSION = ("CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+                  "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+                  "CLAUDE_CODE_BRIDGE_SESSION_ID")
+
 # name -> label, what it does, the slash command, what it needs from the page:
 # None, "date" (the open digest, optional), "text" (a URL or pasted posting), or
 # "application" (a company and job title with a posting filed under Applications/).
@@ -139,9 +146,12 @@ def find_claude(env: dict | None = None, which=shutil.which,
         if exists(chosen):
             return chosen, "BS_CLAUDE_BIN"
         return None, f"BS_CLAUDE_BIN is set to {chosen}, which is not a file"
-    found = which("claude")
-    if found:
-        return found, "on PATH"
+    shim = None      # npm's claude.cmd on Windows, which the SDK refuses to run
+    for name in ("claude", "claude.exe"):
+        found = which(name)
+        if found and not found.lower().endswith((".cmd", ".bat")):
+            return found, "on PATH"
+        shim = shim or found
     for p in USUAL_PATHS:
         p = os.path.expanduser(p)
         if exists(p):
@@ -151,11 +161,15 @@ def find_claude(env: dict | None = None, which=shutil.which,
         return hits[-1], "the Claude desktop app"
     try:
         import claude_agent_sdk
-        bundled = os.path.join(os.path.dirname(claude_agent_sdk.__file__), "_bundled", "claude")
-        if exists(bundled):
-            return bundled, BUNDLED
+        for name in ("claude", "claude.exe"):
+            bundled = os.path.join(os.path.dirname(claude_agent_sdk.__file__), "_bundled", name)
+            if exists(bundled):
+                return bundled, BUNDLED
     except ImportError:
         pass
+    if shim:
+        return None, (f"the page cannot run {shim}, which npm installed: install Claude Code "
+                      f"with {INSTALL['Windows']}")
     return None, ("no Claude Code binary found: install Claude Code, or set BS_CLAUDE_BIN "
                   "to the binary")
 
@@ -206,9 +220,8 @@ def claude_status() -> dict:
 
 
 def child_env(env: dict | None = None) -> dict:
-    """The environment a run gets. A server started from the Claude desktop app
-    inherits that session's CLAUDE_CODE_* (its messaging socket, its session id);
-    none of it belongs to the child, so all of it goes. Python runs with UTF-8 I/O
+    """What a run's environment sets. The SDK lays it over the page's own, so a
+    variable left out here still reaches the run (see PARENT_SESSION). Python runs with UTF-8 I/O
     (as the page's own scripts do, ui/core.py), so a script the session runs from a
     skill prints in UTF-8 whatever the platform's default is; a value already set
     in the environment stays."""
@@ -387,7 +400,9 @@ def names_code(command: str) -> bool:
                 word = word[2:]                      # an option's value, as in -tscripts
             if not word:
                 continue
-            word = posixpath.normpath(word)
+            word = posixpath.normpath(os.path.expanduser(word).replace(os.sep, "/"))
+            if word.startswith("../"):
+                word = posixpath.normpath(root + word)
             if word.lower().startswith(root):
                 word = word[len(root):]
             if _guarded(word, folder_alone=True):
@@ -455,9 +470,12 @@ def permission_result(card: dict, decision: str, message: str = "",
 
 # -------------------------------------------------------------- the index
 
+_index_lock = threading.RLock()     # the server's threads and the run's own use it
+
+
 def load_index() -> list[dict]:
     try:
-        with open(INDEX, encoding="utf-8") as fh:
+        with _index_lock, open(INDEX, encoding="utf-8") as fh:
             return list(json.load(fh))
     except (OSError, ValueError):
         return []
@@ -465,14 +483,17 @@ def load_index() -> list[dict]:
 
 def save_index(entries: list[dict]) -> None:
     os.makedirs(os.path.dirname(INDEX), exist_ok=True)
-    with open(INDEX, "w", encoding="utf-8") as fh:
-        json.dump(entries[-50:], fh, indent=1)
+    with _index_lock:
+        with open(INDEX + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(entries[-50:], fh, indent=1)
+        os.replace(INDEX + ".tmp", INDEX)
 
 
 def index_upsert(entry: dict) -> None:
-    entries = [e for e in load_index() if e.get("id") != entry["id"]]
-    entries.append(entry)
-    save_index(entries)
+    with _index_lock:
+        entries = [e for e in load_index() if e.get("id") != entry["id"]]
+        entries.append(entry)
+        save_index(entries)
 
 
 # ---------------------------------------------------------------- the run
@@ -517,6 +538,7 @@ class ClaudeRun:
         self._task: asyncio.Task | None = None
         self._thread: threading.Thread | None = None
         self._answers: dict[str, list] = {}
+        self._one_card = asyncio.Lock()
 
     # -- what the server thread sees
 
@@ -540,11 +562,11 @@ class ClaudeRun:
 
     def answer(self, card_id: str, decision: str, message: str = "",
                answers: dict | None = None) -> None:
-        if not self.pending or self.pending["card_id"] != card_id:
+        slot = self._answers.get(card_id)
+        if slot is None:
             raise ValueError("that card is not waiting for an answer")
         if decision not in ("allow", "always", "deny"):
             raise ValueError(f"decision must be allow, always or deny, not {decision!r}")
-        slot = self._answers[card_id]
         slot[1] = (decision, message, answers)
         self._call_soon(slot[0].set)
 
@@ -563,10 +585,12 @@ class ClaudeRun:
         if self.status not in ACTIVE:
             return
         was_idle = self.status == "idle"
-        if self.pending:
+        with self.changed:     # so a card is either denied here or never shown
+            self._stopping = True
+            card = self.pending
+        if card:
             with contextlib.suppress(ValueError):
-                self.answer(self.pending["card_id"], "deny", "The user stopped the run.")
-        self._stopping = True
+                self.answer(card["card_id"], "deny", "The user stopped the run.")
         self._set_status("done" if was_idle else "stopped")
         if self._loop is None or self._inbox is None:
             return   # not started yet: _main sees _stopping and never opens a session
@@ -615,10 +639,11 @@ class ClaudeRun:
             self.status = status
             self.updated = time.time()
         self._emit("status", status=status)
-        index_upsert({"id": self.id, "skill": self.name, "session_id": self.session_id,
-                      "started": self.started, "status": status, "prompt": self.prompt[:200],
-                      "route": self.route.get("label", ""), "tokens": self.tokens,
-                      "cost": self.cost})
+        with _index_lock:     # the status as it is now: another thread may have changed it
+            index_upsert({"id": self.id, "skill": self.name, "session_id": self.session_id,
+                          "started": self.started, "status": self.status,
+                          "prompt": self.prompt[:200], "route": self.route.get("label", ""),
+                          "tokens": self.tokens, "cost": self.cost})
 
     async def _interrupt(self) -> None:
         with contextlib.suppress(Exception):   # the turn may already be over
@@ -707,18 +732,25 @@ class ClaudeRun:
         suggestions = list(getattr(context, "suggestions", None) or [])
         card = make_card(tool_name, input_data, suggestions)
         event = asyncio.Event()
-        self._answers[card["card_id"]] = [event, None]
-        with self.changed:
-            self.pending = card
-        self._emit("card", **card)
-        self._set_status("waiting")
-        await event.wait()
-        decision, message, answers = self._answers.pop(card["card_id"])[1]
-        with self.changed:
-            self.pending = None
-        self._emit("card_answered", card_id=card["card_id"], decision=decision)
-        if self.status == "waiting":
-            self._set_status("running")
+        slot = [event, ("deny", "The user stopped the run.", None)]
+        async with self._one_card:     # Claude Code may ask for several at once
+            with self.changed:
+                if self._stopping:
+                    return self._to_sdk(permission_result(card, *slot[1]))
+                self._answers[card["card_id"]] = slot
+                self.pending = card
+                self._emit("card", **card)
+                self._set_status("waiting")
+            try:
+                await event.wait()
+            finally:     # cancelled too, when Claude Code takes its request back
+                decision, message, answers = slot[1]
+                with self.changed:
+                    del self._answers[card["card_id"]]
+                    self.pending = None
+                    self._emit("card_answered", card_id=card["card_id"], decision=decision)
+                    if self.status == "waiting":
+                        self._set_status("running")
         return self._to_sdk(permission_result(card, decision, message, answers, suggestions))
 
     @staticmethod

@@ -128,7 +128,7 @@ def mac(tmp_path):
         e = {**env, **(extra or {})}
         text = open(os.path.join(ROOT, "install.sh")).read()
         if how == "bash -c":
-            argv, stdin = ["bash", "-c", text, "bash", *args], subprocess.DEVNULL
+            argv, stdin = ["bash", "-c", text, *args], subprocess.DEVNULL
         elif how == "sh -s":
             argv, stdin = ["sh", "-s", "--", *args], None
         else:
@@ -173,6 +173,47 @@ def test_a_fresh_mac_gets_everything_and_the_desktop_app(mac):
     assert f'"CFBundleURLName":"{APP_ID}","CFBundleURLSchemes":["bs-job-search"]' in plist
     assert "on open location" in applescript
     assert f"lsregister -f {app}" in r.calls
+    assert not list(mac.tmp.glob("job-search-*"))            # its temporary files are gone
+
+
+def test_the_first_option_after_the_readme_line_counts(mac):
+    other = mac.tmp / "other"
+    r = mac.run("--dir", str(other), "--no-latex")
+    assert r.returncode == 0, r.all
+    assert (other / ".venv").is_dir() and not (mac.home / "job-search").exists()
+    for args in (["--no-open"], ["--", "--no-open"]):
+        r = mac.run(*args)
+        assert r.returncode == 0, r.all
+        assert not any(c.startswith("open ") for c in r.calls)
+
+
+@pytest.mark.parametrize("had", [None, '[[index]]\nurl = "https://mirror.example.com/simple"'])
+def test_a_network_that_inspects_https_gets_the_macs_certificates(mac, had):
+    """The key goes above what uv.toml held: below, it would land in its last table."""
+    script(mac.state / "uv", UV.replace(
+        "sync)", 'sync) [ -n "$UV_NATIVE_TLS" ] || { echo "invalid peer certificate" >&2; exit 2; };'))
+    toml = mac.home / ".config/uv/uv.toml"
+    if had:
+        toml.parent.mkdir(parents=True)
+        toml.write_text(had)
+    r = mac.run("--no-latex", "--no-open")
+    assert r.returncode == 0 and "inspects HTTPS" in r.stdout, r.all
+    assert toml.read_text().strip() == f"native-tls = true\n{had or ''}".strip()
+
+
+@pytest.mark.parametrize("site, name", [("astral.sh/uv", "uv"), ("claude.ai", "Claude Code")])
+def test_a_download_that_fails_stops_before_the_copy(mac, site, name):
+    script(mac.tmp / "stubs/curl", STUBS["curl"].replace(f"https://{site}/install.sh)", "no)"))
+    r = mac.run("--no-latex", "--no-open")
+    assert r.returncode == 1 and f"{name} did not install" in r.stderr, r.all
+    assert not (mac.home / "job-search").exists()
+
+
+def test_an_app_that_cannot_be_made_leaves_no_temporary_files(mac):
+    script(mac.tmp / "stubs/osacompile", "exit 1")
+    r = mac.run("--no-latex", "--no-open")
+    assert r.returncode == 1 and "Could not make Job Search" in r.stderr, r.all
+    assert not list(mac.tmp.glob("job-search-*"))
 
 
 def test_running_it_again_installs_nothing_and_remakes_the_app(mac):

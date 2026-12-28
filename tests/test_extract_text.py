@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import extract_text
 from extract_text import extract
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -76,3 +77,17 @@ def test_a_text_box_is_read_once_not_with_its_fallback_copy(tmp_path):
     make_docx(path, [anchored, para("After the box.")])
     assert extract(str(path)).splitlines() == [
         "Summary", "Jordan Rivera", "- Led the rollout.", "After the box."]
+
+
+def test_a_non_breaking_hyphen_is_kept(tmp_path):
+    path = tmp_path / "resume.docx"
+    make_docx(path, [para("2019\t2021").replace("<w:tab/>", "<w:noBreakHyphen/>")])
+    assert extract(str(path)) == "2019-2021"
+
+
+def test_out_makes_its_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract_text, "out_allowed", lambda path: True)
+    (tmp_path / "r.txt").write_text("Jordan Rivera", encoding="utf-8")
+    out = tmp_path / "data" / "resume.txt"
+    monkeypatch.setattr(sys, "argv", ["x", str(tmp_path / "r.txt"), "--out", str(out)])
+    assert extract_text.main() == 0 and out.read_text(encoding="utf-8") == "Jordan Rivera\n"

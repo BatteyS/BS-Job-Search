@@ -63,7 +63,7 @@ MIDDOT = chr(183)     # separates the fields of a heading
 RE_HEADING = re.compile(r"^###\s+(\d+)\.\s+(.*?)\s*$")
 RE_CHECKBOX = re.compile(r"^-\s*\[([ xX])\]\s*(apply|skip|cover\s+letter)\b", re.I)
 # "- [x] skip — reason: wants 8+ years" -> "wants 8+ years"
-RE_SKIP_REASON = re.compile(r"^-\s*\[[xX]\]\s*skip\b\s*[—–-]*\s*(?:reason\s*:)?\s*(.*?)\s*$",
+RE_SKIP_REASON = re.compile(r"^-\s*\[[ xX]\]\s*skip\b\s*[—–-]*\s*(?:reason\s*:)?\s*(.*?)\s*$",
                             re.I)
 RE_SCORE = re.compile(r"^\*\*(\d+)\*\*$")
 RE_RESUME = re.compile(r"^\*\*Resume:\*\*\s*([A-Za-z_-]+)")
@@ -324,8 +324,7 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
             boxes[key] = i
             now[key] = m.group(1).lower() == "x"
             if key == "skip":
-                reason = re.search(r"reason\s*:\s*(.*?)\s*$", lines[i], re.I)
-                now["skip_reason"] = reason.group(1) if reason else ""
+                now["skip_reason"] = RE_SKIP_REASON.match(lines[i]).group(1)
 
         if entry is not None:
             company, title = split_heading(RE_HEADING.match(lines[start]).group(2))[:2]
@@ -410,8 +409,9 @@ def cell(text: str) -> str:
 def verdicts(result: dict) -> str:
     """The digest's marks as a section of profile/feedback.md, followed by what
     to settle before appending it: skips with no reason, marks the tracker
-    contradicts, and unmarked entries whose resume is already filed, which were
-    probably applied to."""
+    contradicts, boxes that contradict each other (which leave an entry out of
+    both tables), and unmarked entries whose resume is already filed, which
+    were probably applied to."""
     def role(e: dict) -> str:
         return f"{e['company']} {EM_DASH} {e['title']}"
 
@@ -434,6 +434,12 @@ def verdicts(result: dict) -> str:
     sent = lambda e: e["status"] not in (None, "withdrawn")  # noqa: E731
     check = [f"  #{e['n']} {role(e)}: skipped with no reason, which teaches the "
              "scorer nothing" for e in skip if not e["skip_reason"]]
+    for e in result["conflicts"]:
+        ticked = " and ".join(name for name, on in (("apply", e["marked_apply"]),
+                                                    ("cover letter", e["marked_letter"])) if on)
+        check.append(f"  #{e['n']} {role(e)}: {ticked} ticked with skip -- untick skip, or {ticked}")
+    check += [f"  #{e['n']} {role(e)}: cover letter ticked, apply not -- tick apply, "
+              "or untick the letter" for e in result["letter_only"]]
     check += [f"  #{e['n']} {role(e)}: skipped, but {tracker.TRACKER} has it as "
               f"{e['status']}" for e in skip if sent(e)]
     for e in result["unmarked"]:

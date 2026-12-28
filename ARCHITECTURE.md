@@ -163,6 +163,11 @@ prep.md`, with each answer's sources quoted in full beneath it.
 
 ## The page
 
+`ui/gate.py` is a second listener for a web server on the local network that signs people in,
+off unless the `BS_GATE_*` variables are set: one check in front of the whole app (sender,
+secret header, host, origin; no quit or restart), and no service worker or cached copy.
+README, "Behind a sign-in on your own network".
+
 `ui/server.py` serves a page on this machine only (`uv run ui/server.py`, or the
 `start.command` and `start.cmd` files that run it in a terminal, or Job Search on a Mac's
 Desktop) for setup and the work between skills. It wears seanbattey.com's design, dark or
@@ -198,7 +203,10 @@ template; a copy pushed to a private repository of its own, with the template as
 remote; or one made with GitHub's Use this template, which shares no history with it. The
 page fetches the template quietly when it opens, and hourly while it stays open, and shows
 how many updates there are, with each export's notes. Update brings them in, as a
-fast-forward or a merge and never a rebase, then pushes to the user's own repository. A
+fast-forward or a merge and never a rebase, then pushes to the user's own repository.
+When the template's own history was rewritten, a copy with nothing of its own is moved onto
+the new history, with the old one kept as a `before-rewrite-<commit>` branch; any other copy
+is left alone and given the commands. A
 copy with no shared history takes the template's files one by one, as a merge would, and
 that first update joins the two histories. Back up commits the user's own files (profile,
 content, digests, sources) with their message, brings in what another machine backed up,
@@ -313,6 +321,10 @@ what is open and unfolds to the list on a tap (`setSide` in `app.js`), the statu
 a toast, a run's reply box stays at the bottom while the run waits, and everything tapped
 is at least 40px tall. Wider than a phone, nothing changes.
 
+A change of tab slides `<main>` the way the tabs run (`slideTo` in `app.js`, the CSS in
+`style.css`, both from the SB design system), and the phone's toast drops in when it appears.
+Nothing moves on the first load, on a redraw, or where the device asks for less motion.
+
 A phone keeps a copy of the page, so the icon opens while the Mac is away. `app.js`
 registers a service worker (`ui/sw.js`) only off the Mac. It saves the page's own files and
 every read the Mac answers through `/api/snapshot` (`core.snapshot`): the digests, the
@@ -348,7 +360,7 @@ with the icon saved at install. Only the page's own files drop the query, so the
 home-screen icon's `./?from=icon` is the page. And the copy is the address's: if the
 page there turns out to be another app's, the worker deletes the copy and itself rather
 than show Job Search in its place. `tests/sw_harness.js` runs the worker in Node against a
-stand-in Mac for the tests.
+stand-in Mac for the tests, and `tests/app_harness.js` runs `app.js` on a stand-in page.
 
 The page says which version it is in its title and beside its name (`core.version`): the template export a copy is at, "v1.55", with "+3" for commits of its own since; in a copy
 with no export in its history, the private repository the exports come from, the latest

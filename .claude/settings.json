@@ -39,6 +39,9 @@
       "Edit(/profile/profile.md)",
       "Edit(/content/master.md)",
       "Edit(/content/story.md)"
+    ],
+    "deny": [
+      "Edit(/profile/applications.yaml)"
     ]
   }
 }

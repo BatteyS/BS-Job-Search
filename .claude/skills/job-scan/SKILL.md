@@ -54,8 +54,8 @@ The aggregators and scraped boards are where breadth comes from: on 2026-08-19 t
 company boards alone gave 70 of 576 candidates, and Indeed reached 161 employers no other
 source did. If a scraped board reports `skipped`, the JobSpy library is not installed;
 see README.md, and install the pinned version, since an unpinned one can be a release
-whose `scrape_jobs()` takes different arguments. A board that refuses requests, or fails
-two queries in a row, is stopped and says so — the next scan retries it; do not rerun it
+whose `scrape_jobs()` takes different arguments. A board that refuses requests, or (Indeed
+aside) fails two queries in a row, is stopped and says so — the next scan retries it; do not rerun it
 straight away.
 
 If the command fails, show the error and stop. Do not fall back to a partial scan.
@@ -152,7 +152,8 @@ the full posting.
 ## Step 5 — write the digest
 
 Write `digests/YYYY-MM-DD.md`, sorted by final score descending. If a digest for today
-already exists, append a new run section rather than overwriting it.
+already exists, append a new run section, continuing the entry numbers, rather than
+overwriting it.
 
 ```markdown
 # Job digest — 2026-08-06
@@ -190,12 +191,15 @@ Rules:
 - Show comp only when disclosed. Never guess or estimate it.
 - If `stats.clipped` > 0, say so — the candidate cap was hit and something was dropped.
 - If `stale_boards` is non-empty, list it under `## Warnings`. A board failing 3+ runs is
-  a silent coverage hole.
+  a silent coverage hole, and has often moved: `python scripts/detect_ats.py <domain>`
+  finds the new one.
 - If `empty_boards` is non-empty, list it under `## Warnings` too. A board that reads
   empty three runs in a row has usually moved: `python scripts/detect_ats.py <domain>`
   finds the new one. On 2026-11-02 seven employers with open roles had moved to Ashby.
 - If a scraped board stopped early, refused or failing, list it under `## Warnings` with
   the reason its status line gave.
+- If the log says `adzuna` or `usajobs` queries failed, or that a source was skipped, list
+  it under `## Warnings`: fewer results then mean an outage, not a thin market.
 - If nothing clears the threshold, still write the digest with the counts and say plainly
   that nothing cleared. A thin digest is information, not a failure.
 
@@ -231,10 +235,11 @@ python scripts/digest_applies.py --date YYYY-MM-DD --verdicts
 ```
 
 It ends with what to settle first: skips with no reason, marks the tracker contradicts,
-and unmarked entries whose resume is already filed, which were probably applied to. Show
-the section, settle those with the user, add any pattern worth naming above the tables,
-and append it once they agree. The calibration loop stalled for months on this step: two
-digests went unmarked after the first, and feedback.md stopped learning.
+boxes that contradict each other, and unmarked entries whose resume is already filed,
+which were probably applied to. Show the section, settle those with the user, add any
+pattern worth naming above the tables, and append it once they agree. The calibration
+loop stalled for months on this step: two digests went unmarked after the first, and
+feedback.md stopped learning.
 
 Outcomes stay in `profile/applications.yaml`, where the user keeps them current, and are
 read fresh on every scan. A pattern they showed in Step 4 reaches `feedback.md` only as a

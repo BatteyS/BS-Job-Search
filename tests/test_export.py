@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 
 import pytest
@@ -24,7 +25,7 @@ PRIVATE = ["profile/profile.md", "profile/filters.yaml", "profile/applications.y
            ".claude/hooks/export_due.py", "tests/test_export_due.py"]
 SHARED = ["scripts/fetch_jobs.py", ".claude/skills/setup/SKILL.md", "presets/metros.yaml",
           "examples/nurse-sacramento/master.md", "content/story.example.md", "LICENSE",
-          "Resume/LaTeX/template.tex", "tests/test_export.py", "scripts/tracker.py",
+          "Resume/LaTeX/template.tex", "tests/test_export.py",
           "examples/nurse-sacramento/demo/applications.yaml"]
 
 
@@ -51,6 +52,16 @@ def test_it_finds_an_email_a_phone_and_a_name(tmp_path):
                  f"Write to {email}\nor call {phone}\nThanks, Pat Lee\n",
                  terms=[("your name", "Pat Lee")])
     assert [h.split(":")[1] for h in hits] == ["1", "2", "3"], hits
+
+
+def test_it_finds_a_phone_however_it_is_written(tmp_path, monkeypatch):
+    assert len(check(tmp_path, "a.md", "Call 415-867" + "-5309.\n(415)867" + "-5309\n(+1 415) 867" + "-5309\n")) == 3
+    copy_with_contact(tmp_path, monkeypatch,
+                      f"---\n{HEADER}phone: (415) 867".encode() + b"-5309\n---\n")
+    (tmp_path / "README.md").write_text("4158675309\n+1 415/867/5309\n94158675309\n",
+                                        encoding="utf-8")
+    hits = x.scan(str(tmp_path), ["README.md"], x.personal_terms())
+    assert hits == ["README.md:1: your phone", "README.md:2: your phone"]
 
 
 def test_it_lets_the_placeholders_through(tmp_path):
@@ -96,6 +107,26 @@ def test_phone_access_it_cannot_read_stops_the_check(tmp_path, monkeypatch):
         x.personal_terms()
     os.remove(tmp_path / x.REMOTE)                  # never set up: nothing to look for
     assert x.personal_terms() == []
+
+
+def test_an_employer_in_a_shared_file_stops_the_export(tmp_path, monkeypatch, capsys):
+    (tmp_path / "content").mkdir()
+    (tmp_path / "content/master.md").write_text(
+        "# Experience\n\n## Zorblatt Labs | Analyst | Jan 2022 - Dec 2023\n- Did work\n",
+        encoding="utf-8")
+    (tmp_path / "README.md").write_text("As at Zorblatt Labs\n", encoding="utf-8")
+    monkeypatch.setattr(x, "ROOT", str(tmp_path))
+    monkeypatch.setattr(x, "git_files", lambda *a: ["README.md"])
+    dest = tmp_path / "out"
+    for arg in ("--check", str(dest)):
+        monkeypatch.setattr("sys.argv", ["export_template.py", arg])
+        assert x.main() == 1
+        assert "README.md:1" in capsys.readouterr().err
+    assert not dest.exists()
+
+
+def test_nothing_saved_under_data_is_tracked():
+    subprocess.run(["git", "check-ignore", "-q", "data/resume.txt"], cwd=ROOT, check=True)
 
 
 def test_this_copy_passes():

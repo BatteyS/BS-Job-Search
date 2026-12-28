@@ -19,6 +19,6 @@ the builder escapes it.
 `contact.local.md` is gitignored on purpose — it is the only file holding personal
 contact information, so the repository can be shared or made public without a scrub.
 
-**This is the one manual step when setting up a new machine.** Since the file never
+**Do this once on each new machine, and save the API keys again there too.** Since this file never
 syncs, `build_resume.py` will stop with an explicit message if it is missing rather than
 quietly emitting a resume with placeholder contact details.

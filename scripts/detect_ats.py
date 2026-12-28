@@ -20,6 +20,7 @@ board and reports the live posting count. If it says 0, do not paste it.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -34,7 +35,9 @@ from ats_adapters import UA, list_board  # noqa: E402
 # Ordered: a page can reference several, so the most specific pattern wins.
 SIGNATURES = [
     ("workday", r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([A-Za-z0-9_-]+)"),
-    ("greenhouse", r"(?:boards|job-boards)\.greenhouse\.io/([a-zA-Z0-9_-]+)"),
+    # An embedded board names itself in `for=`: /embed/job_board/js?for=<token>.
+    ("greenhouse", r"(?:boards|job-boards)\.greenhouse\.io/"
+                   r"(?:embed/[^\"'\s]*?[?&;]for=)?(?!embed\b)([a-zA-Z0-9_-]+)"),
     ("lever", r"jobs\.lever\.co/([a-zA-Z0-9_-]+)"),
     ("ashby", r"jobs\.ashbyhq\.com/([a-zA-Z0-9_-]+)"),
     ("successfactors", r"(successfactors|sapsf)\."),
@@ -134,7 +137,7 @@ def verify(cfg: dict) -> int:
 
 def emit(cfg: dict, count: int) -> str:
     order = ["name", "ats", "token", "tenant", "host", "site", "base"]
-    lines = [f"  - name: {cfg['name']!r}".replace("'", '"')]
+    lines = [f"  - name: {json.dumps(cfg['name'], ensure_ascii=False)}"]
     lines += [f"    {k}: {cfg[k]}" for k in order[1:] if k in cfg]
     lines.append(f"    confidence: verified   # {count} live postings at detection")
     return "\n".join(lines)

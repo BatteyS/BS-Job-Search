@@ -70,7 +70,7 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Not addresses: the examples' own, GitHub's for git, and the @2x.png that names
 # a Retina image (ui/icon.py's iconset).
 SAFE_EMAIL = re.compile(r"@example\.(com|org|net)$|^git@github\.com$|@\dx\.png$", re.I)
-PHONE = re.compile(r"(?<![\d.])\(?(\d{3})\)?[ .-](\d{3})[ .-]\d{4}(?![\d.])")
+PHONE = re.compile(r"(?<![\d.])\(?(\d{3})(?:\)[ .-]?|[ .-])(\d{3})[ .-]\d{4}(?!\d|\.\d)")
 
 
 def is_engine(path: str) -> bool:
@@ -142,8 +142,14 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
         login = str(access.get("login") or "").strip()
         if login:
             found.append(("your Tailscale login", login))
-    return [(label, re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.I))
-            for label, term in found]
+    terms = [(label, re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.I))
+             for label, term in found]
+    # The phone by its digits too, however they are separated.
+    digits = re.sub(r"\D", "", dict(found).get("your phone", "")).lstrip("1")
+    if len(digits) >= 7:
+        terms.append(("your phone", re.compile(r"(?<!\d)1?\W{0,3}" + r"\W{0,3}".join(digits)
+                                               + r"(?!\d)")))
+    return terms
 
 
 def scan(base: str, files: list[str],

@@ -403,8 +403,13 @@ sync_packages() {
   # A company network that inspects HTTPS: uv's own certificates do not know
   # its proxy, but the Mac's keychain does.
   if grep -qi "certificate" "$SYNCED" && UV_NATIVE_TLS=1 sync_once; then
+    toml="$HOME/.config/uv/uv.toml"
     mkdir -p "$HOME/.config/uv"
-    grep -qs "native-tls" "$HOME/.config/uv/uv.toml" || echo "native-tls = true" >>"$HOME/.config/uv/uv.toml"
+    # First in the file: at its end, the key could land inside a table.
+    if ! grep -qs "native-tls" "$toml"; then
+      had=$(cat "$toml" 2>/dev/null)
+      printf 'native-tls = true\n%s\n' "$had" >"$toml"
+    fi
     note "This network inspects HTTPS, so uv now uses the Mac's own certificates"
     note "(native-tls = true, in ~/.config/uv/uv.toml)."
     return 0
@@ -419,7 +424,10 @@ sync_packages() {
 }
 
 ensure_packages() {
-  sync_packages || { show_log_tail 15; die "The Python packages did not install: see above."; }
+  sync_packages
+  synced=$?
+  [ "$SYNCED" = /dev/null ] || rm -f "$SYNCED"
+  [ "$synced" -eq 0 ] || { show_log_tail 15; die "The Python packages did not install: see above."; }
   ok "Python $(cd "$DIR" && "$UV" run --no-sync python -c 'import platform; print(platform.python_version())' 2>/dev/null) and the packages, in $DIR/.venv"
 }
 
@@ -557,7 +565,7 @@ make_in() {
     return 1
   fi
   mkdir -p "$1" 2>/dev/null
-  make_app "$APP"
+  make_app "$APP" || { rm -rf "$tmp"; return 1; }
 }
 
 ensure_app() {
@@ -682,4 +690,6 @@ main() {
   fi
 }
 
+# After bash -c "...", the first option is $0, not $1.
+case $0 in --?*|-h) set -- "$0" "$@" ;; esac
 main "$@"

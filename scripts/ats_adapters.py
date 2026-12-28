@@ -227,9 +227,17 @@ def api_json(url: str, headers: dict, source: str, retries: int = 3) -> dict | N
 # ------------------------------------------------------------ JSON API tiers
 
 
+def _read(answer):
+    """A board's first answer. None raises, so list_board can tell a board it
+    could not read from an empty one."""
+    if answer is None:
+        raise OSError("board could not be read")
+    return answer
+
+
 def _list_greenhouse(c: dict) -> list[Job]:
     tok = c["token"]
-    d = http_json(f"https://boards-api.greenhouse.io/v1/boards/{tok}/jobs", "greenhouse")
+    d = _read(http_json(f"https://boards-api.greenhouse.io/v1/boards/{tok}/jobs", "greenhouse"))
     out = []
     for j in (d or {}).get("jobs", []):
         jid = str(j.get("id"))
@@ -246,7 +254,7 @@ def _list_greenhouse(c: dict) -> list[Job]:
 
 def _list_lever(c: dict) -> list[Job]:
     tok = c["token"]
-    d = http_json(f"https://api.lever.co/v0/postings/{tok}?mode=json", "lever")
+    d = _read(http_json(f"https://api.lever.co/v0/postings/{tok}?mode=json", "lever"))
     out = []
     for j in d or []:
         jid = str(j.get("id"))
@@ -271,7 +279,7 @@ def _list_lever(c: dict) -> list[Job]:
 
 def _list_ashby(c: dict) -> list[Job]:
     tok = c["token"]
-    d = http_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}", "ashby")
+    d = _read(http_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}", "ashby"))
     out = []
     for j in (d or {}).get("jobs", []):
         jid = str(j.get("id"))
@@ -316,6 +324,8 @@ def _list_workday(c: dict) -> list[Job]:
         d = http_json(api, "workday",
                       data={"appliedFacets": {}, "limit": 20,
                             "offset": offset, "searchText": ""})
+        if page == 0:
+            _read(d)
         if not isinstance(d, dict):
             break
         posts = d.get("jobPostings") or []
@@ -361,6 +371,8 @@ def _list_successfactors(c: dict) -> list[Job]:
     seen: set[str] = set()
     for start in range(0, 500, 25):
         page = http_text(f"{base}/search/?q=&startrow={start}", "successfactors")
+        if start == 0:
+            _read(page)
         if not page:
             break
         rows = list(_SF_ROW.finditer(page))
@@ -422,8 +434,7 @@ def list_board(c: dict) -> tuple[list[Job], bool, str]:
     except Exception:
         return ([], False, "")
     if not jobs:
-        # Distinguish "read the board, it is empty" from "could not read it".
-        # Neither is fatal; both are reported as a zero-count board.
+        # Read, and empty. A board that could not be read raised above.
         return ([], True, "")
     sig = "|".join(sorted(f"{j.job_id}:{j.title}" for j in jobs))
     return (jobs, True, hashlib.sha1(sig.encode()).hexdigest())

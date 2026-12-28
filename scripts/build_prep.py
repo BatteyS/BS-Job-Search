@@ -231,12 +231,12 @@ def plain(s: str, mode: str) -> str:
     "M\\&V" and "CO$_2$"; plain text is left alone, "$1.2M" included."""
     if mode != "latex":
         return s
-    s = s.replace("\\$", "\x00")
+    s = s.replace("\\$", "\x00").replace("~", " ")
     s = re.sub(r"\$([^$]*)\$", lambda m: re.sub(r"\\sim\s*", "~", m.group(1))
                .translate(str.maketrans("", "", "_^{}\\")), s)
     s = re.sub(r"\\(?:textbf|textit|emph|underline|textsc)\{([^{}]*)\}", r"\1", s)
     s = re.sub(r"\\([&%#_{}])", r"\1", s)
-    return s.replace("\x00", "$").replace("~", " ")
+    return s.replace("\x00", "$")
 
 
 def _quote(s: str) -> str:

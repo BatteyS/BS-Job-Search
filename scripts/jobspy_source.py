@@ -14,7 +14,8 @@ neither is a setting:
   * Each board is queried at a fixed, polite pace (SITES below). A board that
     starts refusing requests gets one cool-off and is then dropped for the rest
     of the run, never retried harder. One whose queries keep failing for any
-    other reason is dropped too. There is no proxy support, on purpose.
+    other reason is dropped too. Indeed's queries run side by side, so it stops at
+    the first refusal, without a cool-off. There is no proxy support, on purpose.
 
 The settings are the same for every user, so a scan behaves the same for
 everyone out of the box.
@@ -266,6 +267,8 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
             if verbose:
                 print(f"  ! {label}/{mkey}/{term}: {type(e).__name__}: {e}",
                       file=sys.stderr)
+            if errors.REFUSAL.search(str(e)):
+                errors.refusals += 1
             return [], True, True
         rows = [] if df is None or df.empty else [
             j for j in (to_job(r, site, hint) for _, r in df.iterrows()) if j]
@@ -279,7 +282,12 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
     try:
         if not cfg["serial"]:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for rows, _, errored in pool.map(attempt, tasks):
+                for result in pool.map(
+                        lambda t: None if errors.refusals else attempt(t), tasks):
+                    if result is None:      # not asked: the board had refused
+                        stopped = "refused"
+                        continue
+                    rows, _, errored = result
                     out += rows
                     done += 1
                     failed += errored and not rows

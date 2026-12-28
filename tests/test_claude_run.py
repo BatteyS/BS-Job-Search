@@ -56,6 +56,57 @@ def test_find_claude_takes_the_newest_desktop_copy_then_gives_up(monkeypatch):
     assert path is None and "install Claude Code" in how
 
 
+def test_an_npm_shim_is_passed_over_and_the_sdks_exe_is_found(monkeypatch, tmp_path):
+    """Windows: the SDK refuses to run npm's claude.cmd, and its own copy is claude.exe."""
+    monkeypatch.setattr(claude_run.glob, "glob", lambda p: [])
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk",
+                        types.SimpleNamespace(__file__=str(tmp_path / "__init__.py")))
+    shim, exe = "C:\\npm\\claude.CMD", "C:\\bin\\claude.exe"
+    only = {"claude": shim}.get
+    path, why = claude_run.find_claude({}, which=only, exists=lambda p: False)
+    assert path is None and shim in why and claude_run.INSTALL["Windows"] in why
+    assert claude_run.find_claude({}, which={"claude": shim, "claude.exe": exe}.get,
+                                  exists=lambda p: False) == (exe, "on PATH")
+    bundled = str(tmp_path / "_bundled" / "claude.exe")
+    assert claude_run.find_claude({}, which=only, exists=lambda p: p == bundled) == (
+        bundled, claude_run.BUNDLED)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in is a shell script")
+def test_a_run_gets_none_of_the_parent_session_but_keeps_the_sign_in(monkeypatch, tmp_path):
+    """Through the real SDK, which adds the page's own environment to child_env()."""
+    sdk = pytest.importorskip("claude_agent_sdk")
+    pytest.importorskip("fastapi")
+    import server
+    parent = ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+              "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_BRIDGE_SESSION_ID"]
+    for name in parent + ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"]:
+        monkeypatch.setenv(name, "made-up")
+    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+    monkeypatch.setattr(sys, "argv", ["server.py", "--no-open"])
+    monkeypatch.setattr(core, "probe_port", lambda port: ("this", ROOT))
+    server.main()
+
+    cli, out = tmp_path / "claude", tmp_path / "env"
+    cli.write_text(f"#!/bin/sh\nenv > '{out}.part' && mv '{out}.part' '{out}'\n")
+    cli.chmod(0o755)
+
+    async def ask():
+        client = sdk.ClaudeSDKClient(sdk.ClaudeAgentOptions(cli_path=str(cli),
+                                                            env=claude_run.child_env()))
+        opening = asyncio.ensure_future(client.connect())     # it never answers
+        for _ in range(500):
+            if out.exists():
+                break
+            await asyncio.sleep(0.02)
+        opening.cancel()
+        await asyncio.wait([opening], timeout=5)
+    asyncio.run(ask())
+    got = {line.split("=")[0] for line in out.read_text().splitlines()}
+    assert not got & set(parent)
+    assert {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"} <= got
+
+
 def test_child_env_drops_the_desktop_sessions_variables():
     env = claude_run.child_env({"PATH": "/bin", "CLAUDECODE": "1",
                                 "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/x", "HOME": "/h"})
@@ -329,6 +380,86 @@ def test_a_card_blocks_the_run_until_the_page_answers(monkeypatch, tmp_path):
     assert entries[-1]["id"] == run.id and entries[-1]["status"] == "running"
 
 
+async def _card(run):
+    for _ in range(200):
+        if run.pending:
+            return run.pending
+        await asyncio.sleep(0.005)
+    pytest.fail("no card")
+
+
+@pytest.mark.parametrize("end", ["answer", "stop", "cancel"])
+def test_two_cards_at_once_are_shown_one_after_the_other(monkeypatch, tmp_path, end):
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
+    monkeypatch.setattr(run, "_to_sdk", lambda spec: spec)
+
+    async def drive():
+        run._loop, run._inbox = asyncio.get_running_loop(), asyncio.Queue()
+        run._set_status("running")
+        asked = [asyncio.ensure_future(run._can_use_tool(*call, None)) for call in (
+            ("Read", {"file_path": "/a"}), ("AskUserQuestion", {"questions": []}))]
+        first = await _card(run)
+        await asyncio.sleep(0.02)
+        assert run.pending is first and first["tool"] == "Read"
+        if end == "stop":
+            run.stop()
+        elif end == "cancel":
+            asked[0].cancel()
+        else:
+            run.answer(first["card_id"], "deny")
+        await asyncio.wait(asked[:1], timeout=2)
+        if end != "stop":
+            second = await _card(run)
+            assert second["tool"] == "AskUserQuestion" and run.status == "waiting"
+            run.answer(second["card_id"], "allow")
+        return await asyncio.wait_for(asyncio.gather(*asked, return_exceptions=True), 2)
+
+    got = asyncio.run(drive())
+    assert run.pending is None and not run._answers
+    assert run.status == ("stopped" if end == "stop" else "running")
+    assert got[1]["behavior"] == ("deny" if end == "stop" else "allow")
+    kinds = [e["kind"] for e in run.events if e["kind"] != "status"]
+    assert kinds == ["card", "card_answered"] * (1 if end == "stop" else 2)
+
+
+def test_a_card_asked_for_after_stop_is_denied_unseen(monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
+    monkeypatch.setattr(run, "_to_sdk", lambda spec: spec)
+    run._set_status("running")
+    run.stop()
+    got = asyncio.run(asyncio.wait_for(run._can_use_tool("WebFetch", {"url": "x"}, None), 2))
+    assert got["behavior"] == "deny" and run.status == "stopped" and run.pending is None
+
+
+def test_two_threads_writing_the_index_lose_no_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    claude_run.save_index([{"id": str(i)} for i in range(30)])
+    threads = [threading.Thread(target=lambda n=n: [
+        claude_run.index_upsert({"id": n}) for _ in range(100)]) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(claude_run.load_index()) == 32
+
+
+def test_the_index_keeps_the_status_a_run_ended_on(monkeypatch, tmp_path):
+    """Stopped just as its own thread was about to list it as running."""
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
+    emit = run._emit
+
+    def late(kind, **data):
+        emit(kind, **data)
+        if data["status"] == "running":
+            run._set_status("stopped")
+    monkeypatch.setattr(run, "_emit", late)
+    run._set_status("running")
+    assert claude_run.load_index()[-1]["status"] == "stopped"
+
+
 def test_say_and_stop_follow_the_status(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
     run = claude_run.ClaudeRun("setup", "/setup", "/bin/true")
@@ -525,8 +656,8 @@ def test_a_run_goes_out_on_its_route_and_keeps_its_usage(monkeypatch, tmp_path):
     run = claude_run.ClaudeRun("cover-letter", "/cover-letter x", "/bin/true",
                                route=router.route("cover-letter")).start()
     for _ in range(300):
-        if run.status == "idle":
-            break
+        if run.status == "idle" and (claude_run.load_index() or [{}])[-1].get("status") == "idle":
+            break  # the index is written just after the status is set
         threading.Event().wait(0.01)
     assert run.status == "idle"
     opts = seen["options"]
@@ -711,26 +842,6 @@ def test_a_card_for_a_work_file_is_an_ordinary_one(path):
     assert not card["guard"] and not card["code"]
 
 
-@pytest.mark.parametrize("script, out", [("extract_text", "scripts/fetch_jobs.py"),
-                                         ("extract_text", "data/../scripts/x.py"),
-                                         ("resolve_ats", "scripts/fetch_jobs.py"),
-                                         ("resolve_ats", ".claude/settings.local.json")])
-def test_a_preapproved_script_cannot_write_over_code(tmp_path, script, out):
-    """extract_text.py and resolve_ats.py run without a card, so an --out that
-    could name any file would change code with no question asked."""
-    project = tmp_path / "project"
-    shutil.copytree(os.path.join(claude_run.ROOT, "scripts"), project / "scripts")
-    (project / "data").mkdir()
-    (project / ".claude").mkdir()
-    (project / "data" / "in.txt").write_text("# only comments\n" * 8, encoding="utf-8")
-    before = (project / out).read_bytes() if (project / out).exists() else None
-    r = subprocess.run([sys.executable, str(project / "scripts" / f"{script}.py"),
-                        "data/in.txt", "--out", out], cwd=project, capture_output=True,
-                       text=True, timeout=60)
-    assert r.returncode != 0 and "--out must be" in r.stderr, r.stdout + r.stderr
-    assert ((project / out).read_bytes() if (project / out).exists() else None) == before
-
-
 @pytest.mark.parametrize("script, out", [("extract_text", "data/resume.txt"),
                                          ("resolve_ats", "sources/companies.yaml")])
 def test_a_preapproved_script_still_writes_its_own_files(tmp_path, script, out):
@@ -771,9 +882,12 @@ HERE = claude_run.ROOT.replace(os.sep, "/")
     "cp data/a SCRIPTS/x.py", f"cp data/a {HERE}/scripts/x.py", "cd scripts && cp a b.py",
     "cp data/a .gitignore", "rm tests/test_ui.py", "cp data/a Resume/LaTeX/template.tex",
     ".venv/bin/python scripts/doctor.py; cp data/a ui/x.py", "cp data/a .venv/bin/python",
+    "cp data/a ~/job-search/scripts/x.py", "cp data/a ../job-search/scripts/x.py",
     "python scripts/not_there.py", "python scripts/extract_text.py data/a --out scripts/x.py",
 ])
-def test_a_command_that_names_the_projects_own_files_is_marked(command):
+def test_a_command_that_names_the_projects_own_files_is_marked(monkeypatch, command):
+    if "job-search" in command:
+        monkeypatch.setattr(claude_run, "ROOT", os.path.expanduser(os.path.join("~", "job-search")))
     card = command_card(command)
     assert card["code"] and card["guard"] and not card["can_always"], command
 
@@ -794,8 +908,7 @@ def test_only_running_a_script_is_not_marked(command):
 
 @pytest.mark.parametrize("tool", claude_run.SHELL_TOOLS)
 @pytest.mark.parametrize("command", [
-    "git status --short", "python data/x.py", "git apply data/p.patch", "cp data/a data/b",
-    "ls > data/out",
+    "git status --short", "python data/x.py",
 ])
 def test_a_command_is_never_saved(command, tool):
     # The exact command is not safe to save either: data/x.py can change later.

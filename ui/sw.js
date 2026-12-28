@@ -169,7 +169,7 @@ async function refreshRead(cache, request, url, saved, ms) {
 // Everything the phone keeps for reading, from /api/snapshot, one entry per
 // read. Asked with the copy's tag, so an unchanged copy costs a 304. Reads the
 // Mac no longer answers (a digest removed) leave the copy.
-async function takeSnapshot() {
+async function takeSnapshot(quiet = false) {
   if (foreign) return false;
   if (snapshotting) return snapshotting;
   if (Date.now() - snapshotAt < SNAPSHOT_EVERY) return false;
@@ -201,8 +201,9 @@ async function takeSnapshot() {
     }
     await cache.put(META, new Response(JSON.stringify({ etag: snap.etag, at }),
       { headers: { "Content-Type": "application/json" } }));
-    // The first copy is worth a word on the page; a newer one, a redraw.
-    tell(meta ? { type: "fresh", path: "/api/snapshot" } : { type: "copied" });
+    // The first copy is worth a word on the page; a newer one, a redraw,
+    // unless the page asked after its own write and shows it already.
+    if (!meta || !quiet) tell(meta ? { type: "fresh", path: "/api/snapshot" } : { type: "copied" });
     return true;
   })().catch(() => false).finally(() => { snapshotting = null; });
   return snapshotting;
@@ -292,7 +293,7 @@ self.addEventListener("activate", event => {
 self.addEventListener("message", event => {
   const m = event.data || {};
   if (foreign) return;
-  if (m.type === "refresh") event.waitUntil(takeSnapshot());
+  if (m.type === "refresh") event.waitUntil(takeSnapshot(m.quiet));
   else if (m.type === "settings") event.waitUntil(choose({ profile: !!m.profile, documents: !!m.documents }));
   else if (m.type === "forget") event.waitUntil(forget());
   // What this phone keeps, for the Setup tab to show.

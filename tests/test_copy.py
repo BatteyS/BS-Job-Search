@@ -481,6 +481,40 @@ def test_nothing_is_pushed_to_a_repository_anyone_can_read(backed_up, monkeypatc
     assert "profile/profile.md" in git(backed_up, "status", "--porcelain", "--untracked-files=all")
 
 
+def test_an_update_does_not_push_to_a_repository_anyone_can_read(backed_up, template, tmp_path,
+                                                                 monkeypatch):
+    before = git(tmp_path / "backup.git", "rev-parse", "main")
+    template.release("v1.1", {"README.md": "new\n"})
+    monkeypatch.setattr(core, "_readable_by_anyone", lambda url: True)
+    r = core.update_copy()
+    assert not r["ok"] and "Anyone can read" in r["message"]
+    assert git(tmp_path / "backup.git", "rev-parse", "main") == before
+
+
+def test_a_backup_with_no_clear_answer_is_kept_here_and_not_pushed(backed_up, tmp_path,
+                                                                   monkeypatch):
+    def unclear(url):
+        raise core.Stop("Could not reach your backup")
+
+    before = head(backed_up)
+    monkeypatch.setattr(core, "_readable_by_anyone", unclear)
+    write(backed_up, {"profile/profile.md": "mine\n"})
+    r = core.back_up("m")
+    assert not r["ok"] and "Saved 1 file on this machine" in r["message"]
+    assert git(tmp_path / "backup.git", "rev-parse", "main") == before != head(backed_up)
+
+
+def test_back_up_takes_staged_removals_and_leaves_other_staged_files(backed_up):
+    commit(backed_up, "Facts", {"content/a.md": "a\n", "content/c.md": "c\n"})
+    git(backed_up, "mv", "content/a.md", "content/b.md")
+    git(backed_up, "rm", "-q", "content/c.md")
+    write(backed_up, {"profile/profile.md": "mine\n", "ui/app.js": "// a tweak\n"})
+    git(backed_up, "add", "ui/app.js")
+    assert core.back_up("m")["ok"]
+    assert git(backed_up, "show", "--name-only", "--no-renames", "--format=").split() == [
+        "content/a.md", "content/b.md", "content/c.md", "profile/profile.md"]
+
+
 def test_a_clone_has_nowhere_to_back_up_to(clone):
     write(clone, {"profile/profile.md": "mine\n"})
     with pytest.raises(core.Stop, match="only on this machine"):
@@ -510,7 +544,10 @@ def test_only_an_address_on_a_network_is_asked_whether_it_is_public(monkeypatch,
 
     def fake(*args, **kw):
         asked.append(args)
-        return subprocess.CompletedProcess(args, 128 if "private" in " ".join(args) else 0, "", "")
+        if "private" in " ".join(args):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: could not read Username for "
+                                               "'https://github.com': terminal prompts disabled")
+        return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(core, "_git", fake)
     assert not core._readable_by_anyone(str(tmp_path))                   # a folder on disk
@@ -525,6 +562,33 @@ def test_only_an_address_on_a_network_is_asked_whether_it_is_public(monkeypatch,
 
     assert core._readable_by_anyone(f"https://pat:tok3n{AT}github.com/pat/jobs.git")
     assert "tok3n" not in " ".join(asked[-1])
+
+
+def test_an_outage_is_not_taken_for_a_private_repository(monkeypatch):
+    answers = [(128, "fatal: unable to access 'x': Could not resolve host: github.com"), (0, "")]
+    monkeypatch.setattr(core, "_git", lambda *a, **kw: subprocess.CompletedProcess(
+        a, answers[0][0], "", answers.pop(0)[1]))
+    with pytest.raises(core.Stop, match="Could not reach your backup"):
+        core._readable_by_anyone("git@github.com:pat/jobs.git")
+    assert core._readable_by_anyone("git@github.com:pat/jobs.git")
+
+
+def test_github_is_asked_under_its_other_ssh_names(monkeypatch):
+    asked = []
+
+    def ssh(argv, **kw):
+        assert argv[:2] == ["ssh", "-G"] and kw["timeout"]
+        if argv[-1] == "slow":
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return subprocess.CompletedProcess(argv, 0, "user git\nhostname github.com\n", "")
+
+    monkeypatch.setattr(core.subprocess, "run", ssh)
+    monkeypatch.setattr(core, "_git", lambda *a, **kw: asked.append(a[-2])
+                        or subprocess.CompletedProcess(a, 0, "", ""))
+    assert core._readable_by_anyone(f"ssh://git{AT}ssh.github.com:443/o/r.git")
+    assert core._readable_by_anyone(f"git{AT}github-work:o/r.git")
+    assert asked == ["https://github.com/o/r.git"] * 2
+    assert not core._readable_by_anyone(f"git{AT}slow:o/r.git")
 
 
 # ------------------------------------------- a copy with no shared history
@@ -777,6 +841,8 @@ def test_a_backup_is_left_alone_and_told_the_command_including_the_push(backed_u
     git(backed_up, "pull", "-q", "template", "main")
     git(backed_up, "push", "-q", "origin", "main")
     rewrite_history(template)
+    t = core.check_copy()["template"]
+    assert t["rewritten"] and t["mine"] == 0 and t["stops"]
     template.release("v1.2", {"README.md": "two\n"})
     before = head(backed_up)
     with pytest.raises(core.Stop) as stop:
@@ -838,16 +904,6 @@ def test_a_copy_made_with_use_this_template_is_not_told_a_rebase_that_cannot_wor
     r = subprocess.run(["git", "rebase", "template/main"], cwd=from_the_button, capture_output=True, text=True)
     subprocess.run(["git", "rebase", "--abort"], cwd=from_the_button, capture_output=True)
     assert r.returncode != 0
-
-
-def test_a_backup_is_reported_as_one_update_will_stop_at(backed_up, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})
-    template.release("v1.1", {"README.md": "one\n"})
-    git(backed_up, "pull", "-q", "template", "main")
-    git(backed_up, "push", "-q", "origin", "main")
-    rewrite_history(template)
-    t = core.check_copy()["template"]
-    assert t["rewritten"] and t["mine"] == 0 and t["stops"]
 
 
 def test_a_second_machine_is_told_what_to_run_after_the_first_moved_the_backup(backed_up, template, tmp_path, monkeypatch):
