@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="auto">
+<html lang="en" data-theme="auto" data-motion>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -8,9 +8,9 @@
 <link rel="stylesheet" href="style.css">
 <!-- The server adds ?v=<the icon's fingerprint> to each of these (ui/icon.py, stamp).
      No sizes on the icon: given one, Safari never fetches the icon again. -->
-<link rel="manifest" href="manifest.webmanifest?v=43b44ad0ba79">
-<link rel="icon" type="image/png" href="favicon.png?v=43b44ad0ba79">
-<link rel="apple-touch-icon" href="apple-touch-icon.png?v=43b44ad0ba79">
+<link rel="manifest" href="manifest.webmanifest?v=0408148cb03d">
+<link rel="icon" type="image/png" href="favicon.png?v=0408148cb03d">
+<link rel="apple-touch-icon" href="apple-touch-icon.png?v=0408148cb03d">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Job Search">
@@ -30,7 +30,7 @@
     <button data-tab="runs">Runs</button>
     <button data-tab="profile">Profile</button>
   </nav>
-  <span id="status" class="status"></span>
+  <span id="status" class="status" role="status" aria-live="polite"></span>
   <button id="outbox" class="usage" hidden></button>
   <button id="copy-note" class="usage" hidden></button>
   <button id="usage" class="usage" hidden></button>
