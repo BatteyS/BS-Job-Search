@@ -268,7 +268,7 @@ def test_the_roles_filed_in_a_folder(tmp_path):
 
 DIGEST = """# Job digest — 2026-10-01
 
-### 1. Black & Veatch — Staff Engineer, BESS · **82** · Chicago · $150,000
+### 1. Alder & Finch — Staff Engineer, BESS · **82** · Chicago · $150,000
 - [x] apply
 - [ ] skip — reason:
 - [ ] cover letter
@@ -300,17 +300,17 @@ def copy(root, monkeypatch):
     (root / "digests").mkdir()
     (root / "digests" / "2026-10-01.md").write_text(DIGEST, encoding="utf-8")
     apps = root / "Applications"
-    (apps / "Black and Veatch").mkdir(parents=True)
+    (apps / "Alder and Finch").mkdir(parents=True)
     for ext in (".pdf", ".tex"):
-        (apps / "Black and Veatch" / f"Staff Engineer, BESS{ext}").write_text("x", encoding="utf-8")
+        (apps / "Alder and Finch" / f"Staff Engineer, BESS{ext}").write_text("x", encoding="utf-8")
     (apps / "Elm Storage").mkdir()
     (apps / "Elm Storage" / "Engineer - posting.txt").write_text("x", encoding="utf-8")
     monkeypatch.setattr(digest_applies, "ROOT", str(root))
     monkeypatch.setattr(digest_applies, "DIGESTS", str(root / "digests"))
     monkeypatch.setattr(digest_applies, "APPS", str(apps))
-    bv = ("Black and Veatch", "Staff Engineer, BESS")
-    change(*bv, status="applied", date="2026-10-02", allow_new=True)
-    change(*bv, status="interviewing", date="2026-10-20")
+    af = ("Alder and Finch", "Staff Engineer, BESS")
+    change(*af, status="applied", date="2026-10-02", allow_new=True)
+    change(*af, status="interviewing", date="2026-10-20")
     change("Birch Grid", "Field Engineer", status="applied", date="2026-10-03", allow_new=True)
     change("Cedar Power", "Analyst", status="applied", date="2026-10-03", allow_new=True)
     change("Dune Solar", "Developer", status="withdrawn", date="2026-10-03", allow_new=True)
@@ -337,9 +337,9 @@ def test_the_verdicts_settle_what_the_tracker_contradicts(copy):
 def test_outcomes_sit_beside_their_digest_entries(copy, capsys):
     o = digest_applies.outcomes(TODAY)
     by = {r["company"]: r for r in o["applications"]}
-    assert by["Black and Veatch"]["outcome"] == "forward"
-    assert by["Black and Veatch"]["digest"]["score"] == 82
-    assert by["Black and Veatch"]["digest"]["gaps"] == "wants a PE license"
+    assert by["Alder and Finch"]["outcome"] == "forward"
+    assert by["Alder and Finch"]["digest"]["score"] == 82
+    assert by["Alder and Finch"]["digest"]["gaps"] == "wants a PE license"
     assert [by[c]["outcome"] for c in ("Birch Grid", "Cedar Power", "Dune Solar")] == [
         "screened out", "screened out", "withdrawn"]
     assert o["filed_no_status"] == [{"company": "Elm Storage", "role": "Engineer"}]

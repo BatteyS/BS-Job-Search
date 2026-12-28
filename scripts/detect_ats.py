@@ -4,9 +4,9 @@ This is the tool for growing the net. When you find a company you want scanned,
 run it against their domain; if the platform is supported you get a config block
 to paste into the `manual:` list in sources/companies.yaml.
 
-    python scripts/detect_ats.py bv.com
-    python scripts/detect_ats.py ameresco.com clearesult.com ethree.com
-    python scripts/detect_ats.py --name "Black & Veatch" bv.com
+    python scripts/detect_ats.py example.com
+    python scripts/detect_ats.py example.com example.org example.net
+    python scripts/detect_ats.py --name "Alder & Finch" example.com
 
 Detection is best-effort: careers pages that render entirely in JavaScript can
 hide the ATS from a plain HTTP fetch. A "not detected" result means look at the
@@ -82,15 +82,20 @@ def get(url: str, limit: int = 900_000) -> tuple[str, str]:
         return ("", "")
 
 
+def bare(domain: str) -> str:
+    """A pasted address without its scheme and www: https://www.example.com/ -> example.com."""
+    return re.sub(r"^(https?://)?(www\.)?", "", domain.strip(), flags=re.I).rstrip("/")
+
+
 def candidate_urls(domain: str) -> list[str]:
-    d = domain.strip().rstrip("/").replace("https://", "").replace("http://", "")
+    d = bare(domain)
     return ([f"https://careers.{d}", f"https://jobs.{d}"]
             + [f"https://{d}{p}" for p in PATHS]
             + [f"https://www.{d}{p}" for p in PATHS[:3]])
 
 
 def detect(domain: str, name: str | None = None) -> dict:
-    name = name or domain.split(".")[0].replace("-", " ").title()
+    name = name or bare(domain).split(".")[0].replace("-", " ").title()
     blob, seen_urls = "", []
     for u in candidate_urls(domain):
         final, body = get(u)
@@ -147,7 +152,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("domains", nargs="+",
                     help='domains, optionally "domain=Company Name" to set the '
-                         'name that appears in digests (e.g. bv.com="Black & Veatch")')
+                         'name that appears in digests (e.g. example.com="Alder & Finch")')
     ap.add_argument("--name", help="company name (only valid with one domain)")
     ap.add_argument("--workers", type=int, default=6)
     args = ap.parse_args()

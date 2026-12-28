@@ -47,7 +47,7 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scan_config  # noqa: E402
-from ats_adapters import Job, api_json, strip_html  # noqa: E402
+from ats_adapters import Job, api_json, join_places, strip_html  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CREDS = os.path.join(ROOT, "sources/usajobs.local.yaml")
@@ -141,7 +141,7 @@ def to_job(item: dict, agencies: list[str]) -> Job | None:
         return None
 
     locs = d.get("PositionLocation") or []
-    loc = (locs[0].get("LocationName") if locs else "") or ""
+    loc = join_places(*(p.get("LocationName") for p in locs if isinstance(p, dict)))
 
     j = Job(
         uid=hashlib.sha1(f"usajobs:{jid}".encode()).hexdigest()[:16],

@@ -148,6 +148,116 @@ def test_classify_knows_a_closed_listing(sentence, status):
     assert fetch_posting.classify(sentence + " Own BESS projects." * 100, {}) == status
 
 
+LONG = "<p>Own BESS projects from scoping to commissioning.</p>" * 40
+LINKEDIN = "https://www.linkedin.com/jobs/view/1"
+BOARD = "https://jobs.example.com/9"
+NOTICE = "No longer accepting applications"
+
+
+def json_ld_page(around: str, description: str = LONG) -> str:
+    return ('<html><head><script type="application/ld+json">{"@type": "JobPosting", '
+            f'"description": "{description}"}}</script></head><body>{around}</body></html>')
+
+
+@pytest.mark.parametrize("page, url", [
+    (linkedin_page(LONG).replace("<section", f"<span>Acme</span><figcaption>{NOTICE}</figcaption>"
+                                 "<section", 1), LINKEDIN),
+    (json_ld_page(f"<h2>This job is closed. {NOTICE}</h2>{LONG}"), BOARD),
+    (json_ld_page(f"<ul><li>{NOTICE}. <a href='/'>See our jobs</a></li></ul>{LONG}"), BOARD),
+    (json_ld_page(f"<article><a href='/'>Acme</a><h1>Engineer</h1><p>{NOTICE}</p></article>"), BOARD),
+    (json_ld_page(f"<h2>Similar jobs</h2><p>Analyst</p><h2>Apply</h2><p>{NOTICE}</p>"), BOARD),
+    (json_ld_page(f"<div><header><a href='/'>Acme</a></header><div>{NOTICE}</div>"
+                  f"<div><h1>Engineer</h1></div>{LONG}</div>"), BOARD),
+    (json_ld_page(f"<div><a href='/'>Acme</a><h1>Engineer</h1></div><div><p>{NOTICE}</p>"
+                  "<a href='/'>See our jobs</a></div>"), BOARD),
+    (json_ld_page(f"<div><a href='/'>Acme</a><main><p>{NOTICE}</p></main></div>"), BOARD),
+    (json_ld_page(f"<dialog open><p>{NOTICE}</p></dialog>"), BOARD),
+    (f"<body><div><a href='/'>Acme</a><p>{NOTICE}</p>{LONG}</div></body>", BOARD),
+    (f"<body><p>{NOTICE}</p>{LONG}</body>", BOARD),
+    (f"<body>{LONG * 3}<p>{NOTICE}</p></body>", BOARD),
+])
+def test_a_closed_notice_outside_the_description_is_seen(page, url):
+    assert fetch_posting.describe(page, url)[2] == "dead"
+
+
+CARD = f"<li><a href='/2'>Analyst</a><span>{NOTICE}</span></li>"
+
+
+@pytest.mark.parametrize("around", [
+    f"<ul>{CARD * 3}</ul>",
+    f"<ul>{CARD.replace('</li>', '') * 3}</ul>",
+    f"<article><h3><a href='/2'>Analyst</a></h3><p>{NOTICE}</p></article>",
+    f"<h2>Similar jobs</h2><div><h3>Analyst</h3><p>{NOTICE}</p></div>",
+    f"<div style='display: none'><p>{NOTICE}</p></div>",
+    f"<div class='alert d-none'>{NOTICE}</div><!-- <p>{NOTICE}</p> -->",
+    f"<template><p>{NOTICE}</p></template><script>say('{NOTICE}')</script>",
+    "<p>We will write to you when this job is no longer available.</p>",
+    f"<p>{NOTICE} from agencies.</p>",
+])
+def test_other_jobs_and_unseen_text_do_not_close_an_open_job(around):
+    assert fetch_posting.describe(json_ld_page(around + LONG), BOARD)[2] == "ok"
+    assert fetch_posting.describe(f"<body>{LONG}{around}</body>", BOARD)[2] == "ok"
+    assert fetch_posting.describe(linkedin_page(LONG).replace(
+        "</section>", f"</section><p>{NOTICE}</p>"), LINKEDIN)[2] == "ok"
+
+
+DIV_CARD = f"<div class='card'><a href='/2'>Nurse</a><div>{NOTICE}</div></div>"
+
+
+@pytest.mark.parametrize("around", [
+    f"<div class='is-hidden'>{NOTICE}</div>",
+    f"<div class='Hide error'>{NOTICE}</div>",
+    f"<div aria-hidden='true'><p>{NOTICE}</p></div>",
+    f"<dialog><p>{NOTICE}</p></dialog>",
+    f"<div style='visibility:hidden'>{NOTICE}</div>",
+    f"<h2>More at Acme</h2><div><b>Nurse</b><div>{NOTICE}</div></div>",
+    f"<h2>More from Acme</h2><div><h2>Nurse</h2><div>{NOTICE}</div></div>",
+    DIV_CARD * 3,
+    f"<div>{DIV_CARD * 3}</div>",
+    f"<a href='/2'><div>Nurse</div><div>{NOTICE}</div></a>",
+    f"<div><div><a href='/2'>Nurse</a></div><div><p>{NOTICE}</p></div></div>",
+    f"<div><h3>Nurse</h3><p>{NOTICE}</p><a href='/2'>View</a></div>",
+])
+def test_a_notice_not_plainly_about_this_job_leaves_it_open(around):
+    page = f"<div><a href='/'>Acme</a><h1>Engineer</h1>{LONG}{around}</div>"
+    assert fetch_posting.describe(json_ld_page(page), BOARD)[2] == "ok"
+    assert fetch_posting.describe(f"<body>{page}</body>", BOARD)[2] == "ok"
+
+
+def test_a_card_is_told_apart_on_a_page_without_a_heading():
+    assert fetch_posting.describe(json_ld_page(LONG + DIV_CARD), BOARD)[2] == "ok"
+
+
+def test_a_page_nested_without_end_is_read_in_time():
+    start = time.monotonic()
+    fetch_posting.page_lines("<div><a>x" * 100_000, True)
+    assert time.monotonic() - start < 20
+
+
+@pytest.mark.parametrize("sentence, status", [
+    ("We are no longer accepting applications for our 2025 summer program.", "ok"),
+    ("We are no longer accepting applications from recruiting agencies.", "ok"),
+    ("We are no longer accepting applications for this position.", "dead"),
+    ("We are no longer accepting applications for Project Engineer.", "dead"),
+    ("We are no longer accepting candidates.", "dead"),
+])
+def test_a_sentence_about_something_else_does_not_close_the_job(sentence, status):
+    page = json_ld_page("", f"<p>{sentence}</p>{LONG}")
+    assert fetch_posting.describe(page, BOARD)[2] == status
+
+
+def test_a_posting_too_short_to_use_is_not_saved(tmp_path, monkeypatch, capsys):
+    """--fetch takes a saved file for the posting and looks no further."""
+    monkeypatch.setattr(fetch_posting, "ROOT", str(tmp_path))
+    monkeypatch.setattr(fetch_posting, "fetch_description",
+                        lambda *a, **kw: ("Sign in to see the job", {}, "short"))
+    out = tmp_path / "data" / "posting.txt"
+    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url", BOARD, "--out", str(out)])
+    assert fetch_posting.main() == 2 and not out.exists()
+    said = capsys.readouterr()
+    assert "TOO SHORT" in said.err and "saved     :" not in said.out
+
+
 def test_an_escaped_less_than_in_real_html_is_text():
     page = ('<script type="application/ld+json">{"@type": "JobPosting", "description": '
             '"<p>Respond in &lt; 5 minutes.</p><p>BS degree</p>"}</script>')

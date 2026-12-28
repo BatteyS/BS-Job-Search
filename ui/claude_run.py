@@ -57,10 +57,12 @@ EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 # What a run must not change without asking: the code the pre-approved commands
 # run, what Claude Code and the page load, the tests, the installers, the two
-# LaTeX templates, what git ignores, and what `uv run` installs from. An
+# LaTeX templates, what git ignores, git's own folder (its hooks and config run
+# when the page updates or backs up), and what `uv run` installs from. An
 # instruction hidden in a posting must not get past a card here. No skill writes
 # any of these.
-CODE_FOLDERS = ("scripts", "ui", "tests", ".claude", ".venv", ".github", ".vscode")
+CODE_FOLDERS = ("scripts", "ui", "tests", ".claude", ".venv", ".git", ".github",
+                ".vscode")
 CODE_FILES = ("CLAUDE.md", "CLAUDE.local.md", "install.sh", "install.ps1", "start.command",
               "start.cmd", "pyproject.toml", "uv.lock", "uv.toml", ".python-version",
               ".gitignore", ".mcp.json", "conftest.py", "Resume/LaTeX/template.tex",
@@ -373,7 +375,12 @@ def _edited(tool_name: str, input_data: dict) -> str:
 
 
 def is_ground_truth(tool_name: str, input_data: dict) -> bool:
-    return _edited(tool_name, input_data) in GROUND_TRUTH
+    """True for an edit to one of the GROUND_TRUTH files, or a command that names
+    one, in any case, as _guarded() reads them."""
+    if tool_name not in SHELL_TOOLS:
+        return _edited(tool_name, input_data).lower() in GROUND_TRUTH
+    return any(p.lower() in GROUND_TRUTH
+               for p in _named(str(input_data.get("command") or "")))
 
 
 def _guarded(rel: str, folder_alone: bool = False) -> bool:
@@ -388,10 +395,10 @@ def _guarded(rel: str, folder_alone: bool = False) -> bool:
             or rel.rsplit("/", 1)[-1] in {f.lower() for f in CODE_FILES if "/" not in f})
 
 
-def names_code(command: str) -> bool:
-    """True if a word of `command` names a guarded file or folder, with quotes
-    and backslashes taken out, and backslashes read as Windows reads them too.
-    It does not follow what a command does, only what it says."""
+def _named(command: str):
+    """Each word of `command` as a path from the project root, with quotes and
+    backslashes taken out, and backslashes read as Windows reads them too. It
+    does not follow what a command does, only what it says."""
     plain = command.replace('"', "").replace("'", "")
     root = ROOT.replace(os.sep, "/").lower() + "/"
     for text in (plain.replace("\\", ""), plain.replace("\\", "/")):
@@ -405,9 +412,12 @@ def names_code(command: str) -> bool:
                 word = posixpath.normpath(root + word)
             if word.lower().startswith(root):
                 word = word[len(root):]
-            if _guarded(word, folder_alone=True):
-                return True
-    return False
+            yield word
+
+
+def names_code(command: str) -> bool:
+    """True if a word of `command` names a guarded file or folder."""
+    return any(_guarded(word, folder_alone=True) for word in _named(command))
 
 
 def is_code(tool_name: str, input_data: dict) -> bool:

@@ -12,10 +12,10 @@ file or set with `format:` in its front matter, which can also set
 blocks the way Projects does, bare bullets the way Skills does.
 
 Selection moved out deliberately. Cluster tags were a coarse proxy for "relevant
-to this posting": they surfaced a carbon-finance internship on a battery
-hardware resume and reduced five of eight roles to generic one-line summaries,
+to this posting": they surfaced a finance internship on an engineering
+resume and reduced five of eight roles to generic one-line summaries,
 because a tag can only say which *angle* a bullet suits, never which posting.
-master.md is 49 bullets. Whoever writes the manifest can read all of it against
+master.md is short enough to read whole. Whoever writes the manifest can read all of it against
 the actual job description, which is strictly better information.
 
 What stays mechanical is everything that must not drift: nothing reaches the
@@ -24,7 +24,7 @@ before losing content, no role is dropped if that opens a gap in the employment
 dates, and every cut is reported.
 
     python scripts/build_resume.py --manifest plan.json \
-        --company "Peak Energy" --title "Process Engineer, ESS"
+        --company "Acme Energy" --title "Process Engineer"
     python scripts/build_resume.py --all --out cv --max-pages 2
 
 --company/--title also files the built PDF and the .tex it was built from to
@@ -44,6 +44,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -115,9 +116,27 @@ class Entry:
 # ------------------------------------------------------------------- parsing
 
 BULLET_RE = re.compile(r"^-\s*\[\s*(P[123]|S)\s*\]\s*(.+)$", re.S)
+# A line someone meant as a bullet, whether or not BULLET_RE can read it.
+BULLET_LIKE = re.compile(r"[-*•]\s|-\[|\[\s*[PS]\d?\s*\]", re.I)
+
+
+def unquote(v: str) -> str:
+    """name: "Jane Doe" -> Jane Doe. The header looks like YAML, where quotes
+    round a whole value are not part of it."""
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" and v[0] not in v[1:-1]:
+        return v[1:-1].strip()
+    return v
 
 
 def parse_master(path: str) -> tuple[dict, list[Entry]]:
+    front, entries, _ = read_master(path)
+    return front, entries
+
+
+def read_master(path: str) -> tuple[dict, list[Entry], list[str]]:
+    """parse_master, plus the lines that are no bullet, heading or detail it can
+    read ("- [p2] ...", "* ...", "### ...", plain text), each with the place it
+    stands. They reach no page, so whoever wrote them has to be told."""
     raw = open(path, encoding="utf-8").read()
 
     front: dict = {}
@@ -126,7 +145,7 @@ def parse_master(path: str) -> tuple[dict, list[Entry]]:
         for line in m.group(1).splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
-                front[k.strip()] = v.strip()
+                front[k.strip()] = unquote(v.strip())
         raw = raw[m.end():]
 
     raw = re.sub(r"<!--.*?-->", "", raw, flags=re.S)   # strip HTML comments
@@ -135,20 +154,36 @@ def parse_master(path: str) -> tuple[dict, list[Entry]]:
     section = ""
     cur: Entry | None = None
     buf: list[str] = []
+    indent = 0          # how far in the open bullet starts
+    unread: list[str] = []
+
+    def skip(text: str) -> None:
+        if section:     # what stands above the first section is a note
+            where = cur.employer if cur is not None else section
+            unread.append(f"{where}: {text}")
 
     def flush() -> None:
-        nonlocal buf
-        if cur is not None and buf:
+        nonlocal buf, cur
+        if buf:
             joined = " ".join(x.strip() for x in buf)
             joined = re.sub(r"\s+", " ", joined).strip()
             bm = BULLET_RE.match(joined)
             if bm:
+                # Skills bullets hang directly off a `#` heading with no `##` role,
+                # so synthesize a container for them rather than dropping them.
+                if cur is None:
+                    cur = Entry(section=section, title_parts=[section],
+                                meta={"list": True})
+                    entries.append(cur)
                 text = bm.group(2).strip()
                 cur.bullets.append(Bullet(bm.group(1), text, text))
+            else:
+                skip(joined)
         buf = []
 
     for line in raw.splitlines():
         s = line.strip()
+        inset = len(line) - len(line.lstrip())
         if s.startswith("# "):
             flush()
             section = s[2:].strip()
@@ -158,15 +193,14 @@ def parse_master(path: str) -> tuple[dict, list[Entry]]:
             parts = [p.strip() for p in s[3:].split("|")]
             cur = Entry(section=section, title_parts=parts)
             entries.append(cur)
-        elif s.startswith("- ["):
+        elif re.match(r"###+\s", s) or re.match(r"#+[^\W\d]", s):
             flush()
-            # Skills bullets hang directly off a `#` heading with no `##` role,
-            # so synthesize a container for them rather than dropping them.
-            if cur is None:
-                cur = Entry(section=section, title_parts=[section],
-                            meta={"list": True})
-                entries.append(cur)
-            buf = [s]
+            skip(s)
+        # Set further in than the bullet above it, "- more" is that bullet's text.
+        elif s.startswith("- [") or (BULLET_LIKE.match(s)
+                                     and not (buf and inset > indent)):
+            flush()
+            buf, indent = [s], inset
         elif s and buf:
             buf.append(s)
         elif not s:
@@ -174,10 +208,11 @@ def parse_master(path: str) -> tuple[dict, list[Entry]]:
         elif s and cur is not None and ":" in s and not s.startswith("-"):
             k, v = s.split(":", 1)
             cur.meta[k.strip()] = v.strip()
+        elif re.search(r"\w", s):       # plain text under a heading; a rule is not
+            skip(s)
     flush()
 
-    # A "Skills" section has bullets but no ## heading; attach them to a synthetic entry.
-    return front, entries
+    return front, entries, unread
 
 
 MONTHS = {m: i for i, m in enumerate(
@@ -251,45 +286,63 @@ def check_dates(entries: list[Entry]) -> None:
                          f"cannot read:\n{roles}\nWrite them like {DATE_FORMATS}.")
 
 
-def creates_gap(kept: list[Entry], max_gap_months: int = 3) -> bool:
-    """Would this set of roles leave an unexplained hole in the timeline?
+def gaps(kept: list[Entry], max_gap_months: int = 3) -> list[tuple[int, int]]:
+    """The unexplained holes these roles leave in the timeline, as (from, to).
 
     Only gaps *after the earliest kept role* matter -- nobody expects coverage
     before the first job shown. This is what makes an internship that sits
     entirely inside a longer role droppable: removing it changes the covered
     timeline not at all.
     """
-    spans = [s for s in (parse_span(e.dates) for e in kept
-                         if e.section == "Experience") if s]
+    spans = sorted(s for s in (parse_span(e.dates) for e in kept
+                               if e.section == "Experience") if s)
     if not spans:
-        return True
-    spans.sort()
+        return []
+    holes = []
     reach = spans[0][1]
     for start, end in spans[1:]:
         if start - reach > max_gap_months:
-            return True
+            holes.append((reach, start))
         reach = max(reach, end)
     # A hole at the END is the most conspicuous kind -- it reads as "not
     # currently employed". Checking only the gaps between roles once let the
     # builder cut the current position and call the result gapless.
     now = datetime.now().year * 12 + datetime.now().month
-    return (now - reach) > max_gap_months
+    if now - reach > max_gap_months:
+        holes.append((reach, now))
+    return holes
+
+
+def creates_gap(kept: list[Entry], before: list[Entry] | None = None) -> bool:
+    """Would this set of roles leave an unexplained hole in the timeline?
+
+    With `before`, the roles as they stand now, a hole already there does not
+    count: only a new one, or an old one made longer. Otherwise a history with
+    any gap in it could never lose a role, and lost its projects and skills.
+    """
+    if not any(e.section == "Experience" and parse_span(e.dates) for e in kept):
+        return True
+    old = gaps(before) if before else []
+    return any(not any(a <= start and end <= b for a, b in old)
+               for start, end in gaps(kept))
 
 
 def normalize_sections(entries: list[Entry]) -> dict[str, str]:
-    """Give the work-history section its canonical name, "Experience".
+    """Give the four sections the builder treats specially their canonical names.
 
     Returns canonical name -> the heading master.md actually used, which is
-    what renders: a file that says "# Professional Experience" gets that
-    heading, and the gap check and split layout still find the section.
+    what renders: a file that says "# Professional Experience" or "# EDUCATION"
+    gets that heading, and the code that looks for the section still finds it.
     """
+    canon = {s.lower(): s for s in DEFAULT_ORDER}
     display: dict[str, str] = {}
     for e in entries:
         if e.section.lower() in EXPERIENCE_HEADINGS:
-            display.setdefault("Experience", e.section)
-            e.section = "Experience"
+            name = "Experience"
         else:
-            display.setdefault(e.section, e.section)
+            name = canon.get(e.section.lower(), e.section)
+        display.setdefault(name, e.section)
+        e.section = name
     return display
 
 
@@ -344,6 +397,8 @@ _UNICODE = {
     "→": r"$\rightarrow$", "←": r"$\leftarrow$",
 }
 
+_SUBSCRIPTS = {0x2080 + i: str(i) for i in range(10)}
+
 # A master.md that escapes LaTeX's specials (\$ \% \&) or writes math
 # subscripts ($_2$) is LaTeX source, written that way by hand.
 LATEX_SOURCE = re.compile(r"\\[$%&#_]|\$[_^]")
@@ -351,7 +406,14 @@ LATEX_SOURCE = re.compile(r"\\[$%&#_]|\$[_^]")
 
 def esc(s: str) -> str:
     """LaTeX-source master.md already carries its escapes; only fix markdown bold."""
-    return re.sub(r"\*\*(.+?)\*\*", r"\\textbf{\1}", s)
+    return shield(re.sub(r"\*\*(.+?)\*\*", r"\\textbf{\1}", s))
+
+
+def shield(s: str) -> str:
+    """Put a leading [ or * in braces. After \\item, LaTeX reads "[Award]" as the
+    label and drops the bullet mark; after \\\\, it reads "[2]" as a length and
+    stops, and swallows a "*"."""
+    return re.sub(r"\A(\s*)([\[*])", r"\1{\2}", s)
 
 
 def text_to_latex(s: str) -> str:
@@ -390,7 +452,7 @@ class Fmt:
         return esc(s) if self.mode == "latex" else text_to_latex(s)
 
     def label(self, s: str) -> str:
-        return s if self.mode == "latex" else text_to_latex(s)
+        return shield(s) if self.mode == "latex" else text_to_latex(s)
 
 
 # ------------------------------------------------------------------ rendering
@@ -684,7 +746,7 @@ def safe_name(s: str) -> str:
     """Reduce a company or job title to one safe path component.
 
     Both fields arrive verbatim from a digest heading, and headings contain
-    slashes -- "Apogee / Energy Drive Systems", "Energy / Mechanical /
+    slashes -- "Acme / Birch Drive Systems", "Energy / Mechanical /
     Decarbonization". os.path.join reads those as a separator, so an
     unsanitized company files the resume into a nested folder nobody thinks to
     look in. Trailing dots and spaces go too: Windows drops them silently,
@@ -730,6 +792,168 @@ def blank_math(text: str) -> tuple[str, bool]:
         for k in range(a, b + 1):
             chars[k] = " "
     return "".join(chars), True
+
+
+# "three years in Epic" is as much a claim as "3 years".
+_ONES = {w: i for i, w in enumerate(
+    ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+     "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+     "nineteen"], start=2)}
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+         "seventy": 70, "eighty": 80, "ninety": 90}
+_SCALES = {"thousand": 10**3, "million": 10**6, "billion": 10**9, "trillion": 10**12}
+_SUFFIX = {"k": 10**3, "m": 10**6, "mm": 10**6, "b": 10**9, "bn": 10**9}
+# Digits, with the suffix that scales them ($1.2M, 45K), a word, or a mark. A small
+# m or b counts only after a dollar sign: "5m" is as likely five metres. 401k is a
+# plan, not an amount.
+_DIGITS = r"(?:(?<![\w.])\.\d+|\d+(?:[.,]\d+)*)"
+_QUANTITY = re.compile(
+    rf"\$\s?({_DIGITS})\s?(MM|M|Bn|B|K)\b|({_DIGITS})(?:(?<!401)((?-i:MM|M|BN|Bn|bn|B|K|k))\b)?"
+    r"|([^\W\d_]+)|[^\w\s-]", re.I)
+
+# One number, below a thousand if in words, for the patterns that read a phrase whole.
+_BELOW_100 = (rf"(?:(?:{'|'.join(_TENS)})(?:[-\s](?:one|{'|'.join(_ONES)}))?"
+              rf"|one|{'|'.join(_ONES)})\b")
+_NUMBER = (rf"(?<![\w.,])(?:\d+(?:\.\d+)?|\.\d+|\b(?:(?:{_BELOW_100}\s)?hundred"
+           rf"(?:\s(?:and\s)?{_BELOW_100})?|{_BELOW_100}))")
+_SCALE = "(?:" + "|".join(_SCALES) + r")\b"
+
+# "two and a half million", "a million and a half", "half a million".
+_AND_A_HALF = re.compile(rf"({_NUMBER}|\ba(?=\s{_SCALE}))(\s{_SCALE})?[\s-]and[\s-]a[\s-]half\b"
+                         r"(?!\s(?:of|the)\b)", re.I)
+_HALF_A = re.compile(rf"\bhalf[\s-](?:a\s)?({_SCALE}|(?:hundred|dozen)\b)", re.I)
+
+# "$3-5M" and "three to five million": the first number is in millions too.
+_RANGE = re.compile(
+    rf"({_NUMBER})(?=(\s?[-–—]{{1,2}}\s?|\s(?:to|and|or)\s)\\?([$€£]?)\s?({_NUMBER})"
+    rf"(\s?{_SCALE}|(?-i:MM|M|BN|Bn|bn|B|K|k)\b))", re.I)
+
+
+def _value(n: str) -> Decimal:
+    """The amount of one _NUMBER, in digits or words."""
+    return Decimal(n) if n[-1].isdigit() else max(map(Decimal, numbers(n)), default=Decimal(1))
+
+
+def _add_half(m: re.Match) -> str:
+    n = Decimal(1) if m[1].lower() == "a" else _value(m[1])
+    return f"{n + Decimal('0.5')}{m[2] or ''}" if n == int(n) else m[0]
+
+
+def _share_scale(m: re.Match) -> str:
+    """Give the first number of a range the scale of the second. "And" and "or"
+    join a range only after "between" or when both sides have the same currency
+    mark: "a team of 12 and $15M" is two amounts, and 12 is no 12 million."""
+    first, sep, mark, second, scale = m.groups()
+    before = m.string[:m.start()]
+    own = re.search(r"([$€£]?)\s?$", before)[1]
+    between = sep.strip().lower() == "and" and re.search(
+        r"\bbetween\s\\?[$€£]?\s?$", before, re.I)
+    if mark and mark != own or not (
+            between or mark or sep.strip().lower() not in ("and", "or")):
+        return first
+    low, high = _value(first), _value(second)
+    # "two to three hundred thousand" does not say what the two counts.
+    if low >= high or (low < 10 and "hundred" in second.lower()):
+        return first
+    if not first[-1].isdigit() and scale in _SUFFIX_WORD:
+        scale = " " + _SUFFIX_WORD[scale]
+    return first + scale
+
+
+_SUFFIX_WORD = {"K": "thousand", "k": "thousand", "M": "million", "MM": "million",
+                "B": "billion", "BN": "billion", "Bn": "billion", "bn": "billion"}
+
+
+def _halves_in_digits(s: str) -> str:
+    """"two and a half million" -> "2.5 million", "half a million" -> "0.5 million"."""
+    s = re.sub(r"\s+", " ", s)
+    return _HALF_A.sub(r"0.5 \1", _AND_A_HALF.sub(_add_half, s))
+
+
+def numbers(s: str) -> set[str]:
+    """Every quantity in s, as digits: "1,184" -> 1184, "twenty-five" -> 25,
+    "two hundred" -> 200, "$1.2M" and "1.2 million" -> 1200000, "$1,200.00" -> 1200.
+
+    "One" counts only inside a larger number ("one million", "twenty-one"),
+    because alone it is rarely a quantity ("one of the", "one-on-one").
+    """
+    s = _RANGE.sub(_share_scale, _halves_in_digits(s))
+    toks = [(m[1] or m[3] or "", (m[2] or m[4] or "").lower(), (m[5] or "").lower())
+            for m in _QUANTITY.finditer(s)]
+    words = [t[2] for t in toks] + ["", ""]
+    found: set[str] = set()
+    total = Decimal(0)          # what a scale has closed: the 2,000,000 of "two million ..."
+    part: Decimal | None = None  # the number being read, below a thousand if in words
+    last = ""                   # the kind of the last word taken in, "" when none is open
+    between = False             # "between one hundred and two thousand" is two numbers
+
+    def close() -> None:
+        nonlocal total, part, last
+        if last:
+            found.add(format(total + (part or 0), "f"))
+        total, part, last = Decimal(0), None, ""
+
+    for i, (digits, suffix, w) in enumerate(toks):
+        after = words[i + 1]
+        if digits:
+            close()
+            plain = digits.replace(",", "")
+            plain = "0" + plain if plain[0] == "." else plain
+            # Only an empty fraction goes: 3.10 may be a version, which 3.1 is not.
+            plain = re.sub(r"^(\d+)\.0+$", r"\1", plain)
+            scaled = suffix or after in _SCALES or after in ("hundred", "dozen")
+            if scaled and re.fullmatch(r"\d+(\.\d+)?", plain):
+                part, last = _whole(Decimal(plain) * _SUFFIX.get(suffix, 1)), "digits"
+            else:
+                found.add(plain)
+        elif w in _TENS or w in _ONES or w == "one":
+            value = _TENS.get(w) or _ONES.get(w) or 1
+            if last == "tens" and value < 10:
+                part, last = part + value, "ones"
+            elif last in ("hundred", "scale"):
+                part, last = (part or 0) + value, "tens" if w in _TENS else "ones"
+            elif w != "one" or after in _SCALES or after in ("hundred", "dozen"):
+                close()
+                part, last = Decimal(value), "tens" if w in _TENS else "ones"
+            else:
+                close()
+        elif w in ("hundred", "dozen"):
+            if last not in ("ones", "tens", "digits"):
+                close()
+            part = _whole((part or 1) * (100 if w == "hundred" else 12))
+            last = w
+        elif w in _SCALES:
+            if last == "scale":
+                close()
+            total, part, last = _whole(total + (part or 1) * _SCALES[w]), None, "scale"
+        elif (w == "and" and last in ("hundred", "scale") and not between
+              and (after in _TENS or after in _ONES or after == "one")
+              and not (words[i + 2] == "hundred" and last == "hundred")):
+            continue            # "two hundred and fifty"
+        else:
+            close()
+            between = w == "between" or (between and w == "and")
+    close()
+    return found
+
+
+def _whole(n: Decimal) -> Decimal:
+    """1200000.0 -> 1200000, so that equal amounts are written the same."""
+    return Decimal(int(n)) if n == int(n) else n.normalize()
+
+
+# Amounts with no figure to compare. A source can say the same another way ("half"
+# for 50%), so one it lacks is for the writer to check, not an error.
+_VAGUE = [re.compile(rf"\b(?:{w})\b", re.I) for w in (
+    r"half|halves|halved?|halving", r"doubl(?:e|es|ed|ing)|twice", r"tripl(?:e|es|ed|ing)",
+    r"quadrupl(?:e|es|ed|ing)", "dozens", "hundreds", "thousands", "millions", "billions")]
+
+
+def vague_amounts(text: str, backing: str) -> list[str]:
+    """The words such as "half" or "hundreds" in text that backing does not have."""
+    # "Half a million" is a figure, which numbers() compares.
+    text, backing = _halves_in_digits(text), _halves_in_digits(backing)
+    return [m[0].lower() for r in _VAGUE if (m := r.search(text)) and not r.search(backing)]
 
 
 def unescaped_specials(text: str) -> list[tuple[int, str]]:
@@ -793,7 +1017,9 @@ def find_entry(entries: list[Entry], section: str, employer: str, role: str) -> 
     return hits[0]
 
 
-def find_bullet(entry: Entry, match: str) -> Bullet:
+def find_bullet(entry: Entry, match: str, used: set[int] | None = None) -> Bullet:
+    """The one bullet `match` names. `used` holds the bullets already taken, by
+    identity, and one named again is an error: it would print twice."""
     hits = [b for b in entry.bullets if norm_match(match) in norm_match(b.text)]
     if len(hits) != 1:
         raise SystemExit(
@@ -801,20 +1027,29 @@ def find_bullet(entry: Entry, match: str) -> Bullet:
             f"{len(hits)} bullets. Use a longer, unique fragment of the bullet.\n"
             "This is a hard error on purpose: a silently unmatched bullet would "
             "ship a resume missing evidence the manifest claimed was on it.")
+    if used is not None:
+        if id(hits[0]) in used:
+            raise SystemExit(
+                f"manifest: under {entry.employer} | {entry.role}, match {match!r} names a "
+                "bullet the manifest already has, so it would print twice. Take one out.")
+        used.add(id(hits[0]))
     return hits[0]
 
 
-def take(entry: Entry, spec: list, mode: str = "latex") -> tuple[list[Bullet], list[tuple]]:
+def take(entry: Entry, spec: list, mode: str = "latex",
+         used: set[int] | None = None) -> tuple[list[Bullet], list[tuple]]:
     """Resolve a bullet spec against one role. Returns (bullets, rewrites).
 
     A rewrite is written the way master.md is: plain text when master.md is
-    plain text (the renderer escapes it), LaTeX source when it is LaTeX.
+    plain text (the renderer escapes it), LaTeX source when it is LaTeX. Every
+    number in it has to be in the bullet it replaces, as in a letter.
     """
     chosen, rewrites = [], []
+    used = set() if used is None else used
     for item in spec:
         if isinstance(item, str):
             item = {"match": item}
-        b = find_bullet(entry, item["match"])
+        b = find_bullet(entry, item["match"], used)
         text = item.get("text")
         if text:
             bad = unescaped_specials(text) if mode == "latex" else []
@@ -824,6 +1059,16 @@ def take(entry: Entry, spec: list, mode: str = "latex") -> tuple[list[Bullet], l
                     f"manifest: unescaped LaTeX special(s) in a rewrite: {where}.\n"
                     f"master.md carries its own escapes and the renderer adds "
                     f"none, so write them the same way: {BS}$11M, M{BS}&V, 10{BS}%.")
+            # "CO2" may stand for a CO₂ in the bullet.
+            new = sorted(numbers(text) - numbers(b.text.translate(_SUBSCRIPTS)),
+                         key=lambda n: (len(n), n))
+            if new:
+                raise SystemExit(
+                    f"manifest: under {entry.employer} | {entry.role}, a rewrite says "
+                    f"{', '.join(new)}, which is not in the bullet it replaces:\n"
+                    f"  was: {b.text}\n  now: {text}\n"
+                    "A rewrite changes the words, never the facts. Take the number out, "
+                    "or add it to master.md if the user says it is true.")
             rewrites.append((f"{entry.employer} - {entry.role}", b.text, text))
         chosen.append(Bullet(b.priority, text or b.text, b.source or b.text))
     return chosen, rewrites
@@ -834,18 +1079,20 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
     """Turn a manifest into a Plan, resolving every line against master.md.
 
     Nothing here can introduce content. A bullet reaches the page only by
-    resolving to one that already exists, and a rewrite only replaces that
-    bullet's wording -- so "never invent a claim" is structural, not a rule
-    someone has to remember.
+    resolving to one that already exists, and only once. A rewrite replaces that
+    bullet's wording and may hold no number the bullet lacks (take()). A claim
+    invented in words alone is not caught here: the report prints every rewrite
+    beside its original, for whoever reads it to check.
     """
     kinds = kinds or section_kinds(entries)
     plan = Plan(variant=man.get("variant", "chronological"))
     if plan.variant not in ("chronological", "split"):
         raise SystemExit(f"manifest: unknown variant {plan.variant!r}")
+    used: set[int] = set()
 
     for item in man.get("experience", []):
         e = find_entry(entries, "Experience", item["employer"], item.get("role", ""))
-        bullets, rw = take(e, item.get("bullets", []), mode)
+        bullets, rw = take(e, item.get("bullets", []), mode, used)
         plan.rewrites += rw
         ne = Entry("Experience", e.title_parts, bullets, dict(e.meta))
         ne.meta["additional"] = bool(item.get("additional"))
@@ -853,7 +1100,7 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
 
     for item in man.get("projects", []):
         e = find_entry(entries, "Projects", item["employer"], item.get("role", ""))
-        bullets, rw = take(e, item.get("bullets", []), mode)
+        bullets, rw = take(e, item.get("bullets", []), mode, used)
         plan.rewrites += rw
         plan.projects.append(
             Entry("Projects", e.title_parts, bullets, dict(e.meta)))
@@ -862,7 +1109,7 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
                        [b for e in entries if e.section == "Skills" for b in e.bullets])
     for item in man.get("skills", []):
         match = item if isinstance(item, str) else item["match"]
-        plan.skills.append(find_bullet(skill_pool, match))
+        plan.skills.append(find_bullet(skill_pool, match, used))
 
     # Any other section: lines by match for a list section, entries like
     # projects otherwise.
@@ -870,13 +1117,13 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
         s = extra_section(name, kinds)
         if kinds[s] == "list":
             pool = section_pool(entries, s)
-            plan.extra[s] = [find_bullet(pool, it if isinstance(it, str) else it["match"])
+            plan.extra[s] = [find_bullet(pool, it if isinstance(it, str) else it["match"], used)
                              for it in spec]
             continue
         items = []
         for item in spec:
             e = find_entry(entries, s, item["employer"], item.get("role", ""))
-            bullets, rw = take(e, item.get("bullets", []), mode)
+            bullets, rw = take(e, item.get("bullets", []), mode, used)
             plan.rewrites += rw
             items.append(Entry(s, e.title_parts, bullets, dict(e.meta)))
         plan.extra[s] = items
@@ -1077,8 +1324,8 @@ def drop_one(plan: Plan) -> str | None:
     """Shed the least important thing still on the page.
 
     Manifest order is importance order, so trimming works from the end. A whole
-    role only goes when removing it leaves no gap in the employment dates --
-    otherwise the trim skips past it and keeps taking bullets from further up.
+    role only goes when removing it opens no gap in the employment dates and
+    lengthens none -- otherwise the trim skips past it.
     """
     for i in range(len(plan.experience) - 1, -1, -1):
         e = plan.experience[i]
@@ -1088,9 +1335,9 @@ def drop_one(plan: Plan) -> str | None:
 
     for i in range(len(plan.experience) - 1, -1, -1):
         kept = plan.experience[:i] + plan.experience[i + 1:]
-        if kept and not creates_gap(kept):
+        if kept and not creates_gap(kept, plan.experience):
             gone = plan.experience.pop(i)
-            return f"role {gone.employer} - {gone.role} ({gone.dates}) -- leaves no gap"
+            return f"role {gone.employer} - {gone.role} ({gone.dates}) -- opens no new gap"
 
     if plan.projects:
         gone = plan.projects.pop()
@@ -1148,7 +1395,7 @@ def main() -> int:
         print("--company requires --title", file=sys.stderr)
         return 2
 
-    master_front, entries = parse_master(args.master)
+    master_front, entries, unread = read_master(args.master)
     display = normalize_sections(entries)
     check_dates(entries)
     kinds = section_kinds(entries)
@@ -1285,6 +1532,17 @@ def main() -> int:
             print(f"  {name}: {len(items)} line(s)")
         elif items:
             print(f"  {name}: {', '.join(e.employer for e in items)}")
+    shown = {"Education", "Experience", *(n for n, items in plan.extra.items() if items)}
+    shown |= {n for n, items in (("Projects", plan.projects), ("Skills", plan.skills)) if items}
+    left_off = [display[n] for n in present if n not in shown]
+    if left_off:
+        print(f"  not on it : {', '.join(left_off)} (in master.md)")
+
+    if unread:
+        print("\nlines of master.md that cannot be read, so they are on no resume (a bullet "
+              "starts\nwith - [P1], - [P2], - [P3] or - [S], a heading with # or ##):")
+        for line in unread:
+            print(f"  {line}")
 
     if plan.rewrites:
         flat = re.sub(r"[^a-z0-9]", "",
@@ -1295,6 +1553,9 @@ def main() -> int:
             print(f"  {where}" + ("" if on_page else "   [CUT - did not reach the page]"))
             print(f"    was: {old}")
             print(f"    now: {new}")
+            vague = vague_amounts(new, old)
+            if vague:
+                print(f"    check: {', '.join(vague)} is not in the original")
 
     if added or rejected:
         print("\nfill pass (page count re-checked after each):")

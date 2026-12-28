@@ -1,8 +1,8 @@
 """Find a Workday tenant/site by probing, when careers-page detection fails.
 
 detect_ats.py reads the careers page and looks for a myworkdayjobs.com link.
-That fails on single-page careers sites -- ServiceNow, Salesforce, Autodesk,
-Veeva and most large enterprises render the job search entirely in JavaScript,
+That fails on single-page careers sites -- many large enterprises
+render the job search entirely in JavaScript,
 so a plain fetch sees no ATS at all even though a Workday board exists.
 
 This probes the CXS API directly instead: tenant x host x site-name, keeping
@@ -10,8 +10,8 @@ any combination that returns real postings. Guessing is cheap here and, unlike
 slug-guessing for Greenhouse, near-impossible to get *wrong* -- a Workday
 tenant is company-specific, so a hit is the right company by construction.
 
-    python scripts/probe_workday.py servicenow salesforce autodesk
-    python scripts/probe_workday.py --name "ServiceNow" servicenow
+    python scripts/probe_workday.py acme birchgrid cedarpower
+    python scripts/probe_workday.py --name "Birch Grid" birchgrid
 """
 
 from __future__ import annotations

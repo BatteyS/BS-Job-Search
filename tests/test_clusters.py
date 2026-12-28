@@ -48,6 +48,27 @@ def test_every_preset_compiles():
         re.compile(pattern, re.I)
 
 
+PRESET_TITLES = [
+    ("no_internships", ["Software Engineering Interns", "Engineering Internships 2027",
+                        "Electrical Apprenticeship Program", "Rotational Program Engineer"],
+     ["Internal Tools Engineer", "Rotational Equipment Engineer"]),
+    ("no_hourly", ["Lab Technicians", "Plant Operators"], ["Template Designer"]),
+    ("no_recruiting_hr", ["Recruiting Manager", "Human Resources Manager", "HR Manager"],
+     ["Three Phase Power Engineer"]),
+    ("no_sales", ["Business Development Representative", "Account Executives, West"],
+     ["Business Development Manager"]),
+    ("mid_career", ["New-Grad RN", "New Graduate Nurse", "CFO", "CMO", "Interim CMO, Health", "CTO"],
+     ["CMO Operations Engineer", "Senior Engineer", "Chief of Staff"]),
+]
+
+
+@pytest.mark.parametrize("preset, drops, keeps", PRESET_TITLES, ids=[p[0] for p in PRESET_TITLES])
+def test_presets_drop_what_they_describe(preset, drops, keeps):
+    patterns = [re.compile(p, re.I) for _, p in preset_patterns([preset])]
+    dropped = [t for t in drops + keeps if any(p.search(t) for p in patterns)]
+    assert dropped == drops
+
+
 def test_an_unknown_preset_stops_the_run():
     with pytest.raises(SystemExit, match="unknown title preset"):
         preset_patterns(["no_such_preset"])

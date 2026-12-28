@@ -77,6 +77,8 @@ def test_a_sourced_sheet_passes_and_notes_the_unanswered_question(sources):
 def test_a_number_its_sources_lack_is_refused_wherever_it_is(sources):
     prep = edited("questions", 0, result="Charting compliance rose from 71% to 99%.")
     assert any("question 1's answer: 99" in e for e in errors_of(prep, sources))
+    prep = edited("questions", 0, result="It saved a million dollars.")
+    assert any("question 1's answer: 1000000" in e for e in errors_of(prep, sources))
     prep = edited("gaps", 0, address="Say you logged 150 issues at go-live.")
     assert any("gap 1's answer: 150" in e for e in errors_of(prep, sources))
     prep = edited("ask", 0, question="How do the seven informatics nurses split the work?")

@@ -133,6 +133,8 @@ The resume's rules, applied to sentences:
 - **Every number has to appear in one of its paragraph's sources** — in digits or words,
   so "three years" counts. The builder checks, and refuses a letter that fails. It cannot
   catch everything: a claim with no number in it is yours to check against its sources.
+  An amount with no figure ("half", "doubled", "hundreds") that no source has gives a
+  warning, not a refusal: check that the source says as much.
 - **Nothing about the company beyond the posting** and what the user said. No researched
   facts, no guessed mission statements.
 - **A paragraph with no sources may make no factual claim** — a closing line, a thanks.

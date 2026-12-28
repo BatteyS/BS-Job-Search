@@ -11,8 +11,8 @@ Exit codes matter, because the caller has to know the difference between a
 posting it can tailor against and one it cannot:
 
     0  got a usable description
-    2  fetched, but too short to tailor from -- probably JS-rendered. Escalate
-       to a browser fetch or ask for a paste.
+    2  fetched, but too short to tailor from -- probably JS-rendered. Nothing is
+       saved. Escalate to a browser fetch or ask for a paste.
     3  the posting looks closed or gone. Four of sixteen skips last digest were
        listings already dead, so this is worth catching before doing any work.
     4  network or HTTP failure
@@ -35,6 +35,7 @@ import threading
 import time
 from datetime import datetime
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -68,15 +69,20 @@ def out_allowed(path: str, folders: tuple[str, ...] = OUT_FOLDERS,
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/128.0 Safari/537.36")
 
+# What follows "no longer accepting applications" in a live posting that is talking
+# about something else: "from agencies", "by email", "for our 2025 program".
+SOMETHING_ELSE = (r"(from|by|via|through|for(?! this\b)[^.\n]{0,60}\b"
+                  r"(20\d\d|programs?|cohort|internships?|apprenticeships?|sponsorship))\b")
+
 # Phrases that mean the listing is gone. Kept narrow on purpose -- a posting
 # that merely mentions "closed loop" must not trip this.
 DEAD_PATTERNS = [
-    r"no longer accepting applications",
+    r"no longer accepting applications(?! " + SOMETHING_ELSE + ")",
     r"this (job|position|posting) (is|has been|has) (closed(?![ -]loop)|filled|expired)",
     r"(job|position|posting) (no longer|not) available",
     # "is not available" is left out: "... is not available for sponsorship" is live.
     r"(job|position|posting)( you applied for)? (is|has been) no longer (available|active|open)(?! (for|to) (?!(new )?appl))",
-    r"we are no longer accepting",
+    r"we are no longer accepting(?! (\w+ ){1,3}" + SOMETHING_ELSE + ")",
     r"this job posting has expired",
     r"the page you.{0,20}looking for.{0,20}(cannot be found|does not exist)",
 ]
@@ -156,6 +162,166 @@ def from_page(html: str) -> str:
     return html_to_text(body.group(1) if body else html)
 
 
+# The heading over a list of other jobs.
+OTHER_JOBS = re.compile(r"\b(similar|related|other|more|recommended|featured|latest) "
+                        r"(\w+ )?(jobs|positions|roles|openings|opportunities|postings)\b"
+                        r"|^more (at|from|with)\b|\bpeople also viewed\b|\bjobs you (may|might)\b", re.I)
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+             "source", "track", "wbr"}
+INLINE_TAGS = {"a", "abbr", "b", "em", "font", "i", "small", "span", "strong", "u"}
+UNSEEN_TAGS = {"head", "noscript", "script", "style", "svg", "template"}
+HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+# Classes that hide what they are on, whatever the stylesheet is called.
+HIDING = {"hidden", "d-none", "hide", "is-hidden", "u-hidden", "ng-hide", "invisible",
+          "visually-hidden", "sr-only"}
+# How far up from a line to look for the card it is in: a page may nest without end.
+MAX_UP = 40
+
+
+class PageLines(HTMLParser):
+    """The lines a page shows about its own job: hidden text is left out, and so
+    are other jobs, each of which may carry a closed notice of its own. Those are
+    what stands under a heading like "Similar jobs", and what a card says after its
+    link, or between its heading and its link. A card is a list item or an <article>
+    and, if `any_block`, any other element: one that does not hold the page's <h1>."""
+
+    def __init__(self, any_block: bool):
+        super().__init__()
+        self.any_block = any_block
+        # Text, and the cards it may belong to: one with a link before the text,
+        # and one with a heading before it. Which of them hold the <h1>, or a link
+        # further on, is known at the end.
+        self.out: list[tuple[str, dict | None, dict | None]] = []
+        self.open = [self.element("", False, False)]
+        self.heading: list[str] | None = None
+        self.named = False          # the page has an <h1>
+        self.others = 0             # the level of the "Similar jobs" heading we are under
+        self.others_depth = 0       # and how deep on the page it stands
+
+    @staticmethod
+    def element(tag: str, hidden: bool, item: bool) -> dict:
+        return {"tag": tag, "hidden": hidden, "item": item, "linked": tag == "a",
+                "headed": False, "own": tag in ("", "body", "main", "h1")}
+
+    def leave(self, i: int) -> None:
+        """Close the open elements from `i` on. What holds a link or the <h1>, so
+        does the element around it."""
+        while len(self.open) > i:
+            gone = self.open.pop()
+            self.open[-1]["linked"] |= gone["linked"]
+            self.open[-1]["own"] |= gone["own"]
+
+    def cards(self) -> tuple[dict | None, dict | None]:
+        headed = None
+        for e in self.open[:-MAX_UP - 1:-1]:
+            if e["own"]:
+                break
+            if self.any_block or e["tag"] in ("li", "article", "a"):
+                if e["linked"]:
+                    return e, headed
+                if e["headed"] and headed is None:
+                    headed = e
+        return None, headed
+
+    def lines(self) -> list[str]:
+        self.leave(1)
+        text = "".join(
+            data for data, linked, headed in self.out
+            if not (linked and not linked["own"])
+            and not (self.named and headed and headed["linked"] and not headed["own"]))
+        lines = (" ".join(line.split()) for line in text.split("\n"))
+        return [line for line in lines if line]
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in INLINE_TAGS:
+            self.out.append(("\n", None, None))
+        if tag in VOID_TAGS:
+            return
+        if tag == "body":
+            self.leave(1)           # </head> may be left out
+        if tag == "li" and self.open[-1]["tag"] == "li":
+            self.leave(len(self.open) - 1)      # and so may </li>
+        above = self.open[-1]
+        attrs = {k: v or "" for k, v in attrs}
+        hidden = (above["hidden"] or tag in UNSEEN_TAGS or "hidden" in attrs
+                  or attrs.get("aria-hidden", "").strip().lower() == "true"
+                  or (tag == "dialog" and "open" not in attrs)
+                  or bool(re.search(r"display\s*:\s*none|visibility\s*:\s*hidden",
+                                    attrs.get("style", ""), re.I))
+                  or bool(HIDING & set(attrs.get("class", "").lower().split())))
+        self.open.append(self.element(tag, hidden, above["item"] or tag in ("li", "article")))
+        self.named |= tag == "h1"
+        if tag in HEADINGS:
+            self.heading = []
+
+    def handle_endtag(self, tag):
+        if tag not in INLINE_TAGS:
+            self.out.append(("\n", None, None))
+        # Only so far back: a page of stray end tags must not take minutes.
+        for i in range(len(self.open) - 1, max(0, len(self.open) - 200), -1):
+            if self.open[i]["tag"] == tag:
+                item = self.open[i]["item"]
+                self.leave(i)
+                break
+        else:
+            return
+        if tag in HEADINGS and self.heading is not None:
+            level, text = int(tag[1]), " ".join("".join(self.heading).split())
+            self.heading = None
+            self.open[-1]["headed"] = True
+            if OTHER_JOBS.search(text):
+                self.others, self.others_depth = level, len(self.open)
+            elif (level <= self.others and not item
+                  and (level == 1 or len(self.open) <= self.others_depth)):
+                self.others = 0     # not the heading of a card in that list
+
+    def handle_data(self, data):
+        here = self.open[-1]
+        if here["hidden"]:
+            return
+        if self.heading is not None:
+            self.heading.append(data)
+        if not self.others:
+            self.out.append((data, *self.cards()))
+
+
+def page_lines(html: str, described: bool) -> list[str]:
+    """The lines of PageLines. With no description found (`described`) and no <h1>,
+    nothing tells a card from the block around the whole page, so only list items
+    and articles count as cards."""
+    parser = PageLines(any_block=described or bool(re.search(r"(?i)<h1\b", html)))
+    parser.feed(html)
+    parser.close()
+    return parser.lines()
+
+
+def says_closed(text: str) -> bool:
+    """True if one of DEAD_PATTERNS is in `text`, other than as something still to
+    come: "we will write to you when this job is no longer available"."""
+    text = text.lower()
+    to_come = re.compile(r"\b(if|when|once|until)( \w+){0,2} $")
+    return any(not to_come.search(text[max(0, m.start() - 40):m.start()])
+               for p in DEAD_PATTERNS for m in re.finditer(p, text))
+
+
+# A notice is a line of its own, not a paragraph that happens to hold the words.
+MAX_NOTICE = 160
+
+
+def closed_notice(lines: list[str], description: str) -> bool:
+    """True if a page says its job is closed in a line outside `description`,
+    which classify() judges by itself."""
+    described = {" ".join(line.split()).lstrip("- ") for line in description.splitlines()}
+    for line in lines:
+        if len(line) <= MAX_NOTICE and line.lstrip("- ") not in described and says_closed(line):
+            return True
+    return False
+
+
+# LinkedIn's div around the description.
+LINKEDIN_MARKUP = re.compile(r'(?is)<div[^>]*class="[^"]*show-more-less-html__markup[^"]*"[^>]*>')
+
+
 def from_linkedin(html: str) -> str:
     """The posting on a LinkedIn guest job page, or "" if the page has none.
 
@@ -165,8 +331,7 @@ def from_linkedin(html: str) -> str:
     whose description was only the company's blurb came back as 12,661 usable
     characters.
     """
-    m = re.search(r'(?is)<div[^>]*class="[^"]*show-more-less-html__markup[^"]*"[^>]*>',
-                  html)
+    m = LINKEDIN_MARKUP.search(html)
     if not m:
         return ""
     depth = 1
@@ -403,7 +568,8 @@ def describe(html: str, url: str, min_chars: int = 1200) -> tuple[str, dict, str
     extraction and the verdict of fetch_description(), without the network."""
     text, meta = from_json_ld(html)
     meta["source"] = "json-ld"
-    if len(text) < min_chars and "linkedin.com/jobs" in url:
+    linkedin = "linkedin.com/jobs" in url
+    if len(text) < min_chars and linkedin:
         # Never the whole page here: its chrome would pass for a description.
         posting = from_linkedin(html)
         if len(posting) > len(text):
@@ -413,13 +579,25 @@ def describe(html: str, url: str, min_chars: int = 1200) -> tuple[str, dict, str
         if len(page) > len(text):
             text, meta["source"] = page, "page-text"
     meta["final_url"] = url
-    return text, meta, classify(text, meta, min_chars)
+
+    # A closed notice usually stands outside the description. On LinkedIn it is
+    # above it, and what follows is other people's jobs.
+    markup = LINKEDIN_MARKUP.search(html) if linkedin else None
+    whole_page = meta["source"] == "page-text"
+    lines = page_lines(html[:markup.start()] if markup else html, not (markup or whole_page))
+    if closed_notice(lines, "" if whole_page else text):
+        return text, meta, "dead"
+    return text, meta, classify(text, meta, min_chars,
+                                "\n".join(lines) if whole_page else None)
 
 
-def classify(text: str, meta: dict, min_chars: int = 1200) -> str:
+def classify(text: str, meta: dict, min_chars: int = 1200, about: str | None = None) -> str:
     """ok, short, or dead, for a posting's text and its metadata, however they
-    were read: from a page here, or from a job board's API by another host."""
-    if any(re.search(p, text.lower()[:4000]) for p in DEAD_PATTERNS):
+    were read: from a page here, or from a job board's API by another host.
+    `about` is the part of a whole page that is about this job, when `text` holds
+    more than that."""
+    about = text if about is None else about
+    if says_closed(about[:4000]):
         return "dead"
 
     # validThrough is the employer's own expiry date, which beats guessing from
@@ -476,14 +654,16 @@ def main() -> int:
         if meta.get(k):
             print(f"{k:10}: {meta[k]}")
 
+    # Not saved: digest_applies.py --fetch takes a file that is there for the
+    # posting, and would never look on the employer's board.
+    if status == "short":
+        print(f"TOO SHORT  {len(text)} chars < {args.min_chars}, so not saved. Probably "
+              "JS-rendered; fetch it in a browser or paste the posting.", file=sys.stderr)
+        return 2
+
     if args.out:
         save_posting(args.out, where, meta, text)
         print(f"saved     : {args.out}")
-
-    if status == "short":
-        print(f"TOO SHORT  {len(text)} chars < {args.min_chars}. Probably JS-rendered; "
-              "fetch it in a browser or paste the posting.", file=sys.stderr)
-        return 2
     return 0
 
 

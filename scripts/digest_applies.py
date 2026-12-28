@@ -17,7 +17,7 @@ scoring that follows it.
 before it is appended -- the calibration loop stalled for months on that step. --fetch
 saves each apply's posting beside where its resume will go; when the digest's link
 fails or comes back thin, it looks the role up on the employer's own board in
-sources/companies.yaml, which is where Redwood's posting was when LinkedIn refused it.
+sources/companies.yaml, which often has a posting that LinkedIn refuses to show.
 
 --outcomes lists every application in profile/applications.yaml (scripts/tracker.py)
 beside the digest entry it came from -- score, metro, why, gaps -- grouped by what came
@@ -91,8 +91,8 @@ def newest_digest() -> str:
 def norm_company(name: str) -> str:
     """Fold a company name so near-duplicate folders can be spotted.
 
-    Applications/ already holds "Black and Veatch" while the digest writes
-    "Black & Veatch". Left alone that becomes two folders for one employer --
+    Applications/ may hold "Alder and Finch" while the digest writes
+    "Alder & Finch". Left alone that becomes two folders for one employer --
     exactly the split the tailor-resume skill warns about.
     """
     return re.sub(r"[^a-z0-9]", "", name.lower().replace("&", " and "))
@@ -177,6 +177,7 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
     tracked = tracked_roles() if tracked is None else tracked
 
     entries = []
+    named: dict[tuple[str, str], list[dict]] = {}   # entries by the file name they ask for
     for n, heading, body in entry_blocks(lines):
         company, title, score, metro, comp = split_heading(heading)
 
@@ -210,7 +211,21 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
                     f"employer -- confirm before creating '{folder_name}'")
             folder_name = near
 
-        stem = safe_name(title)
+        # The same title in two cities is two jobs. The first keeps the plain name,
+        # which its files may already have; a later one's carries its city, and
+        # a number too when the city does not tell them apart.
+        file_title = title
+        same = named.setdefault((folder_name.casefold(), safe_name(title).casefold()), [])
+        if same:
+            twins = sum(e["metro"].casefold() == metro.casefold() for e in same)
+            place = (str(len(same) + 1) if not metro
+                     else f"{metro} {twins + 1}" if twins else metro)
+            file_title = f"{title} ({place})"
+            clash = (f"same employer and title as #{same[0]['n']}, so its files are named "
+                     f"'{safe_name(file_title)}'")
+            note = f"{note}; {clash}" if note else clash
+
+        stem = safe_name(file_title)
         folder = os.path.join(APPS, folder_name)
         pdf = os.path.join(folder, stem + ".pdf")
         tex = os.path.join(folder, stem + ".tex")
@@ -218,12 +233,13 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
         letter_pdf = os.path.join(folder, stem + " - cover letter.pdf")
         posting = os.path.join(folder, stem + " - posting.txt")
         rel = lambda p: os.path.relpath(p, ROOT).replace(os.sep, "/")  # noqa: E731
-        app = tracked.get((norm_company(company), norm_company(title)))
+        app = tracked.get((norm_company(company), norm_company(file_title)))
 
         entries.append({
             "n": n,
             "company": company,
             "title": title,
+            "file_title": file_title,
             "score": score,
             "metro": metro,
             "comp": comp,
@@ -247,6 +263,7 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
             "status": app.status if app else None,
             "status_since": app.since if app else None,
         })
+        same.append(entries[-1])
     return entries
 
 
@@ -464,7 +481,8 @@ def digest_index() -> dict[tuple[str, str], dict]:
         date = os.path.splitext(os.path.basename(path))[0]
         for e in read_entries(path, existing, tracked={}):
             applied = e["marked_apply"] and not e["marked_skip"]
-            key = (norm_company(e["company"]), norm_company(e["title"]))
+            # By the name its files have, which is what the tracker calls the role.
+            key = (norm_company(e["company"]), norm_company(e["file_title"]))
             old = index.get(key)
             if old is None or applied or not old["marked_apply"]:
                 index[key] = {"date": date, "n": e["n"], "company": e["company"],
@@ -558,10 +576,39 @@ def print_outcomes(o: dict) -> int:
     return 0
 
 
+def on_board(job) -> str:
+    """A board's posting as the user can recognise it: its title and city."""
+    return f"{job.title} ({job.location_raw or 'no city given'})"
+
+
+def in_place(location: str, metro: str) -> bool:
+    """True if a board's `location` is where the digest says the job is. The digest
+    names a metro, so its suburbs count when the name is that of an area in
+    presets/metros.yaml. A remote job must be remote, or open to the whole US."""
+    import fetch_jobs
+
+    def words(s: str) -> str:
+        return " " + re.sub(r"[^a-z0-9]+", " ", s.lower()).strip() + " "
+
+    if fetch_jobs.REMOTE_RE.search(metro):
+        found = fetch_jobs.LocationResolver({}).resolve(location)
+        return bool(found) or words(location) in (" us ", " usa ", " united states ")
+    ours, theirs = (fetch_jobs.stated_states(s) for s in (metro, location))
+    if words(metro.split(",")[0]) in words(location):
+        return not (ours and theirs) or bool(ours & theirs)
+    area = {key: m for key, m in (fetch_jobs.load_places().get("metros") or {}).items()
+            if words(metro) in [words(name) for name in [key, *(m.get("regions") or [])]]}
+    found = fetch_jobs.LocationResolver({"metros": area}).resolve(location) if area else None
+    return bool(found and found[0])
+
+
 def find_on_board(company: str, title: str, boards: list[dict],
-                  list_board, fetch_detail) -> tuple[object | None, str]:
+                  list_board, fetch_detail, metro: str = "") -> tuple[object | None, str]:
     """The posting titled `title` on `company`'s own board, if
-    sources/companies.yaml lists one. Returns (job, why not)."""
+    sources/companies.yaml lists one. Returns (job, why not). Only a sure match
+    is taken: that title, in `metro` if the digest gives one (a board that gives no
+    place is not sure then), and in one city only if it does not. Anything less is
+    named in the reason, for the user to say."""
     def norm(s: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
@@ -574,12 +621,18 @@ def find_on_board(company: str, title: str, boards: list[dict],
         return None, f"its {board.get('ats')} board could not be read"
     want = norm(title)
     exact = [j for j in jobs if norm(j.title) == want]
-    near = exact or [j for j in jobs if want in norm(j.title) or norm(j.title) in want]
+    here = [j for j in exact if not norm(metro) or in_place(j.location_raw or "", metro)]
+    exact = here or exact
+    near = exact or [j for j in jobs if norm(j.title)
+                     and (want in norm(j.title) or norm(j.title) in want)]
     if not near:
         return None, f"no posting titled like that on its {board.get('ats')} board"
-    if len(exact) != 1 and len({norm(j.title) for j in near}) > 1:
-        return None, ("several postings on its board could be it: "
-                      + "; ".join(j.title for j in near[:4]))
+    # One title in one place, posted twice, is one job; with no place given, who knows.
+    if not here or len({norm(j.location_raw or "") or id(j) for j in here}) > 1:
+        return None, (("one posting" if len(near) == 1 else "several postings")
+                      + " on its board could be it: "
+                      + "; ".join(f"{on_board(j)} {j.url}" for j in near[:4])
+                      + (f"; and {len(near) - 4} more" if len(near) > 4 else ""))
     job = near[0]
     if not job.description:
         fetch_detail(job)
@@ -617,12 +670,13 @@ def fetch_postings(entries: list[dict]) -> int:
                 fetch_posting.save_posting(path, meta.get("final_url", e["url"]), meta, text)
                 print(f"       saved -> {e['posting']}")
                 continue
-        job, why = find_on_board(e["company"], e["title"], boards, list_board, fetch_detail)
+        job, why = find_on_board(e["company"], e["title"], boards, list_board, fetch_detail,
+                                 e.get("metro", ""))
         if job is not None:
             meta = {"title": job.title, "company": e["company"], "date_posted": job.posted_at}
             fetch_posting.save_posting(path, job.url, meta, job.description)
             print(f"       the link gave '{status}'; saved from the employer's "
-                  f"{job.ats} board -> {e['posting']}")
+                  f"{job.ats} board: {on_board(job)} -> {e['posting']}")
             continue
         stuck += 1
         print(f"       NEEDS A BROWSER OR A PASTE -- the link gave '{status}', and {why}")

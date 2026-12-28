@@ -11,13 +11,12 @@ Six platforms, split into two reliability tiers. Know which you're relying on:
     successfactors             -- career-site HTML, parses reliably today
 
 NOT SUPPORTED -- iCIMS. Attempted and deliberately abandoned 2026-08-06. Two
-independent problems: only some tenants render results server-side (Sargent &
-Lundy returns 109 KB with 20 rows; Exelon and TRC return a ~150-byte chrome
-stub), and the platform sits behind a WAF that returns HTTP 405 to Python HTTP
+independent problems: only some tenants render results server-side (one
+returned 109 KB with 20 rows, two others a ~150-byte chrome stub), and the platform sits behind a WAF that returns HTTP 405 to Python HTTP
 clients while serving curl the same URL normally -- reproduced with both urllib
 and requests. Shipping a scraper whose viability depends on evading a WAF would
-fail silently and unpredictably, so iCIMS employers (Exelon, TRC, Sargent &
-Lundy) are simply out of scope. detect_ats.py still names iCIMS when it sees it,
+fail silently and unpredictably, so iCIMS employers are
+simply out of scope. detect_ats.py still names iCIMS when it sees it,
 so the answer reads as "not scannable" rather than "detection failed".
 
 Adding a platform means adding one `_list_*` function and one dispatch entry.
@@ -31,6 +30,7 @@ import hashlib
 import html as htmllib
 import json
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -38,6 +38,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+
+from scan_config import STATE_NAMES
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -128,6 +130,96 @@ def parse_relative_posted(s: str) -> str | None:
     return None
 
 
+# A date on a SuccessFactors posting page: microdata, or JSON-LD in a script.
+_PAGE_DATE = re.compile(
+    r'itemprop="datePosted"[^>]*?content="([^"]+)"|content="([^"]+)"[^>]*?itemprop="datePosted"|'
+    r'itemprop="datePosted"[^>]*>\s*([^<]+)|"datePosted"\s*:\s*"([^"]+)"', re.I)
+
+
+def parse_page_date(page: str) -> str | None:
+    """The posting date a page states, or None. Only forms that read one way
+    count: 03/04/2026 could be March or April, and a wrong date drops a job."""
+    m = _PAGE_DATE.search(page)
+    if not m:
+        return None
+    s = next(g for g in m.groups() if g).strip()
+    # Java's own form: "Tue Dec 01 02:00:00 UTC 2026".
+    s = re.sub(r"^\w{3} (\w{3} \d{1,2}) [\d:]+ \S+ (\d{4})$", r"\1, \2", s)
+    for form in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return iso(datetime.strptime(s, form).replace(tzinfo=timezone.utc))
+        except ValueError:
+            pass
+    return parse_when(s)
+
+
+PER_YEAR = {"hour": 2080, "day": 260, "week": 52, "month": 12, "year": 1}
+
+# Pay with no interval beside it is read as a year's only from here up, the
+# bound fetch_jobs.parse_comp uses. $60 taken as a year's pay drops a good job.
+LEAST_YEARLY = 20_000
+
+
+def yearly(amount: object, interval: object = None) -> int | None:
+    """An amount by the year. `interval` is the vendor's own word for it:
+    "per-hour-wage" and "bi-week-salary" on Lever, "1 HOUR" and "2 WEEK" on
+    Ashby. None when it is no amount, or its interval is not one we know."""
+    try:
+        v = float(amount)
+    except (TypeError, ValueError):
+        return None
+    if not 0 < v < float("inf"):
+        return None
+    if not interval:
+        return int(v) if v >= LEAST_YEARLY else None
+    m = re.search(r"(?:(\d+(?:\.\d+)?)\s*|(semi|bi)-)?\b(hour|day|week|month|year)",
+                  str(interval).lower())
+    # "bi-month" is every two months to some and twice a month to others.
+    if not m or (m.group(2), m.group(3)) == ("bi", "month"):
+        return None
+    every = float(m.group(1) or {"semi": 0.5, "bi": 2}.get(m.group(2), 1))
+    return int(v * PER_YEAR[m.group(3)] / every) if every else None
+
+
+def add_pay(job: Job, low: object, high: object, interval: object = None,
+            currency: object = None) -> None:
+    """Take a stated range over when its top is the highest yet. Pay in another
+    currency is for another country, and the floor is in dollars."""
+    if currency and str(currency).upper() != "USD":
+        return
+    top = yearly(high, interval)
+    if top and top > (job.comp_max or 0):
+        job.comp_max, job.comp_min = top, yearly(low, interval)
+
+
+def dicts(v: object) -> list[dict]:
+    """The dicts in a vendor's list. Anything shaped differently counts as absent."""
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def join_places(*places: object) -> str:
+    """Each place once, between the separators the location filter splits on."""
+    return " | ".join(dict.fromkeys(p.strip() for p in places if isinstance(p, str) and p.strip()))
+
+
+_US = {"us", "usa", "u.s.", "united states", "united states of america"}
+
+
+def mark_remote(location: str, workplace: object, countries: list) -> str:
+    """Add "Remote" to the places of a posting whose own field says remote and
+    whose places do not. Not when it names only other countries: the location
+    filter would read a bare "Remote" as remote in the US."""
+    named = {c.strip().lower() for c in countries if isinstance(c, str) and c.strip()}
+    if (str(workplace).lower() != "remote" or "remote" in location.lower()
+            or (named and not named & _US)):
+        return location
+    return join_places(location, "Remote")
+
+
+def say(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
 def strip_html(s: str) -> str:
     """HTML -> plain text.
 
@@ -135,7 +227,7 @@ def strip_html(s: str) -> str:
     `content` field HTML-escaped (`&lt;div&gt;`), so stripping first matched
     nothing and the later unescape handed back raw markup -- descriptions were
     reaching the scorer full of `<div class=...>` and inline CSS ("font",
-    "style", "arial", "helvetica" ranked as top keywords for a Samsara role).
+    "style", "arial", "helvetica" ranked as top keywords for one role).
     Unescape twice: some boards double-encode.
     """
     s = htmllib.unescape(htmllib.unescape(s or ""))
@@ -259,52 +351,91 @@ def _list_lever(c: dict) -> list[Job]:
     for j in d or []:
         jid = str(j.get("id"))
         cats = j.get("categories") or {}
+        cities = cats.get("allLocations")
+        cities = cities if isinstance(cities, list) else []
         job = Job(
             uid=mk_uid("lever", tok, jid), ats="lever", company=c["name"], token=tok,
-            job_id=jid, title=j.get("text") or "", location_raw=cats.get("location") or "",
+            job_id=jid, title=j.get("text") or "",
+            location_raw=mark_remote(join_places(cats.get("location"), *cities),
+                                     j.get("workplaceType"), [j.get("country")]),
             url=j.get("hostedUrl") or j.get("applyUrl") or "",
             posted_at=parse_when(j.get("createdAt")),
         )
-        job.description = strip_html(j.get("descriptionPlain") or j.get("description") or "")
-        sal = j.get("salaryRange") or {}
-        if isinstance(sal, dict) and sal.get("max"):
-            try:
-                job.comp_min = int(float(sal.get("min") or 0)) or None
-                job.comp_max = int(float(sal["max"]))
-            except (TypeError, ValueError):
-                pass
+        # `description` is only the opening and body: the requirements are in
+        # `lists`, and the closing text in `additional`.
+        parts = [j.get("descriptionPlain") or j.get("description")]
+        for section in dicts(j.get("lists")):
+            parts.append(f"{section.get('text') or ''}<br>{section.get('content') or ''}")
+        parts += [j.get("salaryDescriptionPlain") or j.get("salaryDescription"),
+                  j.get("additionalPlain") or j.get("additional")]
+        job.description = "\n\n".join(
+            t for t in (strip_html(p) for p in parts if isinstance(p, str)) if t)
+        sal = j.get("salaryRange")
+        if isinstance(sal, dict):
+            add_pay(job, sal.get("min"), sal.get("max"), sal.get("interval"), sal.get("currency"))
         out.append(job)
     return out
 
 
 def _list_ashby(c: dict) -> list[Job]:
     tok = c["token"]
-    d = _read(http_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}", "ashby"))
+    # Ashby leaves `compensation` out unless it is asked for.
+    d = _read(http_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}"
+                        "?includeCompensation=true", "ashby"))
     out = []
     for j in (d or {}).get("jobs", []):
         jid = str(j.get("id"))
-        locs = [j.get("location") or ""] + [s["location"] for s in j.get("secondaryLocations") or []
-                                            if isinstance(s, dict) and s.get("location")]
+        others = dicts(j.get("secondaryLocations"))
+        countries = []
+        for place in [j, *others]:
+            address = place.get("address")
+            if isinstance(address, dict):
+                postal = address.get("postalAddress")
+                address = postal if isinstance(postal, dict) else address
+                countries.append(address.get("addressCountry"))
         job = Job(
             uid=mk_uid("ashby", tok, jid), ats="ashby", company=c["name"], token=tok,
             job_id=jid, title=j.get("title") or "",
-            location_raw=" | ".join(x for x in locs if x),
+            # workplaceType, not isRemote, which may be set on a hybrid role too.
+            location_raw=mark_remote(
+                join_places(j.get("location"), *(s.get("location") for s in others)),
+                j.get("workplaceType"), countries),
             url=j.get("jobUrl") or "", posted_at=parse_when(j.get("publishedAt")),
         )
         job.description = strip_html(j.get("descriptionPlain") or j.get("descriptionHtml") or "")
-        comp = j.get("compensation") or {}
-        if isinstance(comp, dict):
-            for tier in comp.get("compensationTiers") or []:
-                for comp_c in (tier or {}).get("components") or []:
-                    try:
-                        mx = comp_c.get("maxValue") or comp_c.get("value")
-                        if mx and float(mx) > (job.comp_max or 0):
-                            job.comp_max = int(float(mx))
-                            job.comp_min = int(float(comp_c.get("minValue") or 0)) or None
-                    except (TypeError, ValueError):
-                        pass
+        comp = j.get("compensation")
+        for tier in dicts(comp.get("compensationTiers") if isinstance(comp, dict) else None):
+            for part in dicts(tier.get("components")):
+                # The others are equity, bonus and commission.
+                if str(part.get("compensationType")).lower() == "salary":
+                    add_pay(job, part.get("minValue"), part.get("maxValue"),
+                            part.get("interval") or "none", part.get("currencyCode"))
         out.append(job)
     return out
+
+
+_STATE_AT_END = re.compile(
+    r"\s(" + "|".join(sorted([*STATE_NAMES, *STATE_NAMES.values()], key=len, reverse=True))
+    + r")(?=$|\s+(?:US|USA|United States(?: of America)?)$)")
+_COUNTRY_AT_END = re.compile(r"(?<!,)\s(USA?|United States(?: of America)?)$")
+_PLACE_COUNT = re.compile(r"\b\d+ locations\b", re.I)
+
+
+def workday_place(path: str) -> str:
+    """The first place of a Workday posting, from its address:
+    /job/Boston-MA/Engineer_R1 -> "Boston, MA". Empty when it has none."""
+    parts = path.strip("/").split("/")
+    if len(parts) < 3 or parts[0] != "job":
+        return ""
+    place = re.sub(r"[-\s]+", " ", urllib.parse.unquote(parts[1])).strip()
+    # The filter reads a state as the city's own only after a comma.
+    return _COUNTRY_AT_END.sub(r", \1", _STATE_AT_END.sub(r", \1", place))
+
+
+def places_hidden(job: Job) -> bool:
+    """Whether a listing gives only a count of its places ("2 Locations"), so
+    that fetch_detail is needed to know them all."""
+    return job.ats == "workday" and bool(_PLACE_COUNT.search(job.location_raw))
 
 
 def _list_workday(c: dict) -> list[Job]:
@@ -319,7 +450,7 @@ def _list_workday(c: dict) -> list[Job]:
     base = f"https://{tenant}.{host}.myworkdayjobs.com"
     api = f"{base}/wday/cxs/{tenant}/{site}/jobs"
     out: list[Job] = []
-    offset, total, page = 0, None, 0
+    offset, total, page, failed = 0, None, 0, False
     while page < 25:                      # hard stop: 500 postings per board
         d = http_json(api, "workday",
                       data={"appliedFacets": {}, "limit": 20,
@@ -327,6 +458,7 @@ def _list_workday(c: dict) -> list[Job]:
         if page == 0:
             _read(d)
         if not isinstance(d, dict):
+            failed = True
             break
         posts = d.get("jobPostings") or []
         if not posts:
@@ -339,10 +471,13 @@ def _list_workday(c: dict) -> list[Job]:
         for j in posts:
             path = j.get("externalPath") or ""
             jid = (j.get("bulletFields") or [path])[0]
+            where = j.get("locationsText") or ""
+            if _PLACE_COUNT.search(where):
+                where = join_places(where, workday_place(path))
             out.append(Job(
                 uid=mk_uid("workday", tenant, str(jid)), ats="workday",
                 company=c["name"], token=tenant, job_id=str(jid),
-                title=j.get("title") or "", location_raw=j.get("locationsText") or "",
+                title=j.get("title") or "", location_raw=where,
                 url=f"{base}/{site}{path}",
                 posted_at=parse_relative_posted(j.get("postedOn") or ""),
                 detail_path=f"{base}/wday/cxs/{tenant}/{site}{path}",
@@ -351,6 +486,9 @@ def _list_workday(c: dict) -> list[Job]:
         page += 1
         if total is not None and offset >= total:
             break
+    if failed or len(out) < (total or 0):
+        say(f"workday: {c['name']}: read {len(out)} of {total or 'an unknown number of'} postings"
+            + (", then a page could not be read" if failed else ""))
     return out
 
 
@@ -373,6 +511,9 @@ def _list_successfactors(c: dict) -> list[Job]:
         page = http_text(f"{base}/search/?q=&startrow={start}", "successfactors")
         if start == 0:
             _read(page)
+        if page is None:
+            say(f"successfactors: {c['name']}: read {len(out)} postings, "
+                "then a page could not be read")
         if not page:
             break
         rows = list(_SF_ROW.finditer(page))
@@ -380,8 +521,8 @@ def _list_successfactors(c: dict) -> list[Job]:
             break
         # Pair each title with the NEXT location span in document order. Index
         # alignment does not work here: these sites emit two jobLocation spans
-        # per row (mobile and desktop layouts), which silently gave every PG&E
-        # posting the same city -- including one actually in Fresno.
+        # per row (mobile and desktop layouts), which silently gave every
+        # posting of an employer the same city, wrong ones included.
         locs = [(m.start(), m.group("loc").strip()) for m in _SF_LOC.finditer(page)]
         new = 0
         for m in rows:
@@ -405,6 +546,9 @@ def _list_successfactors(c: dict) -> list[Job]:
             ))
         if new == 0:
             break
+    else:
+        say(f"successfactors: {c['name']}: read the first {len(out)} postings, "
+            "there may be more")
     return out
 
 
@@ -448,17 +592,18 @@ def fetch_detail(job: Job) -> None:
         if job.ats == "greenhouse":
             d = http_json(
                 f"https://boards-api.greenhouse.io/v1/boards/{job.token}"
-                f"/jobs/{job.detail_path}", "greenhouse")
+                f"/jobs/{job.detail_path}?pay_transparency=true", "greenhouse")
             if isinstance(d, dict):
                 job.description = strip_html(d.get("content") or "")
-                for r in d.get("pay_input_ranges") or []:
+                for r in dicts(d.get("pay_input_ranges")):
                     try:
-                        mx = int(float(r.get("max_cents", 0))) // 100
-                        if mx > (job.comp_max or 0):
-                            job.comp_max = mx
-                            job.comp_min = int(float(r.get("min_cents", 0))) // 100 or None
+                        low, high = (float(r.get(k) or 0) / 100 for k in ("min_cents", "max_cents"))
                     except (TypeError, ValueError):
-                        pass
+                        continue
+                    # There is no field for the interval, only the range's own words.
+                    words = f"{r.get('title')} {r.get('blurb')}".lower()
+                    hourly = high < 1000 and "hour" in words
+                    add_pay(job, low, high, "hour" if hourly else None, r.get("currency_type"))
 
         elif job.ats == "workday":
             d = http_json(job.detail_path, "workday")
@@ -467,16 +612,19 @@ def fetch_detail(job: Job) -> None:
             # Real ISO date, unlike the relative string in the listing.
             if info.get("startDate"):
                 job.posted_at = parse_when(info["startDate"]) or job.posted_at
-            if info.get("location"):
-                job.location_raw = info["location"]
+            more = info.get("additionalLocations")
+            job.location_raw = join_places(info.get("location"), *(
+                more if isinstance(more, list) else [])) or job.location_raw
 
         elif job.ats == "successfactors":
             page = http_text(job.detail_path, job.ats)
             if page:
+                # The listing has no dates.
+                job.posted_at = parse_page_date(page) or job.posted_at
                 # The posting body sits in a `jobdescription` container. Slicing
                 # from <main>/<body> instead returned nothing but the cookie
-                # banner and nav menu, leaving every PG&E and Black & Veatch
-                # posting unscorable.
+                # banner and nav menu, leaving every posting on these boards
+                # unscorable.
                 m = re.search(r'class="[^"]*jobdescription[^"]*"[^>]*>', page, re.I)
                 if m:
                     body = page[m.end():]

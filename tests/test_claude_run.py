@@ -317,6 +317,12 @@ def test_a_ground_truth_edit_is_a_guarded_card_with_no_always():
     assert card["guard"] is False and card["can_always"] is True
     assert claude_run.make_card("Bash", {"command": "ls"}, [])["can_always"] is False
 
+    # A Mac's disk takes this for the same file.
+    shouted = os.path.join(ROOT, "Content", "Master.md")
+    card = claude_run.make_card("Edit", {"file_path": shouted, "old_string": "a", "new_string": "b"},
+                                [Suggestion("localSettings")])
+    assert card["guard"] is True and card["can_always"] is False
+
 
 def test_permission_results():
     card = claude_run.make_card("WebFetch", {"url": "https://example.com"},
@@ -772,7 +778,7 @@ CODE_FILES = ["scripts/fetch_posting.py", "scripts/new_module.py", "ui/server.py
               ".claude/settings.local.json", "CLAUDE.md", "CLAUDE.local.md", "install.sh",
               "install.ps1", "start.command", "start.cmd", "pyproject.toml", "uv.lock",
               "uv.toml", ".python-version", ".venv/lib/python3.12/site-packages/x.py",
-              ".github/workflows/test.yml", ".gitignore", ".mcp.json", ".vscode/tasks.json",
+              ".github/workflows/test.yml", ".git/hooks/post-merge", ".git/config", ".gitignore", ".mcp.json", ".vscode/tasks.json",
               "tests/test_ui.py", "conftest.py", "examples/conftest.py",
               "Resume/LaTeX/template.tex", "Resume/LaTeX/letter.tex"]
 WORK_FILES = ["digests/2026-08-12.md", "data/candidates.json", "Applications/Acme/Role.txt",
@@ -883,7 +889,7 @@ HERE = claude_run.ROOT.replace(os.sep, "/")
     "cp data/a .gitignore", "rm tests/test_ui.py", "cp data/a Resume/LaTeX/template.tex",
     ".venv/bin/python scripts/doctor.py; cp data/a ui/x.py", "cp data/a .venv/bin/python",
     "cp data/a ~/job-search/scripts/x.py", "cp data/a ../job-search/scripts/x.py",
-    "python scripts/not_there.py", "python scripts/extract_text.py data/a --out scripts/x.py",
+    "cp data/a .git/hooks/post-merge", "python scripts/not_there.py", "python scripts/extract_text.py data/a --out scripts/x.py",
 ])
 def test_a_command_that_names_the_projects_own_files_is_marked(monkeypatch, command):
     if "job-search" in command:
@@ -893,6 +899,17 @@ def test_a_command_that_names_the_projects_own_files_is_marked(monkeypatch, comm
 
 
 @pytest.mark.parametrize("command", [
+    "cp data/a content/master.md", "cp data/a Content/Story.md", "echo x >> 'profile/profile.md'",
+    f"cp data/a {HERE}/content/master.md",
+    "python scripts/extract_text.py data/a --out content/master.md",
+])
+def test_a_command_that_names_a_ground_truth_file_is_marked(command):
+    card = command_card(command)
+    assert card["guard"] and not card["code"] and not card["can_always"], command
+
+
+@pytest.mark.parametrize("command", [
+    "git status --short", "git log -3", "cp data/a content/story.example.md",
     "python scripts/doctor.py", "uv run python scripts/doctor.py",
     "python3 scripts/tracker.py --help",
     ".venv/bin/python scripts/doctor.py", "py scripts/doctor.py",

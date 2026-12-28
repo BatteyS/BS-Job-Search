@@ -1,5 +1,6 @@
-# Role clusters for the fictional nurse example. See profile/clusters.yaml in a
-# real profile for what each key does; this file shows them in use.
+# Role clusters for the fictional nurse example. Step 6 of the setup skill
+# (.claude/skills/setup/SKILL.md) and the README say what each key does; this file
+# shows them in use.
 #
 # Regexes are Python `re`, case-insensitive, applied to the posting TITLE. Check
 # a change before running a scan:

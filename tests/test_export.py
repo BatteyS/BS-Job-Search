@@ -117,6 +117,7 @@ def test_an_employer_in_a_shared_file_stops_the_export(tmp_path, monkeypatch, ca
     (tmp_path / "README.md").write_text("As at Zorblatt Labs\n", encoding="utf-8")
     monkeypatch.setattr(x, "ROOT", str(tmp_path))
     monkeypatch.setattr(x, "git_files", lambda *a: ["README.md"])
+    make_source(tmp_path)
     dest = tmp_path / "out"
     for arg in ("--check", str(dest)):
         monkeypatch.setattr("sys.argv", ["export_template.py", arg])
@@ -125,8 +126,63 @@ def test_an_employer_in_a_shared_file_stops_the_export(tmp_path, monkeypatch, ca
     assert not dest.exists()
 
 
-def test_nothing_saved_under_data_is_tracked():
-    subprocess.run(["git", "check-ignore", "-q", "data/resume.txt"], cwd=ROOT, check=True)
+def make_source(tmp_path) -> None:
+    """Make the copy the repository the template comes from, by a file only it has."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / x.PRIVATE[0]).write_text("", encoding="utf-8")
+
+
+def test_a_users_own_copy_is_not_faulted_for_ordinary_words(tmp_path, monkeypatch, capsys):
+    """Its CI runs --check on every backup. The template's files say "target" and
+    "mark" anyway; an email address or the user's phone number is still found."""
+    # Assembled here, so this file does not itself trip the check it tests.
+    copy_with_contact(tmp_path, monkeypatch,
+                      f"---\nname: Mark May\n{EMAIL_LINE}phone: (415) 867".encode()
+                      + b"-5309\n---\n")
+    (tmp_path / "content/master.md").write_text(
+        "# Experience\n\n## Target | Analyst | Jan 2022 - Dec 2023\n- Did work\n",
+        encoding="utf-8")
+    readme, dest = tmp_path / "README.md", tmp_path / "out"
+
+    def main(arg: str) -> tuple[int, str]:
+        monkeypatch.setattr("sys.argv", ["export_template.py", arg])
+        return x.main(), capsys.readouterr().err
+
+    readme.write_text("The target role may change: mark it\n", encoding="utf-8")
+    assert main("--check") == (0, "")
+    # Exporting that copy, to share it, is still held to everything.
+    code, err = main(str(dest))
+    assert code == 1 and "entry in master.md" in err and "part of your name" in err
+    assert not dest.exists()
+    readme.write_text("4158675309\nmark.may" + "@" + "gmail.com\n", encoding="utf-8")
+    code, err = main("--check")
+    assert code == 1 and "README.md:1: your phone" in err and "README.md:2: an email" in err
+    # And the repository the template comes from is as strict as its export.
+    readme.write_text("The target role may change: mark it\n", encoding="utf-8")
+    make_source(tmp_path)
+    code, err = main("--check")
+    assert code == 1 and "entry in master.md" in err and "part of your name" in err
+
+
+def test_the_examples_own_phone_is_not_the_users(tmp_path, monkeypatch):
+    copy_with_contact(tmp_path, monkeypatch,
+                      f"---\n{HEADER}phone: (555) 555-5555\n---\n".encode())
+    assert x.personal_terms(phone_only=True) == []
+
+
+@pytest.mark.parametrize("last", ["5553", "1555"])
+def test_a_real_phone_that_holds_555_is_still_looked_for(tmp_path, monkeypatch, last):
+    # Assembled here, so this file does not itself trip the check it tests.
+    copy_with_contact(tmp_path, monkeypatch,
+                      f"---\n{HEADER}phone: 415-867-{last}\n---\n".encode())
+    (tmp_path / "tool.py").write_text("tel 415867" + last + "\n", encoding="utf-8")
+    hits = x.scan(str(tmp_path), ["tool.py"], x.personal_terms(phone_only=True))
+    assert hits == ["tool.py:1: your phone"]
+
+
+@pytest.mark.parametrize("path", ["data/resume.txt", "demo-site/index.html"])
+def test_what_is_saved_or_built_here_is_not_tracked(path):
+    subprocess.run(["git", "check-ignore", "-q", path], cwd=ROOT, check=True)
 
 
 def test_this_copy_passes():

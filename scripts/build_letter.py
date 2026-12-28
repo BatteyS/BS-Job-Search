@@ -10,7 +10,8 @@ What stays mechanical is what must not drift, the same way it does for resumes:
     story.md's "Keep out of letters".
   * Every number in a paragraph, in digits or words, has to appear in one of
     that paragraph's sources. An invented metric is the most likely fabrication
-    in a letter, and the cheapest one to catch.
+    in a letter, and the cheapest one to catch. An amount with no figure in it
+    ("half", "hundreds") that no source has is a note, for the writer to check.
   * The letter has to fit one page. It is never trimmed to fit: cutting a
     paragraph changes what the letter says, so an overlong letter fails and the
     writer shortens it.
@@ -59,8 +60,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # One definition of each, shared with the resume builder, so the two cannot drift.
 from build_resume import (APPS, BUILD, CONTACT, LATEX, MASTER, PDFDIR, ROOT,  # noqa: E402
                           OUT_REFUSED, compile_pdf, contact_line, load_contact,
-                          master_format, norm_match, parse_master, plain_basename,
-                          safe_name, text_to_latex)
+                          master_format, norm_match, numbers, parse_master,
+                          plain_basename, safe_name, text_to_latex, vague_amounts)
 
 STORY = os.path.join(ROOT, "content/story.md")
 TEMPLATE = os.path.join(LATEX, "letter.tex")
@@ -88,18 +89,6 @@ STOCK_PHRASES = [
     "hit the ground running", "wear many hats", "proven track record",
 ]
 
-NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
-# Spelled-out quantities count too -- "three years in Epic" is as much a claim as
-# "3 years". "One" is left out because it is rarely a quantity ("one of the",
-# "one-on-one"), and so are multipliers like "hundred", which would turn "two
-# hundred" into 2 and 100 and never match a source that says 200.
-NUMBER_WORDS = {w: str(i) for i, w in enumerate(
-    ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
-     "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
-     "nineteen", "twenty"], start=2)}
-NUMBER_WORDS.update({"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60",
-                     "seventy": "70", "eighty": "80", "ninety": "90", "dozen": "12"})
-NUMBER_WORD = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.I)
 # Not inside a word or a number: "5 years" is not a quote from "15 years".
 _EDGE = r"(?!(?<=[^\W_])[^\W_]|(?<=\d[.,])\d|(?<=\d)[.,]\d)"
 _FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
@@ -110,12 +99,6 @@ def norm(s: str) -> str:
     """norm_match, plus curly quotes and dashes folded to plain ones -- postings
     and story.md are pasted from anywhere."""
     return norm_match(s.translate(_FOLD))
-
-
-def numbers(s: str) -> set[str]:
-    """Every quantity in s, as digits: "1,184" -> 1184, "three" -> 3."""
-    found = {n.replace(",", "") for n in NUMBER.findall(s)}
-    return found | {NUMBER_WORDS[w.lower()] for w in NUMBER_WORD.findall(s)}
 
 
 def story_passages(path: str) -> tuple[list[str], list[str]]:
@@ -206,8 +189,8 @@ def check_passage(where: str, text: str, cited, sources: Sources, errors: list[s
                   warnings: list[str], stock: bool = True) -> list[tuple[str, str, str | None]]:
     """The checks every passage that cites its sources gets, in a letter or an
     interview prep sheet (build_prep.py): each source names one passage that
-    exists, and every number in `text` appears in one of them. `stock` also
-    flags stock phrases. `where` names the passage in messages ("paragraph 2").
+    exists, and every number in `text` appears in one of them. An amount in
+    words alone ("half") that none has is a warning. `stock` also flags stock phrases. `where` names the passage in messages ("paragraph 2").
     Appends to errors and warnings, and returns the sources as (kind, fragment,
     the passage it resolved to, or None)."""
     if cited is not None and not isinstance(cited, list):
@@ -229,6 +212,10 @@ def check_passage(where: str, text: str, cited, sources: Sources, errors: list[s
     if unsourced:
         errors.append(f"{where}: {', '.join(unsourced)} appear(s) in none of its "
                       "sources -- cite the passage that says it, or take it out")
+    vague = vague_amounts(text, backing)
+    if vague:
+        warnings.append(f"{where}: {', '.join(vague)} appear(s) in none of its sources; "
+                        "check that they say as much")
     found_stock = [s for s in STOCK_PHRASES if s in text.lower()] if stock else []
     if found_stock:
         warnings.append(f"{where}: stock phrasing ({', '.join(found_stock)})")

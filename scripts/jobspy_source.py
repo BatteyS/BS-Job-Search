@@ -39,7 +39,7 @@ search terms:
 That last number is the point: stated years-of-experience decided ten of
 sixteen skips on the first digest (profile/feedback.md), and the gate can only
 run on text we actually hold. Indeed also reached the contractor-operated
-national labs USAJOBS cannot -- Fermilab and Lawrence Livermore both surfaced.
+national labs USAJOBS cannot -- two of them surfaced.
 Because queries are issued per metro, the metro allowlist only cuts ~14% of
 title matches here versus 47% on the boards.
 
@@ -77,6 +77,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import scan_config  # noqa: E402
+from adzuna_source import says_remote  # noqa: E402
 from ats_adapters import Job  # noqa: E402
 
 # Per-board settings, the same for every user. Keys are the names used in
@@ -132,6 +133,13 @@ ERRORS_BEFORE_STOP = 2
 RADIUS_MILES = 40
 
 HOURLY_HOURS_PER_YEAR = 2080
+
+# Where an employer gives no pay these boards put their own estimate, and
+# JobSpy hands both on alike.
+MAY_ESTIMATE_PAY = {"indeed", "glassdoor"}
+
+_DOLLARS = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)\s?(k\b)?", re.I)
+_RANGE_END = re.compile(r"(?:[-–—]|\bto\b)\s*\$?\s?(\d[\d,]*(?:\.\d+)?)\s?(k\b)?", re.I)
 
 
 class _Errors(logging.Handler):
@@ -190,6 +198,20 @@ def _annual(amount, interval: str) -> int | None:
     return int(v)
 
 
+def _states_pay(text: str, amounts) -> bool:
+    """Whether a posting's own text gives these amounts, so that they are the
+    employer's: at least one after a dollar sign, the rest there or ending a range."""
+    def found(pattern) -> set[float]:
+        return {float(n.replace(",", "")) * (1000 if k else 1)
+                for n, k in pattern.findall(text)}
+    try:
+        wanted = {float(a) for a in amounts if _s(a)}
+    except ValueError:
+        return False
+    dollars = found(_DOLLARS)
+    return bool(wanted & dollars) and wanted <= dollars | found(_RANGE_END)
+
+
 def to_job(row, site: str, metro_hint: str) -> Job | None:
     jid = _s(row.get("id")) or _s(row.get("job_url"))
     title = _s(row.get("title"))
@@ -217,9 +239,10 @@ def to_job(row, site: str, metro_hint: str) -> Job | None:
     j.description = _s(row.get("description"))
     j.is_remote = is_remote
 
-    interval = _s(row.get("interval")).lower()
-    j.comp_min = _annual(row.get("min_amount"), interval)
-    j.comp_max = _annual(row.get("max_amount"), interval)
+    amounts = row.get("min_amount"), row.get("max_amount")
+    if site not in MAY_ESTIMATE_PAY or _states_pay(j.description, amounts):
+        interval = _s(row.get("interval")).lower()
+        j.comp_min, j.comp_max = (_annual(a, interval) for a in amounts)
     return j
 
 
@@ -255,6 +278,9 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
             # Remote work has no place to search around; ask for remote
             # postings nationwide instead.
             where, hint = {"is_remote": True}, ""
+            if key == "linkedin":
+                # JobSpy cannot pass is_remote on to LinkedIn, so ask in words.
+                term, where = f"{term} remote", {"location": "United States"}
         else:
             where, hint = {"location": place, "distance": RADIUS_MILES}, place
         before, refused_before = errors.count, errors.refusals
@@ -267,11 +293,20 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
             if verbose:
                 print(f"  ! {label}/{mkey}/{term}: {type(e).__name__}: {e}",
                       file=sys.stderr)
+            errors.last = " ".join(f"{type(e).__name__}: {e}".split())
             if errors.REFUSAL.search(str(e)):
                 errors.refusals += 1
             return [], True, True
         rows = [] if df is None or df.empty else [
             j for j in (to_job(r, site, hint) for _, r in df.iterrows()) if j]
+        if key == "linkedin" and mkey == scan_config.NATIONWIDE:
+            # A card names a city even for a remote role, and LinkedIn also
+            # finds the word in on-site ones: go by what the posting states.
+            for j in rows:
+                if ("remote" not in j.location_raw.lower() and says_remote(j)
+                        and not re.search(r"\bhybrid\b", j.description, re.I)):
+                    j.location_raw = f"{j.location_raw}, Remote" if j.location_raw else "Remote"
+                    j.is_remote = True
         if verbose:
             print(f"  {label:12} {mkey:12} {term:34} {len(rows):4}", file=sys.stderr)
         return rows, errors.refusals > refused_before, errors.count > before

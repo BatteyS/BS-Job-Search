@@ -29,8 +29,10 @@ early_career:
   description: About 0-4 years. Drops senior, lead, staff and principal, director and above.
   patterns:
     # `chief` must not swallow "Chief of Staff", which early-stage roles use.
-    - '\b(senior\s+)?(director|vp|vice\s+president|head\s+of|c[ted]o|president)\b'
+    - '\b(senior\s+)?(director|vp|vice\s+president|head\s+of|c[tedfoi]o|president)\b'
     - '\bchief\b(?!\s+of\s+staff\b)'
+    # On its own only: in "CMO Operations Engineer" it is a contract manufacturer.
+    - '^(?:(interim|fractional|deputy|global|regional)\s+)?cmo\b(?!\s+\w)'
     # Allow words between the seniority marker and the noun, so this catches
     # "Staff Product Security Engineer", not just "Staff Engineer". A comma may
     # follow the marker ("Principal, Hardware Engineer"), and employers write
@@ -49,24 +51,28 @@ early_career:
 mid_career:
   description: About 4-10 years. Keeps senior, staff, and lead. Drops principal, director and above, and entry-level titles.
   patterns:
-    - '\b(senior\s+)?(director|vp|vice\s+president|head\s+of|c[ted]o|president)\b'
+    - '\b(senior\s+)?(director|vp|vice\s+president|head\s+of|c[tedfoi]o|president)\b'
     - '\bchief\b(?!\s+of\s+staff\b)'
+    # On its own only: in "CMO Operations Engineer" it is a contract manufacturer.
+    - '^(?:(interim|fractional|deputy|global|regional)\s+)?cmo\b(?!\s+\w)'
     - '\b(principal|distinguished|fellow),?\s+([\w&,-]+\s+){0,3}(engineer|scientist|architect|manager)\b'
     - '\b(engineer|scientist|architect|manager),\s*(principal|distinguished|fellow)\b'
-    - '\b(junior|jr\.?|entry[\s-]level|new\s+grad(uate)?)\b'
+    - '\b(junior|jr\.?|entry[\s-]level|new[\s-]+grad(uate)?s?)\b'
 
 senior:
   description: About 10+ years. Keeps senior, staff, principal, lead, manager, director, and head of. Drops VP and above and entry-level titles.
   patterns:
-    - '\b(vp|vice\s+president|c[ted]o|president)\b'
+    - '\b(vp|vice\s+president|c[tedfoi]o|president)\b'
     - '\bchief\b(?!\s+of\s+staff\b)'
-    - '\b(junior|jr\.?|entry[\s-]level|new\s+grad(uate)?)\b'
+    # On its own only: in "CMO Operations Engineer" it is a contract manufacturer.
+    - '^(?:(interim|fractional|deputy|global|regional)\s+)?cmo\b(?!\s+\w)'
+    - '\b(junior|jr\.?|entry[\s-]level|new[\s-]+grad(uate)?s?)\b'
     - '\b(engineer|analyst|scientist|specialist|developer|designer|consultant)\s+(i|ii|1|2)\b'
 
 leadership:
   description: Director and above. Drops entry-level and early-career numbered titles.
   patterns:
-    - '\b(junior|jr\.?|entry[\s-]level|new\s+grad(uate)?)\b'
+    - '\b(junior|jr\.?|entry[\s-]level|new[\s-]+grad(uate)?s?)\b'
     - '\b(engineer|analyst|scientist|specialist|developer|designer|consultant|associate)\s+(i|ii|iii|1|2|3)\b'
 
 # ------------------------------------------------------------------ job types
@@ -74,29 +80,31 @@ leadership:
 no_internships:
   description: Internships, co-ops, apprenticeships, rotations.
   patterns:
-    - '\b(intern|internship|co[\s-]?op|apprentice|new\s+grad\s+rotation)\b'
+    - '\b(interns?|internships?|co[\s-]?ops?|apprentices?|apprenticeships?|new[\s-]+grad\s+rotations?)\b'
+    # With "program" only: a rotational equipment engineer works on turbines.
+    - '\brotation(al|s)?\s+([\w&,-]+\s+){0,3}program\b'
 
 no_supervisory:
   description: Crew supervision and shift or plant management.
   patterns:
     # Federal postings use "Supervisory" as a title prefix.
-    - '\b(supervisory|supervisor)\b'
-    - '\b(shift|production|plant)\s+(supervisor|manager|lead)\b'
+    - '\b(supervisory|supervisors?)\b'
+    - '\b(shift|production|plant)\s+(supervisor|manager|lead)s?\b'
 
 no_hourly:
   description: Technician, operator, student, part-time, and temporary roles.
   patterns:
-    - '\b(technician|operator|student\s+worker|part[\s-]?time|temp(orary)?)\b'
+    - '\b(technicians?|operators?|student\s+workers?|part[\s-]?time|temps?|temporary)\b'
 
 no_sales:
   description: Quota-carrying sales and sales development.
   patterns:
-    - '\b(sales|account\s+executive|business\s+development\s+rep|sdr|bdr|quota)\b'
+    - '\b(sales|account\s+executives?|business\s+development\s+rep(resentative)?s?|sdrs?|bdrs?|quota)\b'
 
 no_recruiting_hr:
   description: Recruiting, talent, HR, and people operations.
   patterns:
-    - '\b(recruiter|talent|hr\b|people\s+ops)\b'
+    - '\b(recruiters?|recruiting|recruitment|talent|hr|human\s+resources?|people\s+(ops|operations))\b'
 
 no_marketing:
   description: Marketing roles.
@@ -106,4 +114,4 @@ no_marketing:
 no_legal:
   description: Paralegal and counsel roles.
   patterns:
-    - '\b(paralegal|counsel)\b'
+    - '\b(paralegals?|counsels?)\b'

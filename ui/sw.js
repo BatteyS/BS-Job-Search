@@ -86,12 +86,15 @@ function keeps(p, s) { return KEPT.test(p) && !(PROFILE_FILE.test(p) && !s.profi
 function path(url) { return new URL(url).pathname; }
 
 // fetch() that gives up after `ms`, and records whether the Mac answered.
-// Null when it did not, or answered with an error.
+// Null when it did not, or when only the proxy in front of it did.
 async function ask(url, init, ms) {
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), ms);
   try {
     const r = await fetch(url, { cache: "no-store", ...init, signal: stop.signal });
+    // The proxy in front of the page answering for a page that does not. A 503
+    // is the page's own: Claude is not set up.
+    if ([502, 504].includes(r.status)) { failed = Date.now(); return null; }
     answered = Date.now();
     return r;
   } catch (e) {

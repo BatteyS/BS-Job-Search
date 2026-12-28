@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import types
 
 import pytest
@@ -385,6 +386,36 @@ def test_one_change_at_a_time_and_none_under_a_working_skill(clone, template):
     assert core.update_copy(runs)["ok"]
 
 
+def test_the_quiet_fetch_holds_up_no_write(clone, template, monkeypatch):
+    monkeypatch.setattr(core, "WRITE_WAIT", 0.05)
+    fetching, finish = threading.Event(), threading.Event()
+    fetch = core._fetch_template
+
+    def slow(remote):
+        fetching.set()
+        finish.wait(10)
+        fetch(remote)
+    monkeypatch.setattr(core, "_fetch_template", slow)
+    check = threading.Thread(target=core.check_copy)
+    check.start()
+    try:
+        assert fetching.wait(10)
+        with core.writing():                                 # a tick or a status change
+            pass
+        assert not core.git_busy() and core.copy_status()["busy"]
+        with pytest.raises(core.Stop, match="checking for updates"):
+            core.update_copy()
+    finally:
+        finish.set()
+        check.join(10)
+    assert core.update_copy()["ok"]                          # both locks are free again
+    with core._exclusive():
+        with pytest.raises(core.Stop, match="update or a backup"), core.writing():
+            pass
+        with pytest.raises(core.Stop, match="already running"):
+            core.update_copy()
+
+
 # ----------------------------------------------------- a copy with a backup
 
 def test_back_up_commits_only_the_users_own_files_and_pushes_them(backed_up, tmp_path):
@@ -450,6 +481,58 @@ def test_two_machines_changing_the_same_lines_stops_with_both_kept(backed_up, tm
     assert git(backed_up, "log", "-1", "--format=%s") == "Desktop"     # kept here
     assert git(backed_up, "status", "--porcelain") == ""
     assert git(tmp_path / "backup.git", "log", "-1", "--format=%s", "main") == "Laptop"
+
+
+def test_two_machines_adding_the_same_file_with_the_same_text_goes_through(backed_up, tmp_path):
+    laptop = another_machine(tmp_path)
+    commit(laptop, "Laptop", {"digests/2026-12-28.md": "# Digest\n"})
+    git(laptop, "push", "-q")
+    write(backed_up, {"digests/2026-12-28.md": "# Digest\n"})
+    # Not committed here yet, so it still counts as work an update would write over.
+    assert core.check_copy()["backup"]["blocked"] == ["digests/2026-12-28.md"]
+
+    r = core.back_up("Desktop")
+    assert r["ok"] and r["status"]["backup"]["blocked"] == []
+    assert git(tmp_path / "backup.git", "rev-parse", "main") == head(backed_up)
+    assert (backed_up / "digests/2026-12-28.md").read_text(encoding="utf-8") == "# Digest\n"
+
+
+def test_two_machines_adding_the_same_file_differently_stops_with_both_kept(backed_up, tmp_path):
+    laptop = another_machine(tmp_path)
+    commit(laptop, "Laptop", {"digests/2026-12-28.md": "laptop\n"})
+    git(laptop, "push", "-q")
+    write(backed_up, {"digests/2026-12-28.md": "desktop\n"})
+
+    said = "digests/2026-12-28.md changed both on this machine and on another one"
+    r = core.back_up("Desktop")
+    assert not r["ok"] and said in r["message"] and "ask it to merge origin/main" in r["message"]
+    # Trying again says the same, not to back up first.
+    for again in (lambda: core.back_up(None), core.update_copy):
+        with pytest.raises(core.Stop, match=said):
+            again()
+    assert git(backed_up, "status", "--porcelain") == ""
+    assert (backed_up / "digests/2026-12-28.md").read_text(encoding="utf-8") == "desktop\n"
+    assert git(tmp_path / "backup.git", "show", "main:digests/2026-12-28.md") == "laptop"
+
+    # Merged as the message says, the next backup goes through.
+    git(backed_up, "merge", "origin/main", check=False)
+    commit(backed_up, "Both", {"digests/2026-12-28.md": "desktop\nlaptop\n"})
+    assert core.back_up(None)["ok"]
+    assert git(tmp_path / "backup.git", "rev-parse", "main") == head(backed_up)
+
+
+def test_an_update_that_adds_a_file_already_committed_here_is_merged(clone, template):
+    give_a_name(clone)
+    commit(clone, "Mine", {"scripts/x.py": "# x\n"})
+    template.release("v1.1", {"scripts/x.py": "# x\n"})
+    assert core.check_copy()["template"]["blocked"] == []
+    assert core.update_copy()["ok"]
+    # Edited since and not committed, it still stops first.
+    write(clone, {"scripts/x.py": "# edited\n"})
+    template.release("v1.2", {"scripts/x.py": "# x, newer\n"})
+    with pytest.raises(core.Stop, match="not committed"):
+        core.update_copy()
+    assert (clone / "scripts/x.py").read_text(encoding="utf-8") == "# edited\n"
 
 
 def test_an_update_brings_in_the_backup_then_the_template_then_pushes(backed_up, template,
@@ -693,6 +776,9 @@ def test_a_merge_made_in_forgejo_labels_the_copy_too(tmp_path, monkeypatch):
     # A body line that reads like a merge does not hide the merge before it.
     commit(repo, "Fix a typo\n\nMerge pull request #99 is what this follows.", {"README.md": "x\n"})
     assert core.version()["label"] == "#80"
+    # Forgejo can leave out the branch the pull request came from.
+    commit(repo, "Merge pull request 'Tidy up (#3)' (#109) into main", {"README.md": "y\n"})
+    assert core.version()["label"] == "#109"
 
 
 def test_outside_git_there_is_no_version(tmp_path, monkeypatch):

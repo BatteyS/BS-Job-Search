@@ -80,8 +80,8 @@ u.s usa business drive active
 
 # The legal and HR sentences every posting ends with, and the application form a
 # saved board page carries after "Apply for this job". Their words -- "military",
-# "employment", "attach", "select" -- are nobody's keyword, and on Redwood's
-# 2026-11-02 posting they made up a third of the GAP list.
+# "employment", "attach", "select" -- are nobody's keyword, and on one
+# posting they made up a third of the GAP list.
 BOILERPLATE = re.compile(
     r"equal (employment )?opportunit|without regard to|veteran|military|"
     r"reasonable accommodation|personal information|privacy (notice|policy|rights)|"
@@ -97,9 +97,9 @@ def strip_boilerplate(jd: str) -> str:
     sentences = re.split(r"(?<=[.!?])\s+|\n+", jd)
     return " ".join(s for s in sentences if not BOILERPLATE.search(s))
 
-# Terms that look like keywords but are just the employer's own name. Populated
-# per run from --company and the posting title, because "Black Veatch" scoring
-# as a missing keyword is noise, not a finding.
+# The words of the employer's own name. Populated per run from --company, because
+# "Alder Finch" scoring as a missing keyword is noise, not a finding. A term with
+# another word in it still counts: "energy storage" at Acme Energy is a real one.
 COMPANY_TOKENS: set[str] = set()
 
 # Multi-word terms worth catching as a unit; a bigram scan alone splits these.
@@ -170,12 +170,50 @@ def stem(w: str) -> str:
 def content_words(text: str) -> list[str]:
     """The words of normalized text that can be keywords."""
     return [w for w in text.split()
-            if w not in STOP and w not in COMPANY_TOKENS
-            and len(w) > 2 and not w.isdigit()]
+            if w not in STOP and len(w) > 2 and not w.isdigit()]
 
 
-def keyword_candidates(jd: str) -> Counter:
+def only_the_name(term: str) -> bool:
+    """Is this term nothing but words of the employer's name?"""
+    return term not in PHRASES and all(w in COMPANY_TOKENS for w in term.split())
+
+
+def name_words(company: str) -> list[str]:
+    return re.findall(r"[\w+#/]+", company.replace("&", " and "))
+
+
+def name_pattern(words: list[str]) -> str:
+    """These words of a name in a row, whatever stands between them, "&" or "and"."""
+    return r"[^\w+#/]*".join("(?:and|&)" if w.lower() == "and" else re.escape(w)
+                             for w in words)
+
+
+def cut_short_names(jd: str, company: str) -> str:
+    """The posting without the shorter forms of the employer's name: "Northwind" and
+    "Northwind Energy" for "Northwind Energy, Inc.". Only where it is written as a
+    name, and only if the posting never has it in small letters, so that "peak load"
+    at Peak Acme is still a term."""
+    words = name_words(company)
+    for n in range(len(words) - 1, 0, -1):
+        short = name_pattern(words[:n])
+        if " ".join(words[:n]).lower() in PHRASES:
+            continue
+        # An address (www.northwind.com) is in small letters whatever the name is.
+        if re.search(rf"(?<![\w.@/-]){short.lower()}(?![\w@/-]|\.\w)", jd):
+            continue
+        jd = re.sub(rf"(?<!\w){short}(?!\w)",
+                    lambda m: m[0] if m[0][0].islower() else " ", jd, flags=re.I)
+    return jd
+
+
+def keyword_candidates(jd: str, company: str = "") -> Counter:
     """Terms the posting actually leans on, weighted by how hard it leans."""
+    # The name goes first, or "Acme engineers" twice over would be a term of art.
+    # The whole name, however it is written, and then what shorter forms are left.
+    words = name_words(company)
+    if words:
+        jd = re.sub(rf"(?<!\w){name_pattern(words)}(?!\w)", " ", jd, flags=re.I)
+        jd = cut_short_names(jd, company)
     text = normalize(jd)
     counts: Counter = Counter()
 
@@ -237,9 +275,8 @@ def main() -> int:
     res_stems = {stem(w) for w in res_text.split()}
     mas_stems = {stem(w) for w in mas_text.split()}
 
-    cands = keyword_candidates(jd)
-    cands = Counter({k: v for k, v in cands.items()
-                     if not any(tok in k.split() for tok in COMPANY_TOKENS)})
+    cands = keyword_candidates(jd, args.company)
+    cands = Counter({k: v for k, v in cands.items() if not only_the_name(k)})
     # Drop single words that are subsumed by a matched phrase.
     ranked = [(t, c) for t, c in cands.most_common() if c >= 2][: args.top]
 

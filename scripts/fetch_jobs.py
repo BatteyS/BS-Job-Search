@@ -44,7 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jobspy_source  # noqa: E402  -- board settings only; JobSpy loads lazily
 import scan_config  # noqa: E402
 from fetch_posting import out_allowed  # noqa: E402
-from ats_adapters import SUPPORTED, Job, fetch_detail, iso, list_board  # noqa: E402
+from ats_adapters import SUPPORTED, Job, fetch_detail, iso, list_board, places_hidden  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _print_lock = threading.Lock()
@@ -227,40 +227,124 @@ class LocationResolver:
 
 # ---------------------------------------------------------------------- comp
 
-MONEY_RE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?\s*[kK]\b|\d{4,7})")
+# One amount, or a range: "$95,000 - 140,000", "$95-120k", "$65/hr - $85/hr". The
+# second number may leave out its $, and either may carry its unit.
+_AMOUNT = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:\s?(k)\b)?"
+_UNIT = r"(?:\s*(?:USD\b|/\s*\w+|per\s+\w+|an?\s+(?:hour|year)\b))*"
+MONEY_RE = re.compile(
+    r"\$\s?" + _AMOUNT + r"(?:(" + _UNIT + r")\s*(?:-|\u2013|\u2014|\bto\b|\band\b)\s*"
+    r"(?:USD\s*)?\$?\s?(?!401\s?\(?k)" + _AMOUNT + r")?", re.I)
+HOURLY_AFTER = re.compile(
+    r"[\s(]*(?:USD\s*)?(?:(?:/|per\b|an?\b)\s*(?:hour|hr|h)\b|hourly\b)", re.I)
+HOURLY_BEFORE = re.compile(r"\bhourly\b[^.$\n]{0,40}$", re.I)
+# Money that is not the pay: a "$20,000 sign-on bonus" read as a salary dropped
+# good jobs. Also a rate by the day, week or month, which nothing here converts.
+_EXTRA = (r"(?:bonus(?:es)?|sign(?:ing)?[\s-]?on|signing|relocation|stipend|allowance|"
+          r"reimbursement|differential|premium|overtime|on[\s-]call|additional|extra|"
+          r"commissions?|incentives?|equity|rsus?|stock|retention|referral|tuition|"
+          r"insurance|401\s?\(?k\)?|match(?:ing)?)")
+# On the same line only, and not "Bonus: 10%" or "bonus eligible" after a salary.
+EXTRA_AFTER = re.compile(
+    _UNIT + r"(?:[^\S\n]+(?!(?:plus|and|or|with|base|salary|annual(?:ly)?\s+salary|depending)\b)"
+    r"[\w-]+){0,3}?[^\S\n]+(?:" + _EXTRA + r"|minimum\s+wage)\b(?!\s*:|[\s-]+eligible)", re.I)
+# A figure right after its own label is the salary, whatever is named behind it.
+SALARY_LABEL = re.compile(r"\b(?:salary|base\s+pay|pay\s+range)(?:\s+range)?[\s:]*$", re.I)
+# The next label of a pay block set on one line: "$140,000 Sign-On Bonus: $5,000".
+LABEL_AFTER = re.compile(r"(?i:" + _UNIT + r")\s+[A-Z][\w-]*(?:[^\S\n]+[\w-]+){0,3}\s*:")
+EXTRA_BEFORE = re.compile(
+    r"\b" + _EXTRA + r"(?:[\s:(\u2013-]+(?:of|up|to|is|worth|assistance|package|program|"
+    r"amount|payment|pay|rate|an?|over))*[\s:(\u2013-]*$", re.I)
+OTHER_RATE = re.compile(
+    r"\s*(?:USD\s*)?(?:/|per\b|an?\b|each\b|every\b)\s*(?:day|shift|visit|week|wk|month|mo)\b",
+    re.I)
+HOURS_A_YEAR = 2080
 SALARY_CTX = re.compile(
     r"(salary|compensation|base pay|base salary|pay range|pay band|annual|"
     r"total cash|target cash|hiring range)", re.I)
+# What an hourly figure needs near it, more loosely than a yearly one.
+PAY_WORD = re.compile(
+    SALARY_CTX.pattern + r"|\b(?:pay|pays|paying|wages?|hourly|rate|earn(?:s|ings)?|"
+    r"paid(?!\s+(?:time|holidays?|vacations?|leave|parental|sick|family|training)))\b", re.I)
+# Money that is a cost paid back, a legal minimum or a price, in the figure's sentence.
+NOT_PAY_BEFORE = re.compile(
+    r"\b(?:minimum\s+wage(?:\s+rate)?|reimburs\w*|bill(?:ed|ing)(?:\s+rate)?|charge[sd]?)\b", re.I)
+NOT_PAY_AFTER = re.compile(
+    _UNIT + r"\s+(?:(?:is|are|will\s+be)\s+reimbursed|(?:for|towards?)\s+(?:\w+\s+){0,2}?"
+    r"(?:child\s?care|day\s?care|parking|mileage|travel|tutoring|lessons|classes|courses))\b",
+    re.I)
+SENTENCE_END = re.compile(r"[.!?;](?=\s)|\n")
 
 
-def _money(tok: str) -> float | None:
-    t = tok.replace(",", "").strip()
-    try:
-        return float(t[:-1].strip()) * 1000 if t.lower().endswith("k") else float(t)
-    except ValueError:
-        return None
+def one_space(text: str) -> str:
+    """Runs of blanks as one, keeping line ends: the patterns below take
+    minutes on a posting padded with thousands of them."""
+    return re.sub(r"\s{2,}", lambda m: "\n" if "\n" in m.group() else " ", text)
+
+
+def _money(number: str, k: str | None) -> float:
+    return float(number.replace(",", "")) * (1000 if k else 1)
+
+
+def _other_money(before: str, after: str) -> bool:
+    """Whether the figure between these two texts is money other than the pay."""
+    if EXTRA_BEFORE.search(before) or OTHER_RATE.match(after) or NOT_PAY_AFTER.match(after):
+        return True
+    if (EXTRA_AFTER.match(after) and not LABEL_AFTER.match(after)
+            and not SALARY_LABEL.search(before)):
+        return True
+    sentence = SENTENCE_END.split(before)[-1]
+    other = [m.end() for m in NOT_PAY_BEFORE.finditer(sentence)]
+    # "Mileage is reimbursed and the pay is $30/hour": the later word decides.
+    return bool(other) and not PAY_WORD.search(sentence, other[-1])
+
+
+def _hourly_pay(before: str, after: str) -> bool:
+    """Whether an hourly figure reads as the pay: a word about pay leads up to it
+    or ends its sentence, or it has a line to itself."""
+    unit = HOURLY_AFTER.match(after)
+    rest = SENTENCE_END.split(after[unit.end():] if unit else after)[0]
+    alone = not re.search(r"\w", before.split("\n")[-1] + rest)
+    return alone or bool(PAY_WORD.search(before) or PAY_WORD.search(rest))
 
 
 def parse_comp(text: str, min_hourly: int) -> tuple[int | None, int | None]:
-    """Best-effort disclosed range. Conservative: unsure -> (None, None).
+    """Best-effort disclosed range, a year. Conservative: unsure -> (None, None).
 
-    A false 'below floor' reading silently drops a good job, so only figures
-    appearing in an explicit salary context are considered.
+    A false 'below floor' reading silently drops a good job, so a figure counts
+    only near a word about pay, and an hourly one only when it says so. A small
+    figure with no unit ("Pay range: $65 - $85") counts as not stated.
     """
     if not text:
         return (None, None)
+    text = one_space(text)
+    near = [(m.start() - 120, m.end() + 220) for m in SALARY_CTX.finditer(text)]
     vals: list[float] = []
-    for m in SALARY_CTX.finditer(text):
-        window = text[max(0, m.start() - 120): m.end() + 220]
-        for mm in MONEY_RE.finditer(window):
-            v = _money(mm.group(1))
-            if v is None:
-                continue
-            if v < 1000:
-                if v >= min_hourly:
-                    vals.append(v * 2080)
-            elif 20_000 <= v <= 1_500_000:
-                vals.append(v)
+    pos = 0
+    while m := MONEY_RE.search(text, pos):
+        pay = [_money(m.group(1), m.group(2))]
+        end = m.end(2) if m.group(2) else m.end(1)
+        hourly = False
+        if m.group(4):
+            low, high = pay[0], _money(m.group(4), m.group(5))
+            if low < 1000 and m.group(5) and not m.group(2) and not m.group(3):
+                low *= 1000                         # "$95-120k"
+            elif m.group(2) and not m.group(5) and low <= high * 1000 and high < 1000:
+                high *= 1000                        # "$95k - 120"
+            # Anything else that runs downhill or jumps scale is no range:
+            # "$95,000 - 10 weeks off", "$150,000 and $20,000 sign-on".
+            if low <= high and (low < 1000) == (high < 1000):
+                pay, end = [low, high], m.end()
+                hourly = bool(HOURLY_AFTER.match(m.group(3)))
+        pos = end
+        before, after = text[max(0, m.start() - 120): m.start()], text[end: end + 80]
+        if _other_money(before, after):
+            continue
+        if pay[0] < 1000:
+            if ((hourly or HOURLY_AFTER.match(after) or HOURLY_BEFORE.search(before))
+                    and _hourly_pay(before, after)):
+                vals += [v * HOURS_A_YEAR for v in pay if v >= min_hourly]
+        elif any(a <= m.start() <= b for a, b in near):
+            vals += [v for v in pay if 20_000 <= v <= 1_500_000]
     return (int(min(vals)), int(max(vals))) if vals else (None, None)
 
 
@@ -299,17 +383,70 @@ def too_old(posted_at: str | None, cutoff) -> bool:
 # so each of those roles cost the user a read.
 YOE_PATTERNS = [
     # "5+ years of experience", "3-5 years' relevant experience"
-    re.compile(r"(\d{1,2})\s*\+?\s*(?:to|-|\u2013)?\s*\d{0,2}\s*years?['\u2019]?\s+"
+    re.compile(r"(?<![\d.,])(\d{1,2})\s*\+?\s*(?:to|-|\u2013)?\s*\d{0,2}\s*years?['\u2019]?\s+"
                r"(?:of\s+)?(?:\w+[\s,]+){0,3}?experience", re.I),
     # "8+ years of mechanical commissioning" -- the requirement is often stated
     # against a discipline, not the word "experience". This is the form that
-    # made both OpenAI roles unreadable on the first pass.
-    re.compile(r"(\d{1,2})\s*\+\s*years?\s+(?:of|in|with|as)\b", re.I),
+    # made two roles unreadable on the first pass.
+    re.compile(r"(?<![\d.,])(\d{1,2})\s*\+\s*years?\s+(?:of|in|with|as)\b", re.I),
     re.compile(r"minimum\s+of\s+(\d{1,2})\s*\+?\s*years?", re.I),
     re.compile(r"at\s+least\s+(\d{1,2})\s*\+?\s*years?", re.I),
-    re.compile(r"(\d{1,2})\s*\+?\s*years?\s+(?:of\s+)?(?:relevant|professional|"
+    re.compile(r"(?<![\d.,])(\d{1,2})\s*\+?\s*years?\s+(?:of\s+)?(?:relevant|professional|"
                r"industry|related|progressive)\b", re.I),
 ]
+# "3-5+ years" asks for 3, so a range is read as its lower end.
+YEARS_RANGE = re.compile(r"(?<![\d.,])(\d{1,2})\s*\+?\s*(?:-|\u2013|\u2014|\bto\b)\s*\d{1,2}"
+                         r"(?=\s*\+?\s*years?\b)", re.I)
+# "Must be at least 18 years of age" is a legal age, not experience.
+AGE = re.compile(r"\bmust\s+be\s+(?:at\s+least\s+|over\s+|a\s+minimum\s+of\s+)?\d{1,2}\s*\+?\s*"
+                 r"years?\b(?!\s+(?:of\s+)?experience)|"
+                 r"\d{1,2}\)?\s*\+?\s*years?['\u2019]?\s+(?:of\s+age|in\s+age|old|"
+                 r"(?:or|and)\s+(?:older|over))\b", re.I)
+# A company's own history: "Acme has 20 years of experience", "backed by 20
+# years of experience", "With 20 years of experience, we ...". Not "the ideal
+# candidate has 8 years" or a bullet "Have 8 years", which are requirements.
+HISTORY_BEFORE = re.compile(
+    r"(?:\w\s+(?:has|have|had|brings?|boasts?|offers?)|\b(?:we\u2019ve|we've)|"
+    r"\b(?:backed\s+by|built\s+on|drawing\s+on|founded\s+on|combined|collective))\s+"
+    r"(?:(?:a|an|the|our|over|more\s+than|nearly|almost|some|about|combined|collective|total|of)"
+    r"\s+)*$", re.I)
+# "Bachelor's degree and have 10+ years": a list of demands, unless "we" is in it.
+DEMAND_BEFORE = re.compile(r"\b(?:and|or|to)\s+(?:have|bring|offer)\s+(?:\w+\s+)*$", re.I)
+APPLICANT = re.compile(r"\b(?:you|candidates?|applicants?|who|someone|person|individuals?|"
+                       r"hire|must|should|ideal(?:ly)?|successful|require[sd]?|need|"
+                       r"degree|bachelor|master|diploma|minimum|qualifications?|"
+                       r"engineers?|managers?|nurses?|analysts?)\b", re.I)
+HISTORY_WITH = re.compile(r"^\W*with\s+(?:over\s+|more\s+than\s+|nearly\s+|almost\s+)?$", re.I)
+# A company's name is told from a skill ("in Java, Kubernetes") by its verb.
+HISTORY_WITH_AFTER = re.compile(
+    r"[^.;\n]{0,60}?experience[^.;,\n]{0,60},\s*(?:we\b|our\b(?!\s+(?:ideal|next|new)\b)|"
+    r"(?!You\b|Candidates?\b|Applicants?\b)[A-Z]\S*(?:\s+(?:&|and|of|[A-Z]\S*)){0,4}\s+"
+    r"(?:is|are|has|have|was|builds|provides|delivers|helps|designs|offers|serves|leads|makes|"
+    r"develops|creates|supports|operates|brings|specializes|combines|works|partners|manages|"
+    r"owns|powers|knows|understands|continues|remains)\b)")
+# "20+ years in business" and the like, only where the phrase ends: "10+ years of
+# operations experience" and "in business, finance or a related field" are demands.
+HISTORY_AFTER = re.compile(
+    r"\s*\+?\s*years?\s+(?:"
+    r"(?:in\s+business|of\s+(?:history|innovation|excellence|service|growth|operations?))"
+    r"(?:\s+and\s+(?:history|innovation|excellence|service|growth))?"
+    r"(?=\s*(?:[.;:!?)\n]|$|,(?![^.;\n]{0,80}\b(?:or|experience|fields?|related)\b)))|"
+    r"of\s+(?:history|innovation|excellence)\s+(?:in|for|across|behind)\b"
+    r"(?![^.;\n]{0,80}\bexperience\b))", re.I)
+DEMANDED = re.compile(r"\b(?:at\s+least|minimum(?:\s+of)?|must\s+have|requires?|you\s+have)\s*$",
+                      re.I)
+
+
+def _company_history(text: str, start: int, end: int) -> bool:
+    """Whether the number at start:end counts the company's years, not the user's."""
+    before = re.split(r"[.!?;:\n\u2022]", text[max(0, start - 200): start])[-1]
+    after = text[end: end + 160]
+    demand = (APPLICANT.search(before)
+              or re.match(r"\s*\+?\s*years?\s+of\s+education\b", after, re.I)
+              or (DEMAND_BEFORE.search(before) and not re.search(r"\bwe\b", before, re.I)))
+    return bool((HISTORY_AFTER.match(after) and not DEMANDED.search(before))
+                or (HISTORY_BEFORE.search(before) and not demand)
+                or (HISTORY_WITH.search(before) and HISTORY_WITH_AFTER.match(after)))
 
 
 def parse_years_required(text: str) -> tuple[int | None, int | None]:
@@ -319,10 +456,12 @@ def parse_years_required(text: str) -> tuple[int | None, int | None]:
     "preferred" one, and the LOWEST is the number worth gating on. Reading the
     highest would drop roles whose real bar the user clears. Unknown is never a
     drop -- Adzuna returns ~200-char snippets that rarely contain the
-    requirements at all.
+    requirements at all. A legal age and a company's own history are no
+    requirement.
     """
     if not text:
         return (None, None)
+    text = AGE.sub(" ", YEARS_RANGE.sub(r"\1", one_space(text)))
     vals: list[int] = []
     for pat in YOE_PATTERNS:
         for m in pat.finditer(text):
@@ -331,7 +470,7 @@ def parse_years_required(text: str) -> tuple[int | None, int | None]:
             except (TypeError, ValueError):
                 continue
             # 0 is noise; >25 is company boilerplate ("40 years in business").
-            if 1 <= n <= 25:
+            if 1 <= n <= 25 and not _company_history(text, *m.span(1)):
                 vals.append(n)
     return (min(vals), max(vals)) if vals else (None, None)
 
@@ -489,12 +628,12 @@ class DomainGate:
     A cluster can cast a wide title net on purpose -- "Manufacturing Engineer"
     is a climate role when the board it came from belongs to a climate
     company. An aggregator voids that assumption entirely: the 2026-08-19 Indeed
-    probe matched Qualcomm "Server Postsilicon Project Engineer" and Intuitive
-    Surgical "User Interaction Test Engineer" through exactly those patterns,
+    probe matched a chip maker's "Server Postsilicon Project Engineer" and a device
+    maker's "User Interaction Test Engineer" through exactly those patterns,
     34 of 104 survivors in all.
 
-    Gating on the title alone would overcorrect -- KoBold Metals "Manufacturing
-    Engineer" and Tesla "Mechanical Engineer, Infrastructure, Energy" are both
+    Gating on the title alone would overcorrect -- a mining company's "Manufacturing
+    Engineer" and a car maker's "Mechanical Engineer, Infrastructure" can both be
     wanted and neither title carries a domain word. So the gate reads the
     description too, which only works because Indeed returns the whole posting
     and phase C has already enriched the thin ones by the time this runs.
@@ -502,8 +641,8 @@ class DomainGate:
     A single match is enough, deliberately. Requiring several was measured and
     is worse: legitimate climate roles named their domain exactly once as often
     as noise did, so a higher bar cost recall and bought no precision. The
-    vocabulary in `aggregator_gate` carries the discrimination instead -- see
-    the comment beside it in clusters.yaml for the numbers.
+    vocabulary in `aggregator_gate` carries the discrimination instead; the
+    README, under the table of profile files, shows how to write one.
 
     A cluster with no `aggregator_gate` is unaffected, as are all curated
     sources.
@@ -638,9 +777,33 @@ CREATE TABLE IF NOT EXISTS boards (
 """
 
 # A board that reads fine but lists nothing, run after run, has usually moved:
-# on 2026-11-02 Amplitude, Anyscale, ClickHouse, Confluent and four other
-# employers with open roles read empty, and only unreadable boards were flagged.
+# on 2026-11-02 eight employers with open roles read empty, and only unreadable boards were flagged.
 EMPTY_RUNS_BEFORE_WARNING = 3
+
+
+def title_key(company: str, title: str, metro: str | None) -> tuple:
+    """What makes two postings the same job to a reader of the digest."""
+    return (company.lower(), re.sub(r"\W+", " ", title.lower()).strip(), metro)
+
+
+def mark_old_copies(con: sqlite3.Connection) -> None:
+    """Once per database: tell copies of an offered job from jobs that were cut.
+
+    A job counts as seen by its status: `candidate` was offered, `duplicate` is
+    a copy of one that was, `filtered` was cut and is judged again. Databases
+    from before `duplicate` existed call copies `filtered` too, and those would
+    all come back as if they were new.
+    """
+    if con.execute("PRAGMA user_version").fetchone()[0] >= 1:
+        return
+    offered = {title_key(*r) for r in con.execute(
+        "SELECT company, title, metro FROM jobs WHERE status = 'candidate'")}
+    copies = [(uid,) for uid, *job in con.execute(
+        "SELECT uid, company, title, metro FROM jobs WHERE status = 'filtered'")
+        if title_key(*job) in offered]
+    con.executemany("UPDATE jobs SET status = 'duplicate' WHERE uid = ?", copies)
+    con.execute("PRAGMA user_version = 1")
+    con.commit()
 
 
 def open_db(path: str) -> sqlite3.Connection:
@@ -652,6 +815,7 @@ def open_db(path: str) -> sqlite3.Connection:
     # Databases made before consecutive_empty existed.
     if "consecutive_empty" not in {r[1] for r in con.execute("PRAGMA table_info(boards)")}:
         con.execute("ALTER TABLE boards ADD COLUMN consecutive_empty INT DEFAULT 0")
+    mark_old_copies(con)
     return con
 
 
@@ -702,6 +866,27 @@ def board_key(c: dict) -> str:
     return c.get("token") or c.get("tenant") or c.get("base") or c["name"]
 
 
+def new_list(folder: str, dry_run: bool):
+    """The path and open file for this run's candidates.
+
+    Never an existing list: an earlier scan of the same day may hold jobs nobody
+    has scored, and no later scan offers them again. The second list of a day is
+    candidates-DATE-2.json. A dry run marks nothing as seen, so it has a file of
+    its own, which the next dry run replaces.
+    """
+    day = datetime.now().strftime("%Y-%m-%d")
+    if dry_run:
+        path = os.path.join(folder, f"dry-run-{day}.json")
+        return path, open(path, "w", encoding="utf-8")
+    n = 1
+    while True:
+        path = os.path.join(folder, f"candidates-{day}{f'-{n}' if n > 1 else ''}.json")
+        try:
+            return path, open(path, "x", encoding="utf-8")
+        except FileExistsError:
+            n += 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--clusters", help="comma-separated cluster ids")
@@ -729,7 +914,7 @@ def main() -> int:
                     help="Indeed rows per (search term, metro) query")
     ap.add_argument("--ignore-seen", action="store_true",
                     help="do not skip previously-seen jobs (for tuning filters)")
-    ap.add_argument("--dry-run", action="store_true", help="do not write to the DB")
+    ap.add_argument("--dry-run", action="store_true", help="do not write to the DB; the list goes to dry-run-DATE.json")
     ap.add_argument("--preview", nargs="?", type=int, const=15, metavar="N",
                     help="show up to N titles each cluster lets through (default 15) and "
                          "the ones its excludes drop, then stop; writes nothing")
@@ -805,7 +990,13 @@ def main() -> int:
     known: set[str] = set()
     # A preview looks at everything currently posted, seen before or not.
     if not (args.ignore_seen or preview):
-        known = {r[0] for r in con.execute("SELECT uid FROM jobs")}
+        # Only what was offered. A job cut by the cap, pay, years or a cluster's
+        # gate is judged again: the next scan may have room, or other clusters.
+        known = {r[0] for r in con.execute(
+            "SELECT uid FROM jobs WHERE status IS NOT 'filtered'")}
+    # The cities of Workday postings already looked up: their listing says only
+    # "2 Locations", and one request for each is enough.
+    places = dict(con.execute("SELECT uid, location_raw FROM jobs WHERE ats = 'workday'"))
     board_hashes = {(r[0], r[1]): r[2]
                     for r in con.execute("SELECT ats, token, list_hash FROM boards")}
 
@@ -837,6 +1028,8 @@ def main() -> int:
                 "nothing is asked for those clusters")
 
     survivors: list[Job] = []
+    unplaced: list[Job] = []       # wanted, but the listing hides some of its cities
+    elsewhere: list[Job] = []      # looked up, and in none of the user's metros
     board_rows: list[tuple] = []
     now = iso(datetime.now(timezone.utc))
 
@@ -911,6 +1104,8 @@ def main() -> int:
                                0 if jobs else 1))
 
             for j in jobs:
+                if places_hidden(j):
+                    j.location_raw = places.get(j.uid) or j.location_raw
                 if preview:
                     preview.consider(j)
                     continue
@@ -922,19 +1117,36 @@ def main() -> int:
                     st.cut_title += 1
                     continue
                 loc = locres.resolve(j.location_raw)
-                if loc is None:
+                hidden = loc is None and places_hidden(j)
+                if loc is None and not hidden:
                     st.cut_location += 1
                     continue
-                if j.posted_at:
-                    try:
-                        if datetime.fromisoformat(j.posted_at) < cutoff:
-                            st.cut_age += 1
-                            continue
-                    except ValueError:
-                        pass
+                if too_old(j.posted_at, cutoff):
+                    st.cut_age += 1
+                    continue
                 j.clusters = hits
+                if hidden:
+                    unplaced.append(j)
+                    continue
                 j.metro, j.is_remote, j.loc_penalty = loc
                 survivors.append(j)
+
+    if unplaced:
+        started = time.time()
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            list(pool.map(fetch_detail, unplaced))
+        st.detail_fetches += len(unplaced)
+        for j in unplaced:
+            loc = locres.resolve(j.location_raw)
+            if loc is None:
+                st.cut_location += 1
+                if not places_hidden(j):     # one that could not be read is asked again
+                    elsewhere.append(j)
+                continue
+            j.metro, j.is_remote, j.loc_penalty = loc
+            survivors.append(j)
+        log(f"  looked up the cities of {len(unplaced)} postings that list only a count "
+            f"[{time.time() - started:.1f}s]")
 
     log(f"phase A: {st.boards_ok} ok / {st.boards_failed} unreadable "
         f"({st.boards_empty} empty, {st.boards_unchanged} unchanged) | "
@@ -1023,7 +1235,7 @@ def main() -> int:
         started = time.time()
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             list(pool.map(fetch_detail, need))
-        st.detail_fetches = len(need)
+        st.detail_fetches += len(need)
         log(f"phase B: {len(need)} detail fetches [{time.time() - started:.1f}s]")
 
     # ---- phase C: enrich thin descriptions --------------------------------
@@ -1105,31 +1317,27 @@ def main() -> int:
         candidates.append(j)
 
     # Large employers post the same requisition several times under different
-    # IDs -- PG&E listed "Civil Project Engineer" and "Substation Project
+    # IDs -- one listed "Civil Project Engineer" and "Substation Project
     # Engineer" twice each in one run. They are genuinely separate reqs, but
     # they read as duplicates in a digest and cost scoring tokens twice, so
     # collapse them and record the count.
-    collapsed: dict[tuple, Job] = {}
+    groups: dict[tuple, list[Job]] = {}
     for j in candidates:
-        key = (j.company.lower(), re.sub(r"\W+", " ", j.title.lower()).strip(), j.metro)
-        if key in collapsed:
-            st.duplicates += 1
-            prev = collapsed[key]
-            # Keep the copy with the best text -- see SOURCE_RANK. With two
-            # aggregators in play this has to be an ordering, not the binary
-            # "anything beats Adzuna" rule it replaced. Ties break on the
-            # longer description, which is what scoring actually consumes.
-            better = (source_rank(j.ats), len(j.description)) > \
-                     (source_rank(prev.ats), len(prev.description))
-            if better:
-                j.duplicate_count = prev.duplicate_count + 1
-                collapsed[key] = j
-            else:
-                prev.duplicate_count += 1
-        else:
-            j.duplicate_count = 1
-            collapsed[key] = j
-    candidates = list(collapsed.values())
+        groups.setdefault(title_key(j.company, j.title, j.metro), []).append(j)
+    st.duplicates = len(candidates) - len(groups)
+    candidates = []
+    copies: dict[str, set[str]] = {}      # uid kept -> uids of its copies
+    for group in groups.values():
+        # Keep the copy with the best text -- see SOURCE_RANK. With two
+        # aggregators in play this has to be an ordering, not the binary
+        # "anything beats Adzuna" rule it replaced. Ties break on the
+        # longer description, which is what scoring actually consumes.
+        best = max(group, key=lambda j: (source_rank(j.ats), len(j.description)))
+        # The same opening on a second source is not a second opening, so only
+        # copies from the source kept are counted.
+        best.duplicate_count = len({j.uid for j in group if j.ats == best.ats})
+        copies[best.uid] = {j.uid for j in group}
+        candidates.append(best)
 
     # Trimming to the cap is a sampling problem, not a sort. Sorting by any
     # single key lets one group monopolize: `-loc_penalty` reversed put the
@@ -1162,15 +1370,21 @@ def main() -> int:
 
     if not args.dry_run:
         cand_uids = {j.uid for j in candidates}
+        copy_uids = {uid for j in candidates for uid in copies[j.uid]}
         rows = [(
             j.uid, j.ats, j.company, j.token, j.job_id, j.title, j.location_raw,
             j.metro, int(j.is_remote), j.loc_penalty, j.url, j.posted_at, now, now,
             ",".join(j.clusters), j.comp_min, j.comp_max,
-            "candidate" if j.uid in cand_uids else "filtered",
-        ) for j in survivors]
+            "candidate" if j.uid in cand_uids
+            else "duplicate" if j.uid in copy_uids else "filtered",
+        ) for j in survivors + elsewhere]
         con.executemany(
             "INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(uid) DO UPDATE SET last_seen=excluded.last_seen", rows)
+            "ON CONFLICT(uid) DO UPDATE SET last_seen=excluded.last_seen, "
+            "location_raw=excluded.location_raw, "
+            # Once offered, always seen, whatever a later --ignore-seen run cuts.
+            "status=CASE WHEN excluded.status = 'filtered' OR jobs.status = 'candidate' "
+            "  THEN jobs.status ELSE excluded.status END", rows)
         con.executemany(
             "INSERT INTO boards (ats, token, company, last_run, last_ok, "
             "consecutive_failures, last_count, list_hash, consecutive_empty) "
@@ -1183,7 +1397,8 @@ def main() -> int:
             "  THEN boards.consecutive_empty "
             "  WHEN excluded.consecutive_empty = 1 THEN boards.consecutive_empty+1 ELSE 0 END, "
             "last_count=excluded.last_count, list_hash=excluded.list_hash", board_rows)
-        con.commit()
+        # Committed below, once the list is on disk: a job counts as seen only
+        # when it can be read.
 
     # Only boards read this run: one replaced in companies.yaml keeps its old row.
     read = {(r[0], str(r[1])) for r in board_rows}
@@ -1196,9 +1411,8 @@ def main() -> int:
         (EMPTY_RUNS_BEFORE_WARNING,)) if r[1:3] in read]
 
     os.makedirs(args.out_dir, exist_ok=True)
-    outpath = os.path.join(args.out_dir,
-                           f"candidates-{datetime.now().strftime('%Y-%m-%d')}.json")
-    with open(outpath, "w", encoding="utf-8") as fh:
+    outpath, fh = new_list(args.out_dir, args.dry_run)
+    with fh:
         json.dump({
             "generated_at": now,
             "clusters": sorted(active),
@@ -1211,6 +1425,7 @@ def main() -> int:
                 {k: v for k, v in asdict(j).items() if k not in ("description", "detail_path")}
                 | {"description": j.description[:desc_chars]} for j in candidates],
         }, fh, indent=1, ensure_ascii=False)
+    con.commit()
     # /job-scan offers the last run's targeting as the default for the next.
     if not args.dry_run:
         with open(os.path.join(args.out_dir, "last-run.json"), "w", encoding="utf-8") as fh:

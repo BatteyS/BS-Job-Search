@@ -26,7 +26,7 @@ the letter where `cover letter` is ticked.
 
 Each digest entry has three boxes: `apply`, `skip — reason:`, and `cover letter`, which
 asks for a letter beside that role's resume. The parser is mechanical — it reports what
-the user ticked and where each file would land, letters included. Four things in its
+the user ticked and where each file would land, letters included. Five things in its
 output need a decision before any building starts:
 
 - **`CONFLICT`** — `skip` is ticked with `apply` or `cover letter`. Ask which they meant.
@@ -36,9 +36,12 @@ output need a decision before any building starts:
 - **`unmarked`** — entries with no box ticked. Usually the digest isn't fully
   triaged yet. Say how many and let them decide whether to keep going.
 - **`!!` folder note** — an existing `Applications/` folder reads as the same employer
-  under a different spelling. The real case: the digest writes *Black & Veatch* and the
-  folder is *Black and Veatch*. The parser reuses the existing folder and flags it;
+  under a different spelling. For example, the digest writes *Alder & Finch* and the
+  folder is *Alder and Finch*. The parser reuses the existing folder and flags it;
   confirm that's right rather than letting one employer split across two folders.
+- **`!!` same employer and title** — two entries are the same title, usually in two
+  cities. The first keeps the plain file name; the later one's files carry its city, as in
+  `Engineer (Denver)`. Say so, and ask whether they are two jobs or one listed twice.
 
 Show them the parsed list and get a go-ahead before building. A mis-parsed heading is much
 cheaper to catch here than after seven PDFs are filed. Read the counts back, letters
@@ -55,8 +58,13 @@ python scripts/digest_applies.py --fetch
 
 It saves each apply's posting as `<folder>/<Job Title> - posting.txt`. When the digest's
 link fails or comes back thin, it looks the role up on the employer's own board in
-`sources/companies.yaml`: that is how Redwood's posting was found on 2026-11-02, when
-LinkedIn refused it. Each role comes back saved, DEAD, or NEEDS A BROWSER OR A PASTE.
+`sources/companies.yaml`: a posting that LinkedIn refuses is
+often there. Each role comes back saved, DEAD, or NEEDS A BROWSER OR A PASTE.
+
+It takes a posting from the board only when the title is the same and it is in the
+digest's metro (for a remote role: remote, or open to the whole US), and prints the title and city it took: check them against the digest. When it says a
+posting **could be it**, show the user the title, city and link it names and ask. After a
+yes, save that one with `fetch_posting.py --url "<its link>" --out "<the role's posting path>"`.
 
 Two reasons it goes first. Dead postings drop out before you spend effort on them — on the
 first batch run, one marked role was already a 404. And the fetch failures are the roles
@@ -141,7 +149,9 @@ python scripts/build_resume.py --manifest <role.json> \
 
 Pass `--company` and `--title` **exactly as the parser reported them** — it already applied
 the same filename sanitizing the builder uses, so the paths it printed are the paths you
-get. The builder files both artifacts:
+get. For a role marked `!! same employer and title`, `--title` is the name in that note, as
+in `--title "Engineer (Denver)"`, for the letter too: the plain title would overwrite the
+other role's files. The builder files both artifacts:
 
 ```
 Applications/<Company>/<Job Title>.pdf

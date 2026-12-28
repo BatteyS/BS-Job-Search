@@ -30,6 +30,15 @@ apply to every source for that run and change nothing in the profile.
 
 ## Step 2 — fetch
 
+**First look for a list nobody has scored.** A scan offers a job once, so when an earlier
+session stopped between the fetch and the digest, its jobs are only in the list it left.
+Look at the `data/candidates-*.json` files of the last 14 days. A list is unscored when it
+has candidates and no digest names it in a `**Lists:**` line. Digests from before that line
+existed do not name theirs: count a list as scored when the digest of its date has no
+`**Lists:**` line. Tell the user what you found, and score those candidates in this run
+together with the new ones. Never delete or overwrite a list. `data/dry-run-*.json` files
+are tests of the filters, not lists to score.
+
 ```bash
 python scripts/fetch_jobs.py --clusters <comma-separated ids>
 ```
@@ -44,8 +53,9 @@ those through.
 
 A few minutes across ~190 boards plus the other sources, all fetched side by side;
 LinkedIn, paced at one query every few seconds, is usually the slowest, and every source
-and scraped board reports its time. Writes `data/candidates-YYYY-MM-DD.json`, records the
-run in `data/last-run.json` for Step 1 next time, and prints counts to stderr. No LLM
+and scraped board reports its time. Writes `data/candidates-YYYY-MM-DD.json` (a second scan
+that day writes `candidates-YYYY-MM-DD-2.json`; the last line it prints names the file),
+records the run in `data/last-run.json` for Step 1 next time, and prints counts to stderr. No LLM
 involved — every mechanical filter (metro allowlist, comp floor, posting age, title regex,
 seniority, aggregator domain gate, experience gate, dedupe) has already been applied by
 the time it returns.
@@ -77,7 +87,7 @@ Read in this order:
   says the file does not load, tell the user and score this run without outcomes.
 - `profile/clusters.yaml` — `scoring.min_score`, and each active cluster's `min_score`,
   `scoring_note`, and `default_resume`
-- `data/candidates-YYYY-MM-DD.json`
+- the candidates file the scan named, and any unscored list from Step 2
 
 With more than 40 candidates, score in batches of 25. Score every candidate — never skip
 some to save effort, then filter by threshold afterward.
@@ -128,8 +138,8 @@ If a candidate's cluster has a `scoring_note` in `clusters.yaml`, apply it as we
 **A description with nothing to score** — only the company's blurb, with no
 responsibilities or requirements — cannot be judged. LinkedIn listings come back like
 this. Find the requisition on the employer's own board first (`detect_ats.py`, or
-`probe_workday.py` for Workday) and score from that, checking its location too: on
-2026-11-02 a LinkedIn listing said Walnut Creek, and the employer's board said remote,
+`probe_workday.py` for Workday) and score from that, checking its location too:
+one LinkedIn listing named a city, and the employer's board said remote,
 Canada or USA. If it cannot be found, score it provisionally, mark it `snippet`, and say
 in Gaps what is unknown.
 
@@ -160,6 +170,7 @@ overwriting it.
 
 **Clusters:** clinical-informatics, cardiac-critical-care
 **Scanned:** 80 boards · 6,384 postings · 33 candidates after filters · 12 scored ≥60
+**Lists:** candidates-2026-08-06.json
 **Outcomes so far:** 6 tracked · 2 went forward · 3 screened out · 1 waiting
 
 > Mark each entry `apply` or `skip — reason`; these verdicts calibrate the next run's
@@ -184,12 +195,16 @@ Rules:
   each `apply` and a letter for each `cover letter`.
 - **Always state the metro**, and show the penalty for anything outside the user's top
   metro (the one with penalty 0). A role at 80 is only useful if it's obvious where it is.
+- **Lists** names every candidates file scored for this run, also when nothing in it
+  cleared the threshold. The next scan uses it to tell which lists are still unscored.
 - **Outcomes so far** takes the counts from `--outcomes`; leave the line out while nothing
   is tracked. When outcomes moved any score, add one line under it saying which way and
   why: "Scored roles demanding 5+ years down: three such applications got no answer."
-- If `duplicate_count` > 1, note "N identical reqs posted".
+- If `duplicate_count` > 1, note "N identical reqs posted". It counts openings on
+  the source the entry came from; the same opening found on another source is not counted.
 - Show comp only when disclosed. Never guess or estimate it.
-- If `stats.clipped` > 0, say so — the candidate cap was hit and something was dropped.
+- If `stats.clipped` > 0, say so — the candidate cap was hit and something was left out.
+  Those jobs are judged again at the next scan, while they are still posted.
 - If `stale_boards` is non-empty, list it under `## Warnings`. A board failing 3+ runs is
   a silent coverage hole, and has often moved: `python scripts/detect_ats.py <domain>`
   finds the new one.
@@ -219,8 +234,8 @@ is normal and often sensible. So annotate rather than exclude:
   one-line note with what came of the earlier one: "previously applied to <company>:
   heard back" — useful context for a referral or follow-up.
 
-Names won't always match a digest's spelling of the employer ("Black and Veatch" vs
-"Black & Veatch"), so compare them loosely.
+Names won't always match a digest's spelling of the employer ("Alder and Finch" vs
+"Alder & Finch"), so compare them loosely.
 
 ## Step 7 — offer to record verdicts
 

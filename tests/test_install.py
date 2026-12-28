@@ -187,18 +187,26 @@ def test_the_first_option_after_the_readme_line_counts(mac):
         assert not any(c.startswith("open ") for c in r.calls)
 
 
+# A uv that knows the certificates' new name, and one from before it, which
+# refuses the name as an option or in uv.toml.
+CERTS = {"system-certs": ("UV_SYSTEM_CERTS", ""),
+         "native-tls": ("UV_NATIVE_TLS", "--system-certs) exit 2 ;;\n  ")}
+
+
 @pytest.mark.parametrize("had", [None, '[[index]]\nurl = "https://mirror.example.com/simple"'])
-def test_a_network_that_inspects_https_gets_the_macs_certificates(mac, had):
+@pytest.mark.parametrize("key", CERTS)
+def test_a_network_that_inspects_https_gets_the_macs_certificates(mac, had, key):
     """The key goes above what uv.toml held: below, it would land in its last table."""
+    env, older = CERTS[key]
     script(mac.state / "uv", UV.replace(
-        "sync)", 'sync) [ -n "$UV_NATIVE_TLS" ] || { echo "invalid peer certificate" >&2; exit 2; };'))
+        "sync)", older + f'sync) [ -n "${env}" ] || {{ echo "invalid peer certificate" >&2; exit 2; }};'))
     toml = mac.home / ".config/uv/uv.toml"
     if had:
         toml.parent.mkdir(parents=True)
         toml.write_text(had)
     r = mac.run("--no-latex", "--no-open")
     assert r.returncode == 0 and "inspects HTTPS" in r.stdout, r.all
-    assert toml.read_text().strip() == f"native-tls = true\n{had or ''}".strip()
+    assert toml.read_text().strip() == f"{key} = true\n{had or ''}".strip()
 
 
 @pytest.mark.parametrize("site, name", [("astral.sh/uv", "uv"), ("claude.ai", "Claude Code")])

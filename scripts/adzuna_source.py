@@ -117,6 +117,9 @@ def to_job(r: dict, metro_hint: str) -> Job | None:
     # Snippet only -- flagged so the digest can say the scoring input was thin.
     j.description = "[Adzuna snippet, not the full posting]\n" + strip_html(
         r.get("description") or "")
+    # Adzuna fills in its own estimate where an advert states no pay, and marks it.
+    if str(r.get("salary_is_predicted") or "").strip().lower() in ("1", "true"):
+        return j
     for k, attr in (("salary_min", "comp_min"), ("salary_max", "comp_max")):
         v = r.get(k)
         if isinstance(v, (int, float)) and v > 0:

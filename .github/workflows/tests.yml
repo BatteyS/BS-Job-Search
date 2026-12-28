@@ -3,8 +3,9 @@
 # not installed here -- it would add minutes to every run -- so the two tests
 # that build a resume PDF are skipped; they run wherever pdflatex is.
 #
-# The last step checks that no file meant to be shared carries personal data,
-# with the same check the template export runs.
+# The last step checks that no file meant to be shared carries personal data. In
+# a copy made from the template it looks only for email addresses and phone
+# numbers, so an employer with an ordinary name does not turn a backup red.
 
 name: tests
 

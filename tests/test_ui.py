@@ -815,7 +815,7 @@ def test_skills_start_one_at_a_time_and_not_under_an_update(monkeypatch):
     runs = core.Runs()
     with core._exclusive(runs), pytest.raises(RuntimeError, match="update or a backup"):
         runs.start_skill("job-scan")
-    with core._git_lock:                       # the page's quiet fetch: it changes no file
+    with core._git_lock:                       # a page write under way: only an update or a backup stops a skill
         core.Runs().start_skill("job-scan")
 
     refused = []

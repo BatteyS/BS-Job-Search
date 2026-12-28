@@ -325,7 +325,7 @@ is in `~/Library/Logs/BS Job Search install.log`, and everything the page prints
 | Xcode's license has not been accepted | Xcode is installed but has never been opened: run `sudo xcodebuild -license accept` once. |
 | `~/.local` belongs to another user | An earlier install run with `sudo` made it root's. The installer prints the `sudo chown` command that gives it back, with your name and folder filled in. Never run the installer itself with `sudo`. |
 | A fix above starts with `sudo` | It needs an administrator of this Mac. If you are not one, ask whoever is: they can run it from their own account, or in your Terminal window after `su` and their account name. |
-| On a company network | One that inspects HTTPS breaks uv's downloads; the installer notices, and switches uv to the Mac's own certificates (`native-tls = true` in `~/.config/uv/uv.toml`). |
+| On a company network | One that inspects HTTPS breaks uv's downloads; the installer notices, and switches uv to the Mac's own certificates (`system-certs = true` in `~/.config/uv/uv.toml`; `native-tls` for an older uv). |
 | macOS asks whether Terminal may use the Desktop | Click Allow. If you did not, Job Search is in the Applications folder in your home folder, to drag where you like. |
 | Terminal runs under Rosetta | It works, but slowly. Untick Open using Rosetta in Terminal's Get Info, in Finder. |
 | macOS asks whether Job Search may use a folder | Setup is reading your resume from Downloads, Documents or the Desktop, through the page Job Search started. Click Allow. If you did not, System Settings, Privacy & Security, Files and Folders turns it on for Job Search. |
@@ -350,7 +350,7 @@ is in `%LOCALAPPDATA%\BS Job Search\install.log`.
 | winget is missing, so git cannot be installed | Some Windows 10 PCs lack it. Install [Git for Windows](https://git-scm.com/downloads/win) (its standard choices are fine), or App Installer from the Microsoft Store, which brings winget, then run the line again. |
 | PowerShell says `Program 'powershell.exe' failed to run: Access is denied` | Antivirus would not start a second PowerShell, which the line as it was once written (`powershell -ExecutionPolicy Bypass -c "irm ... \| iex"`) starts. Paste the line above as it is now: it runs in the window you paste it into. |
 | `-File install.ps1` says running scripts is disabled | Your organization sets PowerShell's policy. Use the one line instead, which runs no script file. |
-| On a company network | One that inspects HTTPS breaks uv's downloads; the installer notices, and switches uv to Windows' own certificates (`native-tls = true` in `%APPDATA%\uv\uv.toml`). |
+| On a company network | One that inspects HTTPS breaks uv's downloads; the installer notices, and switches uv to Windows' own certificates (`system-certs = true` in `%APPDATA%\uv\uv.toml`; `native-tls` for an older uv). |
 | Job Search does not open the page | Its window, minimized in the taskbar, says why: click it. |
 | Job Search cannot find its folder | The copy was moved or renamed: run `powershell -ExecutionPolicy Bypass -File install.ps1` in its folder. |
 | The browser asks whether to open the link | That is the Launch button on seanbattey.com: allow it. The browser may name Windows PowerShell, which runs Job Search's opener. |
@@ -441,8 +441,10 @@ what the page's **Set up** button does, as a conversation in the terminal.
 
 **Check.** `uv run python scripts/doctor.py` prints each check as `ok`, `MISSING` with
 the fix for your system, `DRAFT` for a file `/setup` wrote that you have not finished
-reviewing, or `optional` for something only some features need. It reads files and runs
-local tools only, and changes nothing. The page's Setup tab shows the same checks.
+reviewing, `optional` for something only some features need, or `NOTE` for something to
+know that stops nothing: lines of `master.md` no resume can use, or a page that cannot use
+Claude Code, which only its skill buttons need. It reads files and runs local tools only,
+and changes nothing. The page's Setup tab shows the same checks.
 
 #### LaTeX
 
@@ -475,6 +477,17 @@ You can write them by hand instead, starting from an example.
 
 Setup also adds your API keys, the employers you most want to work for, and any scraped
 boards you choose, then tunes the role clusters against real postings.
+
+A cluster with broad title patterns can bring in employers from unrelated fields, because
+Adzuna and the scraped boards return anyone whose title matches. To stop that, give the
+cluster an `aggregator_gate` in `clusters.yaml`: a list of patterns, written like
+`include`, at least one of which must appear in the posting's title or description.
+Company boards and USAJOBS are not held to it, and a cluster without one keeps everything.
+
+```yaml
+    aggregator_gate:
+      - '\b(hospital|clinic|health\s+system)\b'
+```
 
 **`contact.local.md` never syncs.** It is the only file holding
 personal contact details, which is what lets the repository stay scrubbed, so it is
@@ -813,8 +826,12 @@ which the page's **Update** does neither of. Read the diff, run the tests, and c
 uv run --group test pytest
 ```
 
-They use the example profiles and temporary files only, never your own profile or the
-network. The two that build a resume PDF are skipped where `pdflatex` is missing.
+They use the example profiles and temporary files, never the network. One reads files of
+yours: it looks through the template's files for email addresses and phone numbers,
+yours from `content/contact.local.md` included, and sends nothing anywhere. Tests whose
+tool is missing are skipped: `pdflatex` for those that build a resume PDF, Node for those
+that run the page's code, and PowerShell 7 (`pwsh`) for those that run the Windows
+installer.
 
 ## License
 

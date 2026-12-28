@@ -52,9 +52,8 @@ worth having for interview prep. Exit codes:
 **Before a browser or a paste, try the employer's own board.** A LinkedIn or aggregator
 link that fails or comes back thin is usually also on the employer's Greenhouse, Lever,
 Ashby, or Workday board: `detect_ats.py` finds the board, and `probe_workday.py` finds a
-Workday one. On 2026-11-02 LinkedIn refused Redwood's posting, and Redwood's Greenhouse
-board had it. Check the location there as well, since the listing and the board can
-disagree: one LinkedIn listing said Walnut Creek, and the employer's board said remote.
+Workday one. Check the location there as well, since the listing and the board can
+disagree: one LinkedIn listing named a city, and the employer's board said remote.
 
 Then actually read it. What the first qualification demands, what the responsibilities
 emphasize, and the vocabulary the employer uses for the work.
@@ -213,7 +212,10 @@ find more. That message means you under-asked.
 Once the right bullets are chosen, reword them in the posting's vocabulary via `text`.
 
 - The builder can only **replace** a bullet that already exists. It cannot add one.
-- A match hitting zero or several bullets is a **hard error**, never a silent no-op.
+- A match hitting zero or several bullets is a **hard error**, never a silent no-op. So is
+  a bullet named twice, which would print twice.
+- A rewrite with a **number its bullet lacks**, in digits or words, stops the build. It does
+  not check wording, and only prints `check:` for an amount with no figure, such as "half".
 - **Write `text` the way `master.md` is written.** Plain text for a plain-text file — the
   builder escapes it. For a LaTeX-source file, `text` carries its own escapes (`\$11M`,
   `M\&V`, `10\%`) and unescaped specials are rejected, because `%` comments out the rest
@@ -309,7 +311,10 @@ or a section that reads oddly. Check:
 ## Step 6 — report
 
 Variant, what landed, **every rewrite old → new**, anything trimmed, gaps found against the
-posting, and where the files landed.
+posting, and where the files landed. Pass on three things the build prints: the lines of
+`master.md` that **cannot be read**, since they are on no resume until the user fixes them;
+the sections it lists as **not on it**; and each **`check:`** line, with what you found when
+you compared that rewrite with the original.
 
 End with one line: once it is sent, mark it `applied` in the page's Applications tab, so
 later scans learn what came of it. Do not mark it yourself; only the user knows when it

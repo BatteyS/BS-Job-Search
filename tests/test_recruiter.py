@@ -18,7 +18,7 @@ def test_recruiter_openings_are_flagged(opening):
 
 
 @pytest.mark.parametrize("text", [
-    "Redwood Materials is deploying large-scale battery energy storage systems.",
+    "Acme Storage is deploying large-scale battery energy storage systems.",
     "As a consultant you will support our clients across utilities and industry.",
     "You will work with our client teams on interconnection studies.",
     "",

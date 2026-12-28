@@ -105,12 +105,12 @@ def slugs_from_domain(domain: str) -> list[str]:
     """Token candidates derived from the web domain.
 
     Board tokens follow the BRAND, not the legal name, and the domain is the
-    best available proxy for the brand. Measured examples this recovers, none
-    of which any name-based generator can produce:
+    best available proxy for the brand. Examples of what this recovers (names
+    made up), none of which any name-based generator can produce:
 
-        eh2.com          -> eh2          (Electric Hydrogen)
-        cfs.energy       -> cfsenergy    (Commonwealth Fusion Systems)
-        ethree.com       -> ethree       (Energy and Environmental Economics)
+        qh2.com          -> qh2          (Quartz Hydrogen)
+        bgs.energy       -> bgsenergy    (Birch Grid Systems)
+        cthree.com       -> cthree       (Cedar Climate Consulting)
 
     Cheap to try and, because every candidate is still verified against a live
     board, a wrong guess costs one HTTP request rather than a bad entry.
@@ -128,10 +128,10 @@ def slugs_from_domain(domain: str) -> list[str]:
         if s and s not in out and 1 < len(s) <= 40:
             out.append(s)
 
-    add(stem.replace(".", "").replace("-", ""))   # sublime-systems -> sublimesystems
+    add(stem.replace(".", "").replace("-", ""))   # birch-systems -> birchsystems
     add(stem.replace(".", "-"))
-    add(parts[0])                                  # eh2.com -> eh2
-    # cfs.energy -> cfsenergy: a non-generic TLD is often part of the brand.
+    add(parts[0])                                  # qh2.com -> qh2
+    # bgs.energy -> bgsenergy: a non-generic TLD is often part of the brand.
     if tld not in {"com", "net", "org", "io", "ai", "co", "us", "inc"}:
         add(stem.replace(".", "").replace("-", "") + tld)
     return out
@@ -154,9 +154,8 @@ def slugs_for(name: str) -> list[str]:
         add("".join(kept))
         add("-".join(kept))
     # Deliberately NO bare first-word fallback. It produced confident false
-    # positives on the first run: "Electric Hydrogen" -> ashby/electric (an
-    # unrelated software company) and "Radiant Nuclear" -> ashby/radiant (a
-    # UK company in Gloucestershire). A wrong token is worse than a missing
+    # positives on the first run, of the kind "Quartz Hydrogen" -> ashby/quartz (an
+    # unrelated software company). A wrong token is worse than a missing
     # one -- it silently pollutes every nightly scan.
     return out[:6]
 
@@ -183,8 +182,8 @@ def count_jobs(ats: str, payload: bytes) -> int | None:
 def probe(ats: str, token: str, retries: int = 3) -> int | None:
     """Probe one board. Retries transient failures.
 
-    Without this, a bulk run silently mis-reports: Electric Hydrogen resolved to
-    greenhouse/eh2 when probed alone but came back "unresolved" during a
+    Without this, a bulk run silently mis-reports: one employer resolved to its
+    board when probed alone but came back "unresolved" during a
     399-company sweep, because 16 workers hammering one host produce timeouts
     and throttling that are indistinguishable from "no such board". A false
     negative here is expensive -- it drops a real employer from the scan.
@@ -233,8 +232,8 @@ def resolve(entry: str) -> Result:
             # company not currently hiring; accept it only if nothing better turns up.
             if n is not None and n > 0:
                 res.ats, res.token, res.job_count = ats, token, n
-                # A token that drops words from the company name ("Haven Energy"
-                # -> haven) collides far more often. In the 2026-08-06 run, 3 of
+                # A token that drops words from the company name ("Birch Energy"
+                # -> birch) collides far more often. In the 2026-08-06 run, 3 of
                 # 9 such matches were the wrong company -- a 33% error rate,
                 # versus near zero for full-name tokens. Flag them for review.
                 full = re.sub(r"[^a-z0-9]", "", name.lower())
@@ -310,9 +309,8 @@ def main() -> int:
     for r in sorted(missing, key=lambda r: r.name.lower()):
         lines.append(f"  - {json.dumps(r.name)}   # tried: {', '.join(r.tried)}")
     # Carry the existing manual block through verbatim. Regeneration silently
-    # destroyed it twice -- taking with it every Workday/SuccessFactors employer
-    # (Black & Veatch, PG&E, CLEAResult, Ameresco...), which are exactly the
-    # ones this resolver cannot find and which took manual work to verify.
+    # destroyed it twice -- taking with it every Workday/SuccessFactors employer,
+    # which are exactly the ones this resolver cannot find and which took manual work to verify.
     manual_block = ""
     try:
         prev = Path(args.out).read_text(encoding="utf-8")

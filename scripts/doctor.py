@@ -5,9 +5,10 @@ Run it first on a new machine, and whenever something stops working:
     python scripts/doctor.py
 
 Each line is one check: `ok`, `MISSING` with the fix for this operating system,
-`DRAFT` for a file /setup wrote that has not been reviewed yet, or `optional` for
-something only some features need. It reads files and runs
-local tools only -- no network -- and changes nothing. Exit code 1 means a
+`DRAFT` for a file /setup wrote that has not been reviewed yet, `optional` for
+something only some features need, or `NOTE` for something to know that stops
+nothing: lines of master.md no resume can use, or a page that cannot use Claude Code,
+which only its skill buttons need. It reads files and runs local tools only -- no network -- and changes nothing. Exit code 1 means a
 required check failed.
 """
 
@@ -138,6 +139,20 @@ def check_latex() -> None:
 # ---------------------------------------------------------------- profile
 
 
+def filters_problem(filters) -> str | None:
+    """None if filters.yaml has the shape the scan reads, else what is wrong. It
+    can load and still hold a list, or one word, where settings belong."""
+    if not isinstance(filters, dict):
+        return "it holds no settings by name, such as `metros:`"
+    for key in ("metros", "remote", "sources"):
+        if not isinstance(filters.get(key) or {}, dict):
+            return f"`{key}` holds no settings by name"
+    for name, metro in (filters.get("metros") or {}).items():
+        if not isinstance(metro or {}, dict):
+            return f"`{name}` under `metros` holds no settings by name"
+    return None
+
+
 def check_profile() -> dict:
     """The user's own files. Returns filters.yaml, parsed, for the source checks."""
     setup = "run /setup in Claude Code, which interviews you and writes it"
@@ -172,8 +187,8 @@ def check_profile() -> dict:
     if not os.path.exists(master):
         report("MISSING", rel(master), "every resume fact lives here", setup)
     else:
-        from build_resume import check_dates, master_format, normalize_sections, parse_master
-        front, entries = parse_master(master)
+        from build_resume import check_dates, master_format, normalize_sections, read_master
+        front, entries, unread = read_master(master)
         normalize_sections(entries)
         mode, _ = master_format(master, front)
         roles = sum(1 for e in entries if e.section == "Experience")
@@ -181,9 +196,15 @@ def check_profile() -> dict:
         try:
             check_dates(entries)
             shape = f"{roles} roles, {bullets} bullets, read as {mode}"
+            if unread:
+                shape += (f"; {len(unread)} line{'s' if len(unread) > 1 else ''} it cannot "
+                          f"read, so on no resume: {'; '.join(unread)}")
             if draft(master):
                 report("DRAFT", rel(master), f"written by /setup, not yet reviewed ({shape})",
                        review)
+            elif unread:
+                report("NOTE", rel(master), shape, "start each bullet with - [P1], - [P2], "
+                       "- [P3] or - [S], and each heading with # or ##")
             else:
                 report("ok", rel(master), shape)
         except SystemExit as e:
@@ -248,6 +269,11 @@ def check_profile() -> dict:
         filters = yaml.safe_load(open(filters_path, encoding="utf-8")) or {}
     except Exception as e:                                       # noqa: BLE001
         report("MISSING", rel(filters_path), f"does not load: {e}", "fix the line it names")
+        return {}
+    problem = filters_problem(filters)
+    if problem:
+        report("MISSING", rel(filters_path), problem,
+               "write it as in examples/nurse-sacramento/filters.yaml")
         return {}
     metros = filters.get("metros") or {}
     blind = [k for k, m in metros.items() if not (m or {}).get("search_as")]

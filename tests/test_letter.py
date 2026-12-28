@@ -106,3 +106,21 @@ def test_a_heading_under_keep_out_stays_kept_out(tmp_path):
 def test_a_posting_quote_does_not_start_or_end_inside_a_number_or_word(sources, quote, found):
     sources.posting = "requires 15 years of work on 150,000 homes."
     assert bool(sources.resolve("posting", quote)[0]) == found
+
+
+def test_amounts_in_words_need_a_source_too(sources):
+    text = "I saved a million dollars, cut costs by half and trained a hundred nurses."
+    _, errors, warnings = check({"paragraphs": [{"text": text}]}, sources)
+    assert any("100, 1000000 appear(s) in none" in e for e in errors), errors
+    assert any("half appear(s) in none" in w for w in warnings), warnings
+    said = [{"user": "I saved $1M, halved costs and trained 100 nurses"}]
+    _, errors, warnings = check({"paragraphs": [{"text": text, "sources": said}]}, sources)
+    assert errors == [] and not any("half" in w for w in warnings)
+
+
+def test_a_number_in_words_matches_its_digits(sources):
+    letter = {"paragraphs": [{"text": "I trained twenty-five nurses.",
+                              "sources": [{"user": "25 nurses"}]}]}
+    assert check(letter, sources)[1] == []
+    letter["paragraphs"][0]["sources"] = [{"user": "20 nurses on 5 units"}]
+    assert any("25" in e for e in check(letter, sources)[1])

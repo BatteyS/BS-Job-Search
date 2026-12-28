@@ -13,15 +13,6 @@ const DEMO = window.DEMO || null;
 // Whether this tab is on the Mac itself, or on another device, a phone through
 // Tailscale (ui/phone.py): what the page says to do depends on it.
 const ON_MAC = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
-// On a phone (this page reached over Tailscale, at a .ts.net address), the SB
-// mark also carries this page's address after "#phone=job-search@", the part
-// of a link a browser never sends to a server: seanbattey.com keeps it in the
-// phone's own storage, and its Launch button opens this page on that phone
-// from then on. The link's rel="noreferrer" keeps it from the site's server too.
-if (location.protocol === "https:" && location.hostname.endsWith(".ts.net")) {
-  const mark = $(".brand-mark-link");
-  if (mark) mark.href = "https://seanbattey.com/#phone=job-search@" + encodeURIComponent(location.origin + "/");
-}
 // Through the gated listener (ui/gate.py): signed in at a web server, and
 // nothing is kept on this device.
 const GATED = document.documentElement.hasAttribute("data-gated");
@@ -44,6 +35,10 @@ if (COPY) {
 }
 const NEEDS_MAC = "Your Mac is not answering, so this cannot be saved. It needs the Mac awake and Tailscale on; this page picks up by itself once it answers.";
 const WRITE_WAIT = 12000;   // ms a change waits for the Mac: one that is asleep never answers
+// These run git or ask Claude on the Mac, which can take minutes on a slow line.
+const SLOW = /^\/api\/(copy\/(check|update|backup|link)|usage\/check)$/;
+const SLOW_WAIT = 10 * 60 * 1000;
+const slowCalls = new Set();   // the ones under way, given up once the Mac is seen to be away (beat)
 
 // An error stays until the next message. On a phone, where the line is a
 // toast over the page (style.css), it goes after eight seconds, or on a tap.
@@ -62,11 +57,13 @@ async function api(path, opts = {}) {
   const write = (opts.method || "GET").toUpperCase() !== "GET";
   // Through the gate nothing is cut off: an update or a backup runs for minutes.
   const ctl = write && !ON_MAC && !GATED && window.AbortController ? new AbortController() : null;
-  const timer = ctl && setTimeout(() => ctl.abort(), fromPhone ? 3000 : WRITE_WAIT);
+  const slow = ctl && SLOW.test(path) && !serverGone;
+  const timer = ctl && setTimeout(() => ctl.abort(), slow ? SLOW_WAIT : fromPhone ? 3000 : WRITE_WAIT);
+  if (slow) slowCalls.add(ctl);
   let r;
   try { r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, ...(ctl ? { signal: ctl.signal } : {}) }); }
   catch (e) { throw new Error(GATED ? GATE_GONE : write && !ON_MAC ? NEEDS_MAC : e.message); }
-  finally { if (timer) clearTimeout(timer); }
+  finally { if (timer) clearTimeout(timer); slowCalls.delete(ctl); }
   noteServed(r);
   if (!r.ok) {
     let msg = r.statusText, current = null;
@@ -291,7 +288,18 @@ function entryCard(date, e) {
     }
   }
   apply.onchange = () => save({ apply: apply.checked });
-  skip.onchange = () => save({ skip: skip.checked, skip_reason: reason.value });
+  // Pressing the skip box leaves the reason field first, which ticks the box and
+  // saves it, and the click then unticks it. So a press on an empty box ticks it.
+  const skipLabel = el("label", {}, skip, "skip");
+  let pressed = null;       // what the box showed when it was pressed
+  skipLabel.onpointerdown = () => { pressed = skip.checked; };
+  skip.onkeydown = () => { pressed = null; };
+  skip.onchange = () => {
+    const already = pressed === false && !skip.checked;
+    pressed = null;
+    if (already) { skip.checked = true; return; }
+    save({ skip: skip.checked, skip_reason: reason.value });
+  };
   letter.onchange = () => save({ letter: letter.checked });
   const saveReason = () => { if (reason.value !== (e.skip_reason || "")) save({ skip_reason: reason.value, ...(reason.value && !skip.checked ? { skip: (skip.checked = true) } : {}) }); };
   reason.onblur = saveReason;
@@ -300,7 +308,7 @@ function entryCard(date, e) {
   waiting();
   card.append(el("div", { class: "marks" },
     el("label", {}, apply, "apply"),
-    el("label", {}, skip, "skip"),
+    skipLabel,
     reason,
     el("label", {}, letter, "cover letter"),
     wait,
@@ -344,6 +352,7 @@ async function showVerdicts(date, out) {
 
 let apps = null;          // what /api/applications answers
 let appOpen = "all";      // the table of every application, or one folder's name
+let appFile = null;       // the document shown in that folder, kept through a redraw
 
 // The statuses that mean a person answered with interest.
 const ANSWERED = new Set(["heard back", "interviewing", "offer", "accepted"]);
@@ -352,7 +361,7 @@ async function loadApplications() {
   try { apps = await api("/api/applications"); } catch (e) { say(e.message, true); return; }
   // Changes made on this phone that the Mac has not taken yet show as made.
   for (const o of outbox) if (o.kind === "status" && !o.conflict) localStatus(apps, o.body);
-  if (appOpen !== "all" && apps.folders.some(f => f.company === appOpen)) openApplication(appOpen);
+  if (appOpen !== "all" && apps.folders.some(f => f.company === appOpen)) openApplication(appOpen, appFile);
   else openTracker();
 }
 
@@ -405,7 +414,7 @@ function openTracker() {
       : el("p", { class: "muted" }, "Nothing yet. A tailored resume shows up here: mark it applied once you send it."));
 }
 
-function openApplication(company) {
+function openApplication(company, shown = null) {
   const f = apps.folders.find(x => x.company === company);
   if (!f) { openTracker(); return; }
   appOpen = company;
@@ -416,7 +425,7 @@ function openApplication(company) {
   for (const file of f.files) {
     const url = fileUrl(f.company, file.name);
     const link = file.viewable
-      ? el("a", { href: "#", onclick: ev => { ev.preventDefault(); showFile(viewer, url, file.name); } }, file.name)
+      ? el("a", { href: "#", onclick: ev => { ev.preventDefault(); appFile = file.name; showFile(viewer, url, file.name); } }, file.name)
       : el("span", { class: "muted" }, file.name);
     files.append(el("li", {}, link, el("small", {}, `${file.modified} · ${fmtSize(file.size)}`)));
   }
@@ -424,7 +433,8 @@ function openApplication(company) {
     ...(f.employer ? [...appProblems(), el("div", { class: "tracker" }, ...f.roles.map(r => statusRow(r, false)))] : []),
     f.on_disk ? files : el("p", { class: "muted" }, `Its files are not on this machine: Applications/ stays on the machine that filed it, and ${apps.file} goes everywhere.`),
     viewer);
-  const first = f.files.find(x => x.viewable && x.name.endsWith(".pdf")) || f.files.find(x => x.viewable);
+  const first = f.files.find(x => x.viewable && x.name === shown) || f.files.find(x => x.viewable && x.name.endsWith(".pdf")) || f.files.find(x => x.viewable);
+  appFile = first ? first.name : null;
   if (first) showFile(viewer, fileUrl(f.company, first.name), first.name);
 }
 
@@ -522,6 +532,7 @@ function fileUrl(company, name) {
 }
 
 async function showFile(viewer, url, name) {
+  const mine = viewer.asked = {};   // the newest one asked for: an older answer draws nothing
   // A phone shows only a framed PDF's first page, so a link opens all of it,
   // and where the device can share files, Share hands the whole PDF to its
   // share sheet: Quick Look, Save to Files, Print, Mail. The file is fetched
@@ -542,8 +553,9 @@ async function showFile(viewer, url, name) {
   viewer.replaceChildren(el("p", { class: "muted" }, "Loading…"));
   try {
     const text = await api(url);
+    if (viewer.asked !== mine) return;
     viewer.replaceChildren(name.endsWith(".md") ? el("div", { class: "md", html: markdown(text) }) : el("pre", { class: "text" }, text));
-  } catch (e) { viewer.replaceChildren(el("p", { class: "muted" }, e.message)); }
+  } catch (e) { if (viewer.asked === mine) viewer.replaceChildren(el("p", { class: "muted" }, e.message)); }
 }
 
 function fmtSize(n) { return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`; }
@@ -703,7 +715,7 @@ function attachRun(run, live) {
     ended = true; clearTimeout(retry);
     st.textContent = status; st.className = "st " + status;
     document.removeEventListener("visibilitychange", wake);
-    if (loaded.digests && currentDigest) openDigest(currentDigest);
+    refreshSoon("digest");
   };
   const follow = () => {
     if (ended || es) return;
@@ -787,7 +799,7 @@ async function attachClaudeRun(run) {
     // and what it filed, here.
     if (!mine || (s === "idle" && WORKING.includes(was))) {
       if (loaded.digests) loadDigests();
-      if (loaded.applications) loadApplications();
+      refreshSoon("applications");
       setupState();
       if (state.replayed) showFiled();
     }
@@ -927,13 +939,17 @@ function cardView(runId, card) {
     box.append(el("h4", {}, "Allow this command?"));
     box.append(el("p", { class: "small" }, "This command names files that are part of how the job search itself runs, and could change them. A job posting cannot ask for this. Approve only if you asked for it."));
   }
+  else if (card.guard) {
+    box.append(el("h4", {}, "Allow this command?"));
+    box.append(el("p", { class: "small" }, "This command names your profile, resume facts or stories, and could change them without showing the text here. Approve only if you asked for it."));
+  }
   else {
     // A command is shown in full below, so only a file or another tool's summary goes here.
     box.append(el("h4", {}, `Allow ${card.tool}?`));
     const sub = command ? "" : (card.file || card.summary || "");
     if (sub) box.append(el("div", { class: "muted small" }, sub));
   }
-  if (command) box.append(el("pre", { class: "text" }, input.command || ""), input.description ? el("div", { class: "muted small" }, input.description) : null);
+  if (command) box.append(el("pre", { class: "text" }, input.command || ""), input.description ? el("div", { class: "muted small" }, input.description) : "");
   else if (card.tool === "Edit") box.append(el("div", { class: "diff" }, el("div", {}, el("div", { class: "label" }, "Replace"), el("pre", { class: "text old" }, input.old_string || "")), el("div", {}, el("div", { class: "label" }, "With"), el("pre", { class: "text new" }, input.new_string || ""))));
   else if (card.tool === "Write") box.append(el("pre", { class: "text new" }, input.content || ""));
   else box.append(el("pre", { class: "text" }, JSON.stringify(input, null, 2)));
@@ -1512,8 +1528,27 @@ function inline(s) {
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
     .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,;:]|$)/g, "$1<i>$2</i>")
     // Both kinds of link in one pass, so a tag made here is never matched again.
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)|(^|[\s(])(https?:\/\/[^\s)<]+)/g, (_, text, href, before = "", bare) =>
+    // An address may hold a (pair), and a bare one leaves out what ends the
+    // sentence, but not the ; of an &amp; that esc() wrote.
+    .replace(/\[([^\]]+)\]\((https?:(?:\([^()\s]*\)|[^)\s])+)\)|(^|[\s(])(https?:\/\/(?:&\w+;|\([^()\s<]*\)|[^\s)<])+?)(?=[.,;:!?]*(?:[\s)<]|$))/g, (_, text, href, before = "", bare) =>
       `${before}<a href="${href || bare}" target="_blank" rel="noopener">${text || bare}</a>`);
+}
+
+// List items as HTML, numbered or not as they were written, each with the
+// items indented under it as a list of its own.
+function listHtml(items) {
+  let html = "";
+  while (items.length) {
+    const start = items[0].number, numbered = start !== null;
+    let list = "";
+    while (items.length && (items[0].number !== null) === numbered) {
+      const item = items.shift(), under = [];
+      while (items.length && items[0].indent >= item.indent + 2) under.push(items.shift());
+      list += "<li>" + inline(item.text.replace(/^\[([ xX])\]\s*/, (_, c) => c === " " ? "☐ " : "☑ ")) + listHtml(under) + "</li>";
+    }
+    html += numbered ? `<ol${start === 1 ? "" : ` start="${start}"`}>${list}</ol>` : `<ul>${list}</ul>`;
+  }
+  return html;
 }
 
 function markdown(text) {
@@ -1536,7 +1571,7 @@ function markdown(text) {
     if (line.startsWith("<!--")) { flush(); while (i < lines.length && !lines[i].includes("-->")) i++; i++; continue; }
     if (line.startsWith("> ")) { flush(); const q = []; while (i < lines.length && lines[i].startsWith(">")) q.push(lines[i++].replace(/^>\s?/, "")); out.push("<blockquote>" + markdown(q.join("\n")) + "</blockquote>"); continue; }
     if (line.startsWith("|")) {
-      flush(); const rows = []; while (i < lines.length && lines[i].startsWith("|")) rows.push(lines[i++]);
+      flush(); const rows = []; while (i < lines.length && lines[i].startsWith("|")) rows.push(lines[i++].trim());
       const cells = r => r.replace(/\\\|/g, "\u0000").replace(/^\||\|$/g, "").split("|").map(c => c.trim().replace(/\u0000/g, "|"));
       const body = rows.filter(r => !/^\|[\s:|-]+\|$/.test(r));
       out.push("<table>" + body.map((r, k) => "<tr>" + cells(r).map(c => `<${k ? "td" : "th"}>${inline(c)}</${k ? "td" : "th"}>`).join("") + "</tr>").join("") + "</table>"); continue;
@@ -1544,11 +1579,11 @@ function markdown(text) {
     if (/^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
       flush(); const items = [];
       while (i < lines.length && (/^\s*([-*]|\d+\.)\s+/.test(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && items.length))) {
-        if (/^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""));
-        else items[items.length - 1] += " " + lines[i].trim();
+        if ((m = lines[i].match(/^(\s*)(?:[-*]|(\d+)\.)\s+(.*)$/))) items.push({ indent: m[1].replace(/\t/g, "    ").length, number: m[2] ? Number(m[2]) : null, text: m[3] });
+        else items[items.length - 1].text += " " + lines[i].trim();
         i++;
       }
-      out.push("<ul>" + items.map(t => "<li>" + inline(t.replace(/^\[([ xX])\]\s*/, (_, c) => c === " " ? "☐ " : "☑ ")) + "</li>").join("") + "</ul>"); continue;
+      out.push(listHtml(items)); continue;
     }
     if (!line.trim()) { flush(); i++; continue; }
     para.push(line); i++;
@@ -1573,7 +1608,8 @@ let HEALTH = null, serverGone = false, restarting = false, gonePoll = null;
 // worker takes a fresh snapshot and the page redraws what it has loaded.
 
 let fromPhone = null;      // when the copy being shown was saved, while the Mac has not answered
-let refreshTimer = null, refreshWanted = false;
+let refreshTimer = null;
+const refreshWanted = new Set();   // what to redraw, by the names in refreshSoon()
 
 function noteServed(r) {
   if (!COPY || fromPhone || r.headers.get("X-Served-From") !== "phone") return;
@@ -1600,19 +1636,25 @@ function macBack() {
 }
 
 // Redraw what is loaded from what the Mac says now: the digests and the one
-// open, the applications, the profile list, and the runs. Not while something
-// is being typed: then once it is left.
-function refreshSoon() { refreshWanted = true; clearTimeout(refreshTimer); refreshTimer = setTimeout(refreshViews, 400); }
+// open, the applications, the profile list, and the runs, or only those named.
+// Not while something is being typed: then once it is left.
+function refreshSoon(...views) {
+  for (const v of views.length ? views : ["digests", "digest", "applications", "profile", "runs"]) refreshWanted.add(v);
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(refreshViews, 400);
+}
 function typing() { const a = document.activeElement; return !!a && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName); }
 async function refreshViews() {
-  if (!refreshWanted || typing()) return;
-  refreshWanted = false;
-  if (loaded.digests) { await loadDigests(); if (currentDigest) await openDigest(currentDigest); }
-  if (loaded.applications) loadApplications();
-  if (loaded.profile) loadProfile();
-  if (loaded.runs) loadRuns();
+  if (!refreshWanted.size || typing()) return;
+  const views = new Set(refreshWanted);
+  refreshWanted.clear();
+  if (loaded.digests && views.has("digests")) await loadDigests();
+  if (loaded.digests && views.has("digest") && currentDigest) await openDigest(currentDigest);
+  if (loaded.applications && views.has("applications")) loadApplications();
+  if (loaded.profile && views.has("profile")) loadProfile();
+  if (loaded.runs && views.has("runs")) loadRuns();
 }
-document.addEventListener("focusout", () => { if (refreshWanted) setTimeout(refreshViews, 300); });
+document.addEventListener("focusout", () => { if (refreshWanted.size) setTimeout(refreshViews, 300); });
 
 if (COPY) navigator.serviceWorker.addEventListener("message", e => {
   const m = e.data || {};
@@ -1682,6 +1724,7 @@ async function beat() {
   }
   if (restarting || serverGone) return;
   serverGone = true;
+  for (const ctl of slowCalls) ctl.abort();
   serverBanner(fromPhone ? copyText() : goneText(), !fromPhone);
   // Off the Mac each miss costs the whole wait, so ask less often.
   gonePoll = setInterval(heartbeat, ON_MAC ? 5000 : 15000);
@@ -1724,6 +1767,25 @@ const outboxEl = $("#outbox");
 let outbox = [];
 try { outbox = JSON.parse(localStorage.getItem(OUTBOX_KEY) || "[]"); if (!Array.isArray(outbox)) outbox = []; } catch (e) { outbox = []; }
 
+// Another tab on this device keeps its changes in the same place. So before
+// each change here, take in what is stored now: what the other tab queued is
+// not written over, and what it sent or dropped is not kept. What is already
+// here stays the same object, since a card or a send under way may hold it.
+let unstored = false;      // the last write failed: what this tab holds is all there is
+function takeStored() {
+  if (unstored) return;
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(OUTBOX_KEY)); } catch (e) { /* blocked: go on with this tab's own */ }
+  if (!Array.isArray(stored)) return;
+  outbox = stored.map(s => {
+    const o = outbox.find(x => x.id === s.id);
+    if (!o) return s;
+    if (!s.conflict) delete o.conflict;
+    return Object.assign(o, s);
+  });
+}
+window.addEventListener("storage", e => { if (e.key === OUTBOX_KEY) { takeStored(); showOutbox(); } });
+
 function editId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function todayHere() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
 function markSaid(marks) {
@@ -1733,8 +1795,8 @@ function markSaid(marks) {
 function statusSaid(c) { return c.undo ? "undo the last change" : c.status ? c.status + (c.date ? ` on ${c.date}` : "") : c.date ? `dated ${c.date}` : "note" in c ? (c.note ? `note “${c.note}”` : "note cleared") : "no change"; }
 
 function keepOutbox() {
-  try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox)); }
-  catch (e) { say("This phone could not keep the change: its storage is full or blocked.", true); }
+  try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox)); unstored = false; }
+  catch (e) { unstored = true; say("This phone could not keep the change: its storage is full or blocked.", true); }
   showOutbox();
 }
 
@@ -1744,6 +1806,7 @@ function keepOutbox() {
 // keeps the day it was given, not the Mac's day when it arrives.
 function enqueue(edit) {
   if (edit.kind === "status" && edit.body.status && !edit.body.date) edit.body.date = todayHere();
+  takeStored();
   const same = edit.kind === "mark" ? outbox.find(o => o.kind === "mark" && o.path === edit.path && !o.conflict) : null;
   if (same) { Object.assign(same.body, edit.body, { expect: same.body.expect }); same.label = edit.label; same.at = edit.at; }
   else outbox.push(edit);
@@ -1768,10 +1831,23 @@ function copySoon() {
   copyTimer = setTimeout(() => { const sw = navigator.serviceWorker.controller; if (sw) sw.postMessage({ type: "refresh", quiet: true }); }, 6000);
 }
 
-function drop(edit) { outbox = outbox.filter(o => o !== edit); keepOutbox(); }
+function drop(edit) { takeStored(); outbox = outbox.filter(o => o !== edit); keepOutbox(); }
+
+// The Mac took `body`. What another tab added to the change meanwhile stays,
+// to be sent next, against what the Mac holds now. Says whether any did.
+function taken(edit, body) {
+  takeStored();
+  const marks = b => JSON.stringify({ ...b, expect: null });
+  if (!outbox.includes(edit) || marks(edit.body) === marks(body)) { drop(edit); return false; }
+  if (body.expect) edit.body.expect = Object.fromEntries(Object.entries(body.expect).map(([k, v]) => [k, k in body ? body[k] : v]));
+  keepOutbox();
+  return true;
+}
 
 // Send a refused change again, checked against what the Mac holds now.
 function useMine(o) {
+  takeStored();
+  if (!outbox.includes(o) || !o.conflict) { showOutbox(); return; }   // settled in another tab
   const c = o.conflict.current;
   if (o.kind === "mark") o.body.expect = { apply: !!c.apply, skip: !!c.skip, letter: !!c.letter, skip_reason: c.skip_reason || "" };
   else { o.body.expect_last = c.last || ""; if ("expect_note" in o.body) o.body.expect_note = c.note || ""; }
@@ -1791,12 +1867,16 @@ async function replay() {
   if (replaying || !COPY || serverGone || !outbox.some(o => !o.conflict)) return;
   if (HEALTH && (HEALTH.working || HEALTH.git)) { replaySoon(10000); return; }
   replaying = true;
-  let sent = 0;
+  let sent = 0, more = false;
   try {
     for (const edit of outbox.filter(o => !o.conflict)) {
-      try { await api(edit.path, { method: "PUT", body: JSON.stringify(edit.body) }); sent++; drop(edit); }
+      takeStored();
+      if (!outbox.includes(edit) || edit.conflict) continue;       // another tab sent it
+      const body = JSON.stringify(edit.body);                      // a copy: another tab may add to it meanwhile
+      try { await api(edit.path, { method: "PUT", body }); sent++; more = taken(edit, JSON.parse(body)) || more; }
       catch (err) {
         if (!err.status) break;                                    // the Mac went away again: the rest waits
+        takeStored();
         if (err.status === 409 && err.current) {
           if (edit.kind === "status" && edit.body.undo && (err.current.last || "") === edit.before) { sent++; drop(edit); continue; }
           edit.conflict = { message: err.message, current: err.current, moved: edit.kind === "mark" && "company" in err.current };
@@ -1806,6 +1886,7 @@ async function replay() {
       }
     }
   } finally { replaying = false; }
+  if (more) replaySoon();
   if (sent) {
     say(`Sent ${sent === 1 ? "a change" : `${sent} changes`} from this phone to your Mac.`);
     if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage({ type: "refresh" });

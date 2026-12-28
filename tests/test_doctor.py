@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
+
+import pytest
 
 import doctor
 from helpers import ROOT, run
@@ -102,6 +105,32 @@ def test_a_source_file_that_does_not_load_is_named(tmp_path, monkeypatch):
         assert "abc" not in str(doctor.results)
 
 
+@pytest.mark.parametrize("text, names", [
+    ("- a: 1\n", "metros"), ("metros: [chicago]\n", "`metros`"),
+    ("metros:\n  chicago: Chicago, IL\n", "`chicago`"), ("remote: exclude\n", "`remote`"),
+    ("sources: [adzuna]\n", "`sources`")])
+def test_filters_of_the_wrong_shape_are_reported(tmp_path, monkeypatch, text, names):
+    """It loads, so only its shape is wrong; the other checks still run."""
+    fresh_copy(tmp_path)
+    monkeypatch.setattr(doctor, "ROOT", str(tmp_path))
+    (tmp_path / "profile").mkdir()
+    (tmp_path / "profile/filters.yaml").write_text(text, encoding="utf-8")
+    rows = doctor.run_checks(page=False)
+    row = next(r for r in rows if r["what"] == "profile/filters.yaml")
+    assert row["status"] == "MISSING" and names in row["detail"], row
+    assert rows[-1]["group"] == "sources"
+
+
+def test_the_readme_and_the_docstring_name_every_status():
+    with open(doctor.__file__, encoding="utf-8") as fh:
+        used = set(re.findall(r'report\("(\w+)"', fh.read()))
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
+        check = re.search(r"\*\*Check\.\*\*.*?\n\n", fh.read(), re.S).group()
+    assert "NOTE" in used
+    for status in used:
+        assert f"`{status}`" in check and f"`{status}`" in doctor.__doc__, status
+
+
 def test_the_draft_marker_matches_the_setup_skill():
     skill = open(os.path.join(ROOT, ".claude/skills/setup/SKILL.md"), encoding="utf-8").read()
     assert doctor.DRAFT in skill
@@ -117,3 +146,35 @@ def test_a_contact_header_that_cannot_be_read_is_not_ok(tmp_path, monkeypatch):
                    if r["what"] == "content/contact.local.md")
         assert row["status"] == "MISSING", row
         assert "name" in row["detail"] + row["fix"] or "UTF-8" in row["detail"] + row["fix"], row
+
+
+def test_the_lines_of_master_it_cannot_read_are_named(tmp_path, monkeypatch):
+    fresh_copy(tmp_path)
+    monkeypatch.setattr(doctor, "ROOT", str(tmp_path))
+    master = tmp_path / "content" / "master.md"
+    role = "# Experience\n\n## Acme | Analyst | 2024 \u2013 Present\n\n- [P1] Trained people.\n"
+
+    def row(text: str) -> dict:
+        master.write_text(text, encoding="utf-8")
+        return next(r for r in doctor.run_checks(page=False)
+                    if r["what"] == "content/master.md")
+
+    assert row(role)["status"] == "ok"
+    bad = role + "- [p2] Saved $2M\n* [P1] Star.\n"
+    r = row(bad)
+    assert r["status"] == "NOTE" and "- [P1]" in r["fix"], r
+    assert "1 bullets" in r["detail"] and "2 lines" in r["detail"], r
+    assert "Acme: - [p2] Saved $2M" in r["detail"] and "Acme: * [P1] Star." in r["detail"], r
+    r = row(doctor.DRAFT + "\n" + bad)
+    assert r["status"] == "DRAFT" and "Acme: - [p2] Saved $2M" in r["detail"], r
+
+
+def test_a_shipped_file_says_what_each_cluster_key_does():
+    """/setup writes clusters.yaml, and the example must not send the reader to a
+    profile file no copy ships."""
+    with open(os.path.join(ROOT, ".claude/skills/setup/SKILL.md"), encoding="utf-8") as fh:
+        step = fh.read().split("## Step 6", 1)[1].split("\n## ", 1)[0]
+    assert "`aggregator_gate`" in step
+    with open(os.path.join(ROOT, "examples/nurse-sacramento/clusters.yaml"),
+              encoding="utf-8") as fh:
+        assert "See profile/clusters.yaml" not in fh.read()

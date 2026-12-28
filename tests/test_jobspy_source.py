@@ -147,3 +147,61 @@ def test_no_scraper_code_uses_a_proxy():
     found = [f"{p.name}: {word}" for p in scripts for word in code_words(p)
              if re.search(r"prox(y|ies)", word, re.I)]
     assert found == []
+
+
+def test_errors_that_were_raised_are_named_in_the_status():
+    def scrape_jobs(**kw):
+        raise ValueError("no such\nfield")
+    _, status = jobspy_source._board("indeed", scrape_jobs, TASKS, 336, 400, 1, False)
+    assert status.endswith("; 4 failed (ValueError: no such field)")
+
+
+class Rows(list):
+    """As much of a pandas table as the module reads."""
+    empty = False
+
+    def iterrows(self):
+        return enumerate(self)
+
+
+def row(**fields):
+    return {"id": "1", "title": "Engineer", "company": "Acme", "location": "United States"} | fields
+
+
+def test_linkedin_is_asked_for_remote_work_in_words():
+    asked = []
+    found = Rows([row(id="1", description="This is a fully remote position."),
+                  row(id="2", description="We install remote monitoring."),
+                  row(id="3", description="A remote role, hybrid after a year."),
+                  row(id="4", title="Engineer (Remote)")])
+
+    def scrape_jobs(**kw):
+        asked.append(kw)
+        return found
+    task = [("engineer", jobspy_source.scan_config.NATIONWIDE, "nationwide")]
+    rows, _ = jobspy_source._board("linkedin", scrape_jobs, task, 336, 25, 1, False)
+    assert len(asked) == 1
+    assert (asked[0]["search_term"], asked[0]["location"]) == ("engineer remote", "United States")
+    assert "is_remote" not in asked[0]
+    assert ["Remote" in j.location_raw for j in rows] == [True, False, False, True]
+
+    rows, _ = jobspy_source._board("indeed", scrape_jobs, task, 336, 25, 1, False)
+    assert (asked[1]["search_term"], asked[1]["is_remote"]) == ("engineer", True)
+    assert "location" not in asked[1]
+    assert [j.location_raw for j in rows] == ["United States"] * 4
+
+
+@pytest.mark.parametrize("board", ["indeed", "glassdoor"])
+def test_pay_that_may_be_an_estimate_counts_only_when_the_posting_states_it(board):
+    def pay(low, high, interval, text, site=board):
+        j = jobspy_source.to_job(row(min_amount=low, max_amount=high, interval=interval,
+                                     description=text), site, "")
+        return j.comp_min, j.comp_max
+    assert pay(61000, 65000, "yearly", "A good job.") == (None, None)
+    assert pay(61000, 65000, "yearly", "Pay: $61,000.00 - $65,000.00") == (61000, 65000)
+    assert pay(61000, 65000, "yearly", "Pay: $61K–$65K") == (61000, 65000)
+    assert pay(45, 60, "hourly", "We pay $45 to 60 an hour") == (93600, 124800)
+    assert pay(25, 30, "hourly", "Drive 25 miles in 30 minutes, 25-30 days a year") == (None, None)
+    assert pay(float("nan"), 65000, "yearly", "Up to $65,000") == (None, 65000)
+    # LinkedIn and ZipRecruiter show only what the employer gave.
+    assert pay(61000, 65000, "yearly", "A good job.", "linkedin") == (61000, 65000)

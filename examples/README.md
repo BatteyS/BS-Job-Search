@@ -32,7 +32,8 @@ Each example also has a `demo/` folder: a fictional digest, the postings for the
 marked `apply`, the resume selections (manifests) for them, a cover letter,
 an interview prep sheet (the nurse's), and `applications.yaml`, where those applications stand. From those,
 `ui/build_demo.py` builds the local page as static files, filled in for that person, with
-the resumes, letters and prep sheet built from their `master.md` and `story.md`:
+the resumes, letters and prep sheet built from their `master.md` and `story.md` (without
+LaTeX, the PDFs are left out):
 
 ```bash
 python ui/build_demo.py demo-site

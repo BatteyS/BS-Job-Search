@@ -41,11 +41,12 @@ const caches = {
 
 // ------------------------------------------------------------------ the Mac
 
-const mac = { drawing: "a1", page: "<title>BS Job Search v1.90</title><body>Job Search</body>", asked: [], snapshot: { etag: "s1", answers: { "/api/digests": [] } } };
+const mac = { drawing: "a1", page: "<title>BS Job Search v1.90</title><body>Job Search</body>", asked: [], down: 0, snapshot: { etag: "s1", answers: { "/api/digests": [] } } };
 
 async function macFetch(input) {
   const url = new URL(key(input));
   mac.asked.push(url.pathname + url.search);
+  if (mac.down) return new Response("bad gateway", { status: mac.down });
   const p = url.pathname;
   const answer = (body, type, headers = {}) =>
     new Response(body, { status: 200, headers: { "Content-Type": type, ...headers } });
@@ -53,6 +54,7 @@ async function macFetch(input) {
   if (p === "/app.js" || p === "/tokens.css" || p === "/style.css") return answer("code", "text/javascript", { ETag: '"1"' });
   if (p === "/manifest.webmanifest") return answer(`{"drawing": "${mac.drawing}"}`, "application/manifest+json");
   if (p.endsWith(".png")) return answer(`${p.slice(1)} drawn as ${mac.drawing}`, "image/png");
+  if (p === "/api/skills") return new Response('{"detail": "not set up"}', { status: 503 });
   if (p === "/api/snapshot") return answer(JSON.stringify(mac.snapshot), "application/json");
   return new Response("not found", { status: 404 });
 }
@@ -138,6 +140,17 @@ function stored() {
   const third = worker("b2");
   await third.lifecycle("message", { type: "refresh", quiet: true });
   seen.afterWrite = { digests: await (await (await caches.open("bs-job-search-1")).match(ORIGIN + "/api/digests")).json(), told: third.told };
+
+  // The Mac is awake but the page on it is not: the proxy in front answers.
+  // The first worker saw the Mac answer just now; the second starts afresh.
+  seen.ownError = await third.get("/api/skills");
+  mac.down = 502;
+  seen.proxy = [];
+  for (const w of [third, worker("b2")]) {
+    for (let i = 0; i < 2; i++) seen.proxy.push(await w.get("/api/digests"));
+  }
+  seen.proxyNoCopy = await third.get("/api/runs");
+  mac.down = 0;
 
   // Another app is set up at this address: its page, not Job Search's.
   mac.page = "<title>Personal Finance</title>";

@@ -32,6 +32,9 @@ Resume/build/
 # Generated PDFs: outputs, which would otherwise churn the diff on every build.
 Resume/pdf/
 
+# The demo site, built where examples/README.md builds it.
+/demo-site/
+
 # Python
 __pycache__/
 *.pyc

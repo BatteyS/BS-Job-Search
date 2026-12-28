@@ -141,11 +141,14 @@ def test_boxes_that_contradict_each_other_are_settled_first(result):
 
 
 class Posting:
-    def __init__(self, title, description=""):
+    def __init__(self, title, description="", location=""):
         self.title, self.description, self.ats = title, description, "greenhouse"
+        self.location_raw, self.posted_at = location, None
+        self.url = "https://boards.example.com/" + title.replace(" ", "-")
 
 
-BOARDS = [{"name": "Redwood Materials", "ats": "greenhouse", "token": "redwoodmaterials"}]
+BOARDS = [{"name": "Birch Storage", "ats": "greenhouse", "token": "birchstorage"}]
+ACME = [{"name": "Acme", "ats": "greenhouse", "token": "acme"}]
 
 
 def board_listing(*titles):
@@ -158,17 +161,104 @@ def fill(job):
 
 def test_a_failed_link_is_found_on_the_employers_board():
     listing = board_listing("Solar PV Project Engineer, Senior or Staff",
-                            "BESS Project Engineer, Senior or Staff")
+                            "Storage Project Engineer, Senior or Staff")
     job, why = digest_applies.find_on_board(
-        "Redwood Materials", "BESS Project Engineer, Senior or Staff", BOARDS, listing, fill)
-    assert job.title == "BESS Project Engineer, Senior or Staff" and job.description
+        "Birch Storage", "Storage Project Engineer, Senior or Staff", BOARDS, listing, fill)
+    assert job.title == "Storage Project Engineer, Senior or Staff" and job.description
 
 
 def test_an_ambiguous_title_is_reported_not_guessed():
     listing = board_listing("Project Engineer, Solar", "Project Engineer, Storage")
-    job, why = digest_applies.find_on_board("Redwood Materials", "Project Engineer", BOARDS,
+    job, why = digest_applies.find_on_board("Birch Storage", "Project Engineer", BOARDS,
                                             listing, fill)
     assert job is None and "several postings" in why
+
+
+@pytest.mark.parametrize("wanted, listed", [
+    ("Nurse", "Senior Staff Nurse"), ("Nurse, Night Shift", "Nurse")])
+def test_a_title_that_only_resembles_it_is_named_not_taken(wanted, listed):
+    listing = lambda board: ([Posting(listed, location="Reno, NV")], True, "")  # noqa: E731
+    job, why = digest_applies.find_on_board("Acme", wanted, ACME, listing, fill)
+    assert job is None and f"could be it: {listed} (Reno, NV) https://" in why
+
+
+def test_one_title_in_several_cities_is_taken_only_for_the_digests_city():
+    jobs = [Posting("Nurse", location=c) for c in ("Denver, CO", "Austin, TX")]
+    find = lambda metro: digest_applies.find_on_board(  # noqa: E731
+        "Acme", "Nurse", ACME, lambda b: (jobs, True, ""), fill, metro)
+    assert find("Austin")[0] is jobs[1]
+    for metro in ("", "Sacramento"):
+        job, why = find(metro)
+        assert job is None and "(Denver, CO)" in why and "(Austin, TX)" in why
+
+
+@pytest.mark.parametrize("metro, place, taken", [
+    ("Denver", "Boston, MA", False),
+    ("Denver", "Denver, CO", True),
+    ("Denver, CO", "Denver, Colorado, United States", True),
+    ("Portland, ME", "Portland, OR", False),
+    ("Denver", "Boston, MA | Denver, CO", True),
+    ("Sacramento", "Folsom, CA", True),         # a suburb of the metro the digest names
+    ("Bay Area", "Oakland, CA", True),
+    ("Bay Area", "Boston, MA", False),
+    ("Denver", "", False),                      # the board does not say
+    ("", "Boston, MA", True),                   # the digest does not
+    ("Remote", "Remote - US", True),
+    ("Remote", "United States", True),
+    ("Remote", "Boston, MA", False),
+    ("Remote", "Remote, Canada", False),
+    ("Denver", "Remote", False),
+])
+def test_the_only_posting_with_the_title_must_be_where_the_digest_says(metro, place, taken):
+    only = Posting("Nurse", location=place)
+    job, why = digest_applies.find_on_board("Acme", "Nurse", ACME,
+                                            lambda b: ([only], True, ""), fill, metro)
+    assert job is (only if taken else None)
+    assert taken or f"one posting on its board could be it: Nurse ({place or 'no city given'})" in why
+
+
+def test_fetch_says_which_posting_it_took_from_the_board(tmp_path, monkeypatch, capsys):
+    import ats_adapters
+    import fetch_posting
+    (tmp_path / "sources").mkdir()
+    (tmp_path / "sources" / "companies.yaml").write_text(
+        "companies:\n  - {name: Acme, ats: greenhouse, token: acme}\n", encoding="utf-8")
+    monkeypatch.setattr(digest_applies, "ROOT", str(tmp_path))
+    monkeypatch.setattr(fetch_posting, "fetch_description", lambda url: ("", {}, "short"))
+    monkeypatch.setattr(ats_adapters, "list_board", lambda board: (
+        [Posting("Engineer", "Care for patients.", c) for c in ("Denver, CO", "Austin, TX")],
+        True, ""))
+    entry = {"n": 1, "company": "Acme", "title": "Engineer", "url": "https://example.com/1"}
+    assert digest_applies.fetch_postings([{**entry, "metro": "Austin", "posting": "a.txt"}]) == 0
+    assert "board: Engineer (Austin, TX) -> a.txt" in capsys.readouterr().out
+    assert digest_applies.fetch_postings([{**entry, "metro": "Reno", "posting": "r.txt"}]) == 2
+    assert "Engineer (Denver, CO)" in capsys.readouterr().out
+    assert not (tmp_path / "r.txt").exists()
+
+
+def test_one_title_in_two_cities_gets_two_sets_of_files(tmp_path, monkeypatch):
+    apps, digests = tmp_path / "Applications", tmp_path / "digests"
+    (apps / "Acme").mkdir(parents=True)
+    digests.mkdir()
+    for ext in (".pdf", ".tex"):        # filed before the second city was told apart
+        (apps / "Acme" / f"Engineer{ext}").write_text("", encoding="utf-8")
+    monkeypatch.setattr(digest_applies, "APPS", str(apps))
+    monkeypatch.setattr(digest_applies, "DIGESTS", str(digests))
+    path = digests / "2026-11-02.md"
+    path.write_text("".join(
+        f"### {n}. Acme \u2014 Engineer \u00b7 **80**{city}\n- [x] apply\n- [ ] skip\n\n"
+        for n, city in enumerate((" \u00b7 Austin", " \u00b7 Denver", " \u00b7 Denver", ""), 1)),
+        encoding="utf-8")
+    entries = digest_applies.parse(str(path))["apply"]
+    assert [e["pdf"].rsplit("/", 1)[1] for e in entries] == [
+        "Engineer.pdf", "Engineer (Denver).pdf", "Engineer (Denver 2).pdf", "Engineer (4).pdf"]
+    assert [e["already_built"] for e in entries] == [True, False, False, False]
+    for key in ("posting", "tex", "letter_pdf"):
+        assert len({e[key] for e in entries}) == 4
+    assert {e["title"] for e in entries} == {"Engineer"}
+    assert not entries[0]["folder_note"] and "same employer and title as #1" in entries[1]["folder_note"]
+    index = digest_applies.digest_index()       # how the page finds a filed role's entry
+    assert index[("acme", "engineer")]["n"] == 1 and index[("acme", "engineerdenver")]["n"] == 2
 
 
 def test_an_employer_without_a_board_says_so():

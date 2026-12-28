@@ -280,6 +280,9 @@ profile, and:
 - `usajobs_terms`: broad single words, and only if federal jobs suit them. USAJOBS titles
   postings by occupational series, so compound phrases find nothing.
 - `min_score` or `scoring_note`, when a cluster needs its own bar or extra judgment.
+- `aggregator_gate`: only for a cluster with broad title patterns. Python regexes, at least
+  one of which must appear in the title or description of a posting from Adzuna or a scraped
+  board. Company boards and USAJOBS are not held to it.
 
 Under `global`, pick **one** seniority preset from `presets/title_excludes.yaml`:
 `early_career` (about 0–4 years), `mid_career` (4–10), `senior` (10+), or `leadership`

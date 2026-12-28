@@ -1020,8 +1020,12 @@ class Stop(Exception):
     changed when one is raised."""
 
 
-_git_lock = threading.Lock()                    # one fetch, update or backup at a time
-WRITE_WAIT = 5.0                                # seconds a page write waits for one
+_git_lock = threading.Lock()                    # one update, backup or page write at a time
+# One fetch at a time. An update and a backup take this too, but a page write does
+# not: the page's own quiet fetch can take minutes, and changes no file.
+_fetch_lock = threading.Lock()
+WRITE_WAIT = 5.0                                # seconds a page write waits for an update
+ALREADY = "An update or a backup is already running. Wait for it to finish."
 CHANGING = "An update or a backup is changing this copy's files. Try again once it has finished."
 # One skill start at a time, and none while an update or a backup has the files
 # (_changing). The page's own quiet fetch changes none, so it holds up no start.
@@ -1043,8 +1047,8 @@ def writing():
 
 
 def git_busy() -> bool:
-    """Whether a fetch, update or backup is running: /api/health says, so a
-    phone sending changes can wait for it."""
+    """Whether an update or a backup is running: /api/health says, so a phone
+    sending changes can wait for it. The quiet fetch holds up no change."""
     return _git_lock.locked()
 _checked: dict = {"at": None, "error": None}    # the last fetch, for the page to show
 _started: dict = {"head": None}                 # the commit the running page started on
@@ -1305,7 +1309,7 @@ def copy_status() -> dict:
     out = {"layout": "none", "about": NOT_A_REPO, "branch": None, "identity": False,
            "dirty": [], "template": None, "backup": None, "restart": False,
            "checked": _checked["at"], "error": _checked["error"],
-           "busy": _git_lock.locked(), "help": BACKUP_HELP}
+           "busy": _git_lock.locked() or _fetch_lock.locked(), "help": BACKUP_HELP}
     if not os.path.exists(os.path.join(ROOT, ".git")):
         return out
     try:
@@ -1343,8 +1347,9 @@ def _label(ref: str) -> str | None:
 
 # --------------------------------------------------------------- version
 
-# A merged pull request's subject: GitHub's, then Forgejo's, whose title may hold quotes and "(#N)".
-RE_MERGED_PR = re.compile(r"Merge pull request (?:#(\d+)\b|'.*' \(#(\d+)\) from \S+ into \S+$)")
+# A merged pull request's subject: GitHub's, then Forgejo's, whose title may hold quotes and "(#N)",
+# and which may leave out the branch it came from.
+RE_MERGED_PR = re.compile(r"Merge pull request (?:#(\d+)\b|'.*' \(#(\d+)\)(?: from \S+)? into \S+$)")
 _version: dict = {"head": "", "value": None}
 
 
@@ -1381,7 +1386,7 @@ def version() -> dict:
             label = m.group(1) + (f"+{since}" if since else "")
     if not label:
         r = _git("log", "--format=%s", "-E",
-                 r"--grep=^Merge pull request (#[0-9]+|'.*' \(#[0-9]+\) from [^ ]+ into [^ ]+$)",
+                 r"--grep=^Merge pull request (#[0-9]+|'.*' \(#[0-9]+\)( from [^ ]+)? into [^ ]+$)",
                  "HEAD")
         # --grep reads every line of a message, so take the first subject that is a merge's.
         m = next(filter(None, map(RE_MERGED_PR.match, r.stdout.splitlines())), None)
@@ -1470,10 +1475,14 @@ def _backup_status(remotes: dict, lay: dict, branch: str | None,
 
 def _clash(ref: str, busy: set) -> list[str]:
     """The files bringing in `ref` would write that hold work not committed
-    here: changed or untracked, or, for a file it adds, anything already there."""
-    added = _names(f"HEAD...{ref}", only="A")
-    return sorted((set(_names(f"HEAD...{ref}")) & busy)
-                  | {p for p in added if os.path.lexists(os.path.join(ROOT, p))})
+    here: changed or untracked, or, for a file it adds, anything already there.
+    A file it adds that is committed here too is git's to merge, or to call a
+    conflict: both versions are in the history, so neither can be lost."""
+    there = {p for p in _names(f"HEAD...{ref}", only="A")
+             if os.path.lexists(os.path.join(ROOT, p))}
+    if there:
+        there -= _tree("HEAD").keys()
+    return sorted((set(_names(f"HEAD...{ref}")) & busy) | there)
 
 
 # ------------------------------------------ a template that rewrote its history
@@ -1645,14 +1654,19 @@ def _exclusive(runs=None):
         if active is not None and active.status in ("starting", "running", "waiting"):
             raise Stop(f"{active.name} is {active.status}. Wait for it to finish, so nothing "
                        "changes files under it.")
+        if not _fetch_lock.acquire(blocking=False):
+            raise Stop(ALREADY if _changing else "The page is checking for updates. Try again "
+                       "once it has finished.")
         if not _git_lock.acquire(blocking=False):
-            raise Stop("An update or a backup is already running. Wait for it to finish.")
+            _fetch_lock.release()
+            raise Stop(ALREADY)
         _changing = True
     try:
         yield
     finally:
         _changing = False
         _git_lock.release()
+        _fetch_lock.release()
 
 
 def _ready() -> tuple[dict, dict, str]:
@@ -1821,7 +1835,7 @@ def check_copy() -> dict:
     """Fetch the template, and the user's own repository if there is one,
     quietly, then say where the copy stands. A fetch that fails (no
     connection) is noted for the page, not raised."""
-    if os.path.exists(os.path.join(ROOT, ".git")) and _git_lock.acquire(blocking=False):
+    if os.path.exists(os.path.join(ROOT, ".git")) and _fetch_lock.acquire(blocking=False):
         try:
             _checked["error"] = None
             try:
@@ -1834,7 +1848,7 @@ def check_copy() -> dict:
                 _checked["error"] = str(exc)
             _checked["at"] = time.time()
         finally:
-            _git_lock.release()
+            _fetch_lock.release()
     return copy_status()
 
 

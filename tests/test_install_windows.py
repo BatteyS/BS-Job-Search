@@ -557,18 +557,26 @@ def test_the_installers_it_runs_leave_the_window_as_it_was(pc):
     assert r.stdout.rstrip().endswith("window: policy [] errors Continue")
 
 
+# A uv that knows the certificates' new name, and one from before it, which
+# refuses the name as an option or in uv.toml.
+CERTS = {"system-certs": ("UV_SYSTEM_CERTS", ""),
+         "native-tls": ("UV_NATIVE_TLS", "--system-certs) exit 2 ;;\n  ")}
+
+
 @needs_pwsh
-def test_a_network_that_inspects_https_gets_windows_certificates(pc):
+@pytest.mark.parametrize("key", CERTS)
+def test_a_network_that_inspects_https_gets_windows_certificates(pc, key):
     """The key goes above what uv.toml held: below, it would land in its last table."""
+    env, older = CERTS[key]
     script(str(pc.state / "uv"), UV.replace(
-        "sync)", 'sync) [ -n "$UV_NATIVE_TLS" ] || { echo "invalid peer certificate" >&2; exit 2; };'))
+        "sync)", older + f'sync) [ -n "${env}" ] || {{ echo "invalid peer certificate" >&2; exit 2; }};'))
     had = '[[index]]\nurl = "https://mirror.example.com/simple"'
     toml = pc.tmp / "roaming/uv/uv.toml"
     toml.parent.mkdir()
     toml.write_text(had)
     r = pc.run("-NoLatex", "-NoOpen")
     assert r.returncode == 0 and "inspects HTTPS" in r.stdout, r.all
-    assert toml.read_text() == "native-tls = true\n" + had
+    assert toml.read_text() == f"{key} = true\n" + had
 
 
 @needs_pwsh

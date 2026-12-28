@@ -42,7 +42,8 @@ Every posting that comes back then has to clear each filter in turn:
 1. **Title.** A cluster's `include` patterns must match, and nothing in its `exclude`,
    the global excludes, or the presets may. A posting from an aggregator or a scraped
    board must also pass the cluster's `aggregator_gate`, where it has one, because no
-   one chose that employer.
+   one chose that employer. The gate is a list of patterns, and one of them must
+   appear in the title or the description.
 2. **Location.** Each place a posting lists is judged on its own. Non-US places go; a
    city counts only if nothing contradicts it: a name that needs a state must have one
    its metro covers, a state written after a city must fit its metro, and a city inside
@@ -58,9 +59,11 @@ Every posting that comes back then has to clear each filter in turn:
 Survivors get their full descriptions. If more remain than `max_candidates`, the cut is
 spread across metros and ordered by how well each can be scored, never by guessed fit.
 A posting that reads as a recruiter's, for an employer it does not name, is kept and
-flagged `recruiter`. The result is `data/candidates-YYYY-MM-DD.json`, and
-`data/seen.sqlite` remembers what was seen so the next scan shows only what is new. It
-also tracks each company board, so one that fails, or reads empty, three runs in a row
+flagged `recruiter`. The result is `data/candidates-YYYY-MM-DD.json`; a second scan that
+day writes `candidates-YYYY-MM-DD-2.json`, and a dry run `dry-run-YYYY-MM-DD.json`.
+`data/seen.sqlite` remembers the jobs a scan offered, and copies of them, so the next scan
+leaves those out. A job that was cut is judged again, so it can still appear later. The
+database also tracks each company board, so one that fails, or reads empty, three runs in a row
 is named in the digest's warnings: an empty board has usually moved.
 
 **Stage 2 is the `job-scan` skill.** Claude reads every candidate against the rubric in
@@ -76,12 +79,14 @@ moves nothing.
 
 `master.md` holds more than any resume will. `/tailor-resume` reads the whole posting and
 the whole file, then writes a manifest naming the entries and bullets this posting needs.
-It may reword a bullet into the posting's vocabulary, but never adds a claim.
+It may reword a bullet into the posting's vocabulary, but never adds a claim: the builder
+refuses a rewrite with a number its bullet lacks, and wording is the skill's to check.
 `build_resume.py` renders the manifest through `Resume/LaTeX/template.tex` and compiles
 it. To fit the page limit, it tightens spacing before it cuts anything. It never drops a
-role whose absence would leave a gap in the dates, and it reports every cut. The PDF and
-its `.tex` are filed under `Applications/<Company>/`. `ats_check.py` reports which of a
-posting's keywords a resume is missing, and whether `master.md` already has the evidence.
+role whose absence would open a new gap in the dates or lengthen an old one, and it
+reports every cut. The PDF and its `.tex` are filed under `Applications/<Company>/`.
+`ats_check.py` reports which of a posting's keywords a resume is missing, and whether
+`master.md` already has the evidence.
 
 ## A cover letter
 
@@ -159,7 +164,7 @@ prep.md`, with each answer's sources quoted in full beneath it.
 | `detect_ats.py` | Finds an employer's job board from its domain. |
 | `probe_workday.py` | Finds a Workday board that a careers page hides behind JavaScript. |
 | `resolve_ats.py` | Rebuilds `sources/companies.yaml` from a list of employer names, skipping the tokens in `known_bad.txt`. |
-| `export_template.py` | Copies the shareable files to a new folder, refusing if any carries personal data. |
+| `export_template.py` | Copies the shareable files to a new folder, refusing if any carries personal data. `--check` only looks; in a copy made from the template, for email addresses and phone numbers alone. |
 
 ## The page
 

@@ -514,18 +514,9 @@ def test_the_manifest_makes_the_page_an_app():
     assert any(i.get("purpose") == "maskable" for i in m["icons"])
 
 
-def test_on_a_phone_the_mark_tells_the_sites_launch_button_where_this_page_is():
-    """seanbattey.com's Launch opens an app's phone address once the phone has it, and the
-    site never names anyone's address. So the SB mark, on a page reached over Tailscale,
-    carries this page's address after "#phone=job-search@", which a browser never sends to a
-    server, and the link has no referrer, so the site's server never learns it either."""
+def test_the_sb_mark_is_a_plain_link_without_a_referrer():
+    """That it stays plain on a phone is in test_app_js.py."""
     with open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8") as fh:
         page = fh.read()
     assert ('<a class="brand-mark-link" href="https://seanbattey.com" rel="noreferrer" '
             'aria-label="seanbattey.com">') in page
-    with open(os.path.join(ROOT, "ui", "app.js"), encoding="utf-8") as fh:
-        app = fh.read()
-    block = app[app.index('if (location.protocol === "https:" && location.hostname.endsWith(".ts.net")) {'):]
-    block = block[:block.index("\n}\n")]
-    assert ('mark.href = "https://seanbattey.com/#phone=job-search@" + '
-            'encodeURIComponent(location.origin + "/");') in block

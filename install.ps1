@@ -482,19 +482,25 @@ function Sync-Packages {
   # A company network that inspects HTTPS: uv's own certificates do not know
   # its proxy, but Windows' certificate store does.
   if (("$($script:Printed)" -match 'certificate')) {
-    $env:UV_NATIVE_TLS = '1'
+    # By the name this uv knows: newer ones call it system-certs, and older
+    # ones refuse a uv.toml that says so.
+    if (Invoke-Logged $script:Uv @('--system-certs', '--version')) {
+      $certs = 'system-certs'; $env:UV_SYSTEM_CERTS = '1'
+    } else {
+      $certs = 'native-tls'; $env:UV_NATIVE_TLS = '1'
+    }
     if (Invoke-SyncOnce) {
       $config = Join-Path $env:APPDATA 'uv'
       $toml = Join-Path $config 'uv.toml'
       New-Item -ItemType Directory -Path $config -Force | Out-Null
-      if (-not ((Test-Path -LiteralPath $toml) -and (Select-String -LiteralPath $toml -Pattern 'native-tls' -Quiet))) {
+      if (-not ((Test-Path -LiteralPath $toml) -and (Select-String -LiteralPath $toml -Pattern 'native-tls|system-certs' -Quiet))) {
         # First in the file: at its end, the key could land inside a table.
         $had = ''
         if (Test-Path -LiteralPath $toml) { $had = [IO.File]::ReadAllText($toml) }
-        [IO.File]::WriteAllText($toml, "native-tls = true`n$had", $Utf8)
+        [IO.File]::WriteAllText($toml, "$certs = true`n$had", $Utf8)
       }
       Note "This network inspects HTTPS, so uv now uses Windows' own certificates"
-      Note '(native-tls = true, in %APPDATA%\uv\uv.toml).'
+      Note "($certs = true, in %APPDATA%\uv\uv.toml)."
       return $true
     }
   }

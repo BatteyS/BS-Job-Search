@@ -396,22 +396,32 @@ sync_once() {
   return $status
 }
 
+# Have uv trust the Mac's own certificates, by the name this uv knows: newer
+# ones call it system-certs, and older ones refuse a uv.toml that says so.
+own_certificates() {
+  if "$UV" --system-certs --version >/dev/null 2>&1; then
+    CERTS=system-certs; export UV_SYSTEM_CERTS=1
+  else
+    CERTS=native-tls; export UV_NATIVE_TLS=1
+  fi
+}
+
 sync_packages() {
   note "Installing Python and the packages (a minute or two the first time)..."
   SYNCED=$(mktemp "${TMPDIR:-/tmp}/job-search-sync.XXXXXX") || SYNCED=/dev/null
   sync_once && return 0
   # A company network that inspects HTTPS: uv's own certificates do not know
   # its proxy, but the Mac's keychain does.
-  if grep -qi "certificate" "$SYNCED" && UV_NATIVE_TLS=1 sync_once; then
+  if grep -qi "certificate" "$SYNCED" && own_certificates && sync_once; then
     toml="$HOME/.config/uv/uv.toml"
     mkdir -p "$HOME/.config/uv"
     # First in the file: at its end, the key could land inside a table.
-    if ! grep -qs "native-tls" "$toml"; then
+    if ! grep -Eqs "native-tls|system-certs" "$toml"; then
       had=$(cat "$toml" 2>/dev/null)
-      printf 'native-tls = true\n%s\n' "$had" >"$toml"
+      printf '%s = true\n%s\n' "$CERTS" "$had" >"$toml"
     fi
     note "This network inspects HTTPS, so uv now uses the Mac's own certificates"
-    note "(native-tls = true, in ~/.config/uv/uv.toml)."
+    note "($CERTS = true, in ~/.config/uv/uv.toml)."
     return 0
   fi
   # A uv older than the lockfile's format updates itself, where it can.

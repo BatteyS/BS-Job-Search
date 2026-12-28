@@ -4,6 +4,7 @@ sources/companies.yaml. No test here reaches the network."""
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import urllib.error
 
@@ -37,16 +38,20 @@ def scan(tmp_path, monkeypatch):
     """Runs the scan over `companies` in a temporary folder; returns what it wrote."""
     monkeypatch.setattr(fetch_jobs, "out_allowed", lambda *a, **kw: True)
 
-    def run(companies, *extra):
-        args = ["--all-clusters", "--out-dir", str(tmp_path), "--db", str(tmp_path / "seen.sqlite")]
+    def run(companies, *extra, clusters=None):
+        args = ["--clusters", clusters] if clusters else ["--all-clusters"]
+        args += ["--out-dir", str(tmp_path), "--db", str(tmp_path / "seen.sqlite")]
         for option, data in (("--companies", {"companies": companies}),
                              ("--clusters-file", CLUSTERS), ("--filters", FILTERS)):
             path = tmp_path / f"{option[2:]}.yaml"
             path.write_text(yaml.safe_dump(data), encoding="utf-8")
             args += [option, str(path)]
         monkeypatch.setattr(sys, "argv", ["fetch_jobs.py", *args, *extra])
+        kind = "dry-run-*.json" if "--dry-run" in extra else "candidates-*.json"
+        before = set(tmp_path.glob("candidates-*.json"))
         assert fetch_jobs.main() == 0
-        return json.loads(next(tmp_path.glob("candidates-*.json")).read_text(encoding="utf-8"))
+        new, = set(tmp_path.glob(kind)) - before       # every scan writes one list of its own
+        return json.loads(new.read_text(encoding="utf-8"))
     return run
 
 
@@ -69,6 +74,223 @@ def test_the_filters_decide_what_reaches_a_digest(scan, monkeypatch):
     assert {c["uid"]: c["duplicate_count"] for c in first["candidates"]} == {"u2": 2, "u5": 1}
     assert (first["stats"]["cut_comp"], first["stats"]["cut_experience"]) == (1, 1)
     assert scan([ACME], "--no-enrich")["candidates"] == []
+
+
+def workday_job(n: int, title: str = "Engineer", posted: str | None = None) -> ats_adapters.Job:
+    return ats_adapters.Job(uid=f"w{n}", ats="workday", company="Acme", token="acme", job_id=str(n),
+                            title=title, location_raw="2 Locations | Austin, TX", url="",
+                            posted_at=posted, detail_path=f"http://x/{n}")
+
+
+def test_the_cities_behind_a_count_are_looked_up_once(scan, monkeypatch):
+    asked, answers = [], {1: ["Boston, MA"], 2: ["Denver, CO"], 5: None}
+
+    def detail(url, ats):
+        n = int(url.rsplit("/", 1)[1])
+        asked.append(n)
+        return answers[n] and {"jobPostingInfo": {
+            "jobDescription": "Text.", "location": "Austin, TX", "additionalLocations": answers[n]}}
+    monkeypatch.setattr(ats_adapters, "http_json", detail)
+    monkeypatch.setattr(fetch_jobs, "list_board", lambda c: ([
+        workday_job(1), workday_job(2), workday_job(3, "Nurse"),
+        workday_job(4, posted="2020-01-01T00:00:00+00:00"), workday_job(5)], True, "h"))
+    first = scan([ACME], "--no-enrich")
+    assert [(c["uid"], c["metro"], c["location_raw"]) for c in first["candidates"]] == [
+        ("w1", "boston", "Austin, TX | Boston, MA")]
+    assert sorted(asked) == [1, 2, 5]           # not the wrong title, not the old one
+    assert (first["stats"]["cut_location"], first["stats"]["cut_age"]) == (2, 1)
+
+    asked.clear()
+    answers[5] = ["Boston, MA"]
+    assert uids(scan([ACME], "--no-enrich")) == ["w5"]
+    assert asked == [5]                         # only the one that could not be read
+    # What was looked up is judged again when the user's cities change.
+    asked.clear()
+    denver = {"denver": {"penalty": 0, "states": ["CO"], "cities": ["denver"]}}
+    monkeypatch.setitem(FILTERS, "metros", denver)
+    assert uids(scan([ACME], "--no-enrich")) == ["w2"]
+
+
+def uids(found: dict) -> list[str]:
+    return sorted(c["uid"] for c in found["candidates"])
+
+
+def test_a_job_that_was_cut_is_judged_again(scan, monkeypatch):
+    jobs = [job(1, "Test Engineer", "A longer text."), job(2, "Field Engineer", "Text."),
+            job(3, "Low Pay Engineer", "Salary range: $50,000 - $60,000"),
+            job(4, "Veteran Engineer", "Requires 9+ years of experience.")]
+    monkeypatch.setattr(fetch_jobs, "list_board", lambda c: (jobs, True, "h"))
+    monkeypatch.setitem(FILTERS, "max_candidates", 1)
+    first = scan([ACME], "--no-enrich")
+    assert (uids(first), first["stats"]["clipped"]) == (["u1"], 1)
+    assert uids(scan([ACME], "--no-enrich")) == ["u2"]         # above the limit last time
+    monkeypatch.setitem(FILTERS, "comp", {"floor_usd": 40000})
+    assert uids(scan([ACME], "--no-enrich")) == ["u3"]
+    monkeypatch.setitem(FILTERS, "experience", {"hard_max_years": 12})
+    assert uids(scan([ACME], "--no-enrich")) == ["u4"]
+    assert uids(scan([ACME], "--no-enrich")) == []             # each was offered once
+
+
+def test_a_job_cut_by_one_clusters_gate_reaches_another(scan, monkeypatch):
+    gated = {"id": "eng", "include": ["engineer"], "aggregator_gate": ["solar"]}
+    monkeypatch.setitem(CLUSTERS, "clusters", [gated, {"id": "civ", "include": ["civil"]}])
+    found = job(1, "Civil Engineer", "Roads and bridges.")
+    found.ats = "adzuna"
+    monkeypatch.setattr(adzuna_source, "search", lambda *a, **kw: [found])
+    run = ("--sources", "adzuna", "--no-enrich")
+    assert uids(scan([], *run, clusters="eng")) == []
+    assert uids(scan([], *run, clusters="civ")) == ["u1"]
+
+
+def test_an_old_database_brings_back_only_what_was_never_offered(scan, monkeypatch, tmp_path):
+    """Before `duplicate` existed, copies of an offered job were `filtered` too."""
+    con = sqlite3.connect(tmp_path / "seen.sqlite")
+    con.executescript(fetch_jobs.SCHEMA)
+    con.executemany("INSERT INTO jobs (uid, company, title, metro, status) VALUES (?,?,?,?,?)", [
+        ("u1", "Acme", "Test Engineer", "boston", "candidate"),
+        ("u2", "ACME", "Test  Engineer", "boston", "filtered"),      # its copy
+        ("u3", "Acme", "Field Engineer", "boston", "filtered")])     # above the limit
+    con.commit()
+    con.close()
+    jobs = [job(1, "Test Engineer", "Text."), job(2, "Test Engineer", "Text."),
+            job(3, "Field Engineer", "Text.")]
+    monkeypatch.setattr(fetch_jobs, "list_board", lambda c: (jobs, True, "h"))
+    assert uids(scan([ACME], "--no-enrich")) == ["u3"]
+    assert uids(scan([ACME], "--no-enrich")) == []
+    con = sqlite3.connect(tmp_path / "seen.sqlite")
+    assert dict(con.execute("SELECT uid, status FROM jobs")) == {
+        "u1": "candidate", "u2": "duplicate", "u3": "candidate"}
+    con.close()
+
+
+def test_an_offered_job_stays_seen_after_a_tuning_run(scan, monkeypatch):
+    jobs = [job(1, "Test Engineer", "Salary range: $90,000 - $95,000")]
+    monkeypatch.setattr(fetch_jobs, "list_board", lambda c: (jobs, True, "h"))
+    assert uids(scan([ACME], "--no-enrich")) == ["u1"]
+    monkeypatch.setitem(FILTERS, "comp", {"floor_usd": 120000})
+    assert uids(scan([ACME], "--no-enrich", "--ignore-seen")) == []
+    monkeypatch.setitem(FILTERS, "comp", {"floor_usd": 80000})
+    assert uids(scan([ACME], "--no-enrich")) == []
+
+
+def test_a_second_scan_keeps_the_first_list(scan, monkeypatch, tmp_path):
+    jobs = [job(1, "Test Engineer", "Text.")]
+    monkeypatch.setattr(fetch_jobs, "list_board", lambda c: (jobs, True, "h"))
+    assert uids(scan([ACME], "--no-enrich", "--dry-run")) == ["u1"]
+    assert not list(tmp_path.glob("candidates-*.json"))
+    assert uids(scan([ACME], "--no-enrich")) == ["u1"]
+    first, = tmp_path.glob("candidates-*.json")
+    text = first.read_text(encoding="utf-8")
+    assert uids(scan([ACME], "--no-enrich", "--dry-run")) == []
+    assert uids(scan([ACME], "--no-enrich")) == []
+    assert first.read_text(encoding="utf-8") == text
+    assert (tmp_path / f"{first.stem}-2.json").exists()
+
+
+def test_a_job_is_not_seen_until_its_list_is_written(scan, monkeypatch, tmp_path):
+    jobs = [job(1, "Test Engineer", "Text.")]
+    monkeypatch.setattr(fetch_jobs, "list_board", lambda c: (jobs, True, "h"))
+    with monkeypatch.context() as m:
+        def full(*a):
+            raise OSError("disk full")
+        m.setattr(fetch_jobs, "new_list", full)
+        with pytest.raises(OSError):
+            scan([ACME], "--no-enrich")
+    assert uids(scan([ACME], "--no-enrich")) == ["u1"]
+
+
+def test_one_opening_on_two_sources_is_not_two(scan, monkeypatch):
+    copy = job(9, "Test Engineer", "A snippet that is longer than the board's.")
+    copy.ats = "adzuna"
+    monkeypatch.setattr(fetch_jobs, "list_board",
+                        lambda c: ([job(1, "Test Engineer", "Text.")], True, "h"))
+    monkeypatch.setattr(adzuna_source, "search", lambda *a, **kw: [copy])
+    run = ("--sources", "boards,adzuna", "--no-enrich")
+    found = scan([ACME], *run)
+    assert [(c["uid"], c["duplicate_count"]) for c in found["candidates"]] == [("u1", 1)]
+    assert found["stats"]["duplicates"] == 1
+    assert uids(scan([ACME], *run)) == []                      # the copy counts as seen too
+
+
+@pytest.mark.parametrize("text, pay", [
+    ("Pay range: $65 - $85 per hour. $20,000 sign-on bonus", (135200, 176800)),
+    ("$65/hour - 85/hour", (135200, 176800)),
+    ("Hourly rate: $65.50", (136240, 136240)),
+    ("Salary: $95,000 - 140,000", (95000, 140000)),
+    ("Salary: $95-120k plus bonus", (95000, 120000)),
+    ("Salary: $95,000.00/year to $140,000.00/year", (95000, 140000)),
+    ("Annual bonus of up to $25,000. Base salary $120,000 - $150,000", (120000, 150000)),
+    ("Salary $95,000 - 10 weeks off", (95000, 95000)),
+    ("Compensation: $20,000 - sign-on bonus", (None, None)),
+    ("Pay range: $65 - $85", (None, None)),                    # no unit: not stated
+    ("Compensation: $22,000 per month", (None, None)),
+    ("Shift differential of $18/hour", (None, None)),
+    ("$18 per hour weekend differential", (None, None)),
+    ("$5 per hour", (None, None)),
+    # A bonus on the next line, or as a label, is not this figure's.
+    ("Salary: $85,000-$95,000\nBonus: 10%", (85000, 95000)),
+    ("Salary: $140,000 Equity: yes", (140000, 140000)),
+    ("Salary: $140,000 Sign-On Bonus: $5,000", (140000, 140000)),
+    ("Base salary: $140,000 - $170,000 Commission: uncapped", (140000, 170000)),
+    ("Annual base pay $130,000/year bonus eligible", (130000, 130000)),
+    ("Salary: $100,000 - $120,000 annual bonus target 10%", (100000, 120000)),
+    ("Salary: $120,000 - $150,000 401k match", (120000, 150000)),
+    ("Salary: competitive. $25,000 sign-on bonus: paid in May", (None, None)),
+    ("Salary: competitive. $25,000 annual bonus", (None, None)),
+    # An hourly figure is the pay only where the text is about pay.
+    ("We reimburse childcare up to $25/hour. Pay is competitive.", (None, None)),
+    ("Our minimum wage is $18 per hour. Salary competitive", (None, None)),
+    ("Pay is competitive. We cover $25/hour for childcare", (None, None)),
+    ("Classes that cost $25/hour are free. Pay is competitive.", (None, None)),
+    ("Pay is $30/hour and mileage is reimbursed", (62400, 62400)),
+    ("Mileage is reimbursed and the pay is $30/hour", (62400, 62400)),
+    ("The minimum wage is $18 per hour and we pay $30 per hour", (62400, 62400)),
+    ("Nurses earn $40 - $55 per hour", (83200, 114400)),
+    ("Full-time\n$40 - $55 per hour\nBoston", (83200, 114400)),
+    ("$30/hour starting pay", (62400, 62400)),
+])
+def test_pay_is_read_as_a_year(text, pay):
+    assert fetch_jobs.parse_comp(text, 15) == pay
+
+
+@pytest.mark.parametrize("text, years", [
+    ("Must be at least 18 years of age", None),
+    ("Must be 21 years or older. Requires 3+ years of experience", 3),
+    ("Acme has 20 years of experience building grids", None),
+    ("Backed by 125 years of experience", None),
+    ("With over 20 years of experience, Acme builds grids", None),
+    ("20+ years in business", None),
+    ("3-5+ years of experience", 3),
+    ("3 to 5 years of experience", 3),
+    ("1.5 years of experience", None),
+    # Still requirements:
+    ("The ideal candidate has 8+ years of experience", 8),
+    ("With 8+ years of experience in grids", 8),
+    ("- Have 8+ years of experience", 8),
+    ("At least 8 years of experience", 8),
+    ("10+ years of operations experience", 10),
+    ("8+ years of operations management experience required", 8),
+    ("10+ years of service delivery experience", 10),
+    ("12+ years of growth marketing experience", 12),
+    ("12+ years in business development", 12),
+    ("at least 10 years in business analysis", 10),
+    ("10+ years in business, finance or a related field", 10),
+    ("Minimum of 10 years in business.", 10),
+    ("Bachelor's degree and have 10+ years of experience", 10),
+    ("Able to travel and have 10+ years of experience", 10),
+    ("With 10+ years of experience in Java, Kubernetes", 10),
+    ("Requires a combined 10 years of education and experience", 10),
+    ("A combined 10 years of education and experience", 10),
+    # Still the company's own:
+    ("Join us after 20+ years of growth and innovation.", None),
+    ("Celebrating 15+ years of innovation in clean energy", None),
+    ("With 20+ years in business, Acme builds grids", None),
+    ("We build grids and have 20 years of experience", None),
+    ("With 20 years of experience in grids, Acme Power & Light provides energy", None),
+    ("A combined 20 years of experience", None),
+])
+def test_years_required(text, years):
+    assert fetch_jobs.parse_years_required(text)[0] == years
 
 
 def test_a_board_warning_ends_when_the_board_is_replaced(scan, monkeypatch):

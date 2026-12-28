@@ -21,9 +21,12 @@ personal data:
     names, and the Tailscale login, from data/ui-remote.json, which
     ui/phone.py writes when phone access is set up.
 
-A hit stops the export and names the file and line. `--check` runs the same
-check on this copy without writing anything, untracked engine files included;
-CI runs it on every push.
+A hit stops the export and names the file and line. `--check` runs the check on
+this copy without writing anything, untracked engine files included; CI runs it
+on every push. In the repository the template comes from, that is the whole
+check. In a copy made from the template it looks only for email addresses and
+phone numbers: the files there are the template's own, so an employer called
+Target, or a user called Mark, would be found in them with nothing wrong.
 """
 
 from __future__ import annotations
@@ -77,6 +80,12 @@ def is_engine(path: str) -> bool:
     return path not in PRIVATE and any(fnmatch.fnmatch(path, pattern) for pattern in ENGINE)
 
 
+def is_source() -> bool:
+    """True in the repository the template is exported from, the only one with
+    the files the export leaves out."""
+    return any(os.path.exists(os.path.join(ROOT, p)) for p in PRIVATE)
+
+
 def git_files(*args: str) -> list[str]:
     out = subprocess.run(["git", "ls-files", *args], cwd=ROOT, capture_output=True,
                          text=True, check=True).stdout
@@ -84,9 +93,10 @@ def git_files(*args: str) -> list[str]:
             and os.path.isfile(os.path.join(ROOT, p))]
 
 
-def personal_terms() -> list[tuple[str, re.Pattern]]:
+def personal_terms(phone_only: bool = False) -> list[tuple[str, re.Pattern]]:
     """(what it is, pattern) for everything that would identify this copy's
-    user, read from their own files. Stops if a file that holds such details is
+    user, read from their own files. With `phone_only`, just their phone number,
+    which no ordinary word can match; scan() finds any email by itself. Stops if a file that holds such details is
     there but cannot be read: with nothing to look for, everything would pass."""
     found: list[tuple[str, str]] = []
     contact = os.path.join(ROOT, "content/contact.local.md")
@@ -142,6 +152,11 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
         login = str(access.get("login") or "").strip()
         if login:
             found.append(("your Tailscale login", login))
+    if phone_only:
+        # Not the example's 555 number, in a contact file not filled in yet. Only the
+        # exchange, the middle three digits, tells: a real number can end in 5553.
+        found = [(label, term) for label, term in found
+                 if label == "your phone" and re.sub(r"\D", "", term)[-7:-4] != "555"]
     terms = [(label, re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.I))
              for label, term in found]
     # The phone by its digits too, however they are separated.
@@ -202,7 +217,7 @@ def main() -> int:
             raise SystemExit("These engine files have uncommitted changes; commit them "
                              "first, so the export matches a commit:\n" + dirty)
 
-    hits = scan(ROOT, files, personal_terms())
+    hits = scan(ROOT, files, personal_terms(phone_only=args.check and not is_source()))
     if hits:
         print("Personal data in files that would be shared:", file=sys.stderr)
         for h in hits:
