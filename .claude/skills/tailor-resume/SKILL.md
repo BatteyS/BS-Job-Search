@@ -36,18 +36,22 @@ the seven roles marked apply carried 539-character descriptions — about eighty
 Enough to score a role, nowhere near enough to tailor one.
 
 ```bash
-python scripts/fetch_posting.py --url "<url>" --out "Applications/<Company>/<Job Title> - posting.txt"
+python scripts/fetch_posting.py --url "<url>" --company "<Company>" --title "<Job Title>"
 ```
 
 It saves the text beside the resume — postings vanish once filled, and this is the copy
-worth having for interview prep. Exit codes:
+worth having for interview prep. The names are cleaned for the file, the same way in every
+script here: a slash or a colon becomes `-`, and a dot at the end goes, so "Acme Health,
+Inc." is filed under `Applications/Acme Health, Inc/`. Wherever a path below says
+`Applications/<Company>/<Job Title>`, use the names as cleaned, also for a posting you
+save from a browser or a paste. Exit codes:
 
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | full description | read it, then continue |
 | 2 | too short — JS-rendered page or a board root URL | fetch it in a browser, or ask for a paste |
 | 3 | closed, expired, or 404 | **stop.** Report it and skip the role |
-| 4 | network or HTTP failure | retry once, then ask |
+| 4 | network or HTTP failure, or not a web page, such as a PDF | retry once, then ask |
 
 **Before a browser or a paste, try the employer's own board.** A LinkedIn or aggregator
 link that fails or comes back thin is usually also on the employer's Greenhouse, Lever,
@@ -97,6 +101,8 @@ order, the layout variant, and which optional sections appear.
 - A bullet is either a **match string** (any unique fragment of the bullet) or an object
   with `match` plus optional `text` to reword it. Escapes and wrapping are ignored, so
   write matches naturally — `M&V` finds a stored `M\&V`.
+- A role is named by `employer` and `role`. Add `"dates"` when the same title was held
+  twice at one employer.
 - **Manifest order is page order** within each section. No relevance heuristic runs.
 - `"variant": "split"` splits into *Relevant Experience* and *Additional Experience*;
   `"additional": true` puts a role in the second group. Use split when the strongest
@@ -212,6 +218,9 @@ find more. That message means you under-asked.
 Once the right bullets are chosen, reword them in the posting's vocabulary via `text`.
 
 - The builder can only **replace** a bullet that already exists. It cannot add one.
+- `text` works for the bullets of a role or another entry. A line of Skills, or of any
+  section of bare bullets such as Certifications, prints as `master.md` has it, and a
+  `text` there stops the build.
 - A match hitting zero or several bullets is a **hard error**, never a silent no-op. So is
   a bullet named twice, which would print twice.
 - A rewrite with a **number its bullet lacks**, in digits or words, stops the build. It does
@@ -237,8 +246,9 @@ ask — a fabricated bullet is far worse than a thinner resume.
 If real experience is missing from `master.md` entirely, it cannot go on a resume. That is
 a gap to raise with the user so **they** add it. `master.md` is human-maintained ground
 truth; never add a fact to it on their behalf, and tell them explicitly if they ask you to
-change it. The one route in besides their own hand is the cover-letter interview, which
-adds what they tell it and approve (CLAUDE.md).
+change it. The routes in besides their own hand are `/setup` and the interview in
+`/cover-letter`, `/tailor-digest` and `/interview-prep`, which add only what they say and
+approve (CLAUDE.md).
 
 ## Step 4 — build
 
@@ -273,7 +283,8 @@ Two lines decide whether you are done:
 
 - **`trimmed to hold the page limit`** — you overshot, and the builder chose what to lose.
   Check what went: if it was evidence the posting asked for, cut something else in the
-  manifest instead of accepting the builder's pick.
+  manifest instead of accepting the builder's pick. If nothing is left to trim and it is
+  still too long, it is not filed: shorten the longest bullets.
 - **`roughly N lines of slack still on the page`** — you under-asked. Add more `fill`
   candidates and rebuild. Do not leave this line unanswered; it is the exact defect the
   fill pass exists to catch. LaTeX measures this itself, so it appears on every machine.

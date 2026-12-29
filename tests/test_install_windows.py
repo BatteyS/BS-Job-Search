@@ -241,10 +241,11 @@ def pc(tmp_path):
         (template / rel).write_text("")
     (template / "scripts/install_latex.py").write_text(NO_LATEX)
     shutil.copy(os.path.join(ROOT, "ui", "icon.py"), template / "ui" / "icon.py")
-    shutil.copy(os.path.join(ROOT, "start.cmd"), template / "start.cmd")
     shutil.copy(SCRIPT, template / "install.ps1")
     subprocess.run(["git", "init", "-q", "-b", "main", str(template)], check=True)
-    commit(template, "the template")
+    commit(template, "before start.cmd")
+    shutil.copy(os.path.join(ROOT, "start.cmd"), template / "start.cmd")
+    commit(template, "start.cmd")
 
     env = {"OS": "Windows_NT", "USERPROFILE": str(home), "HOME": str(home), "LOCALAPPDATA": str(local),
            "APPDATA": str(roaming), "SystemRoot": str(windows), "PROCESSOR_ARCHITECTURE": "AMD64",
@@ -266,12 +267,13 @@ def pc(tmp_path):
     m.start_menu = roaming / "Microsoft/Windows/Start Menu/Programs/Job Search.lnk"
     m.desktop = home / "Desktop/Job Search.lnk"
 
-    def run(*args, how="one line", extra=None, drop=(), after="", pasted=False):
+    def run(*args, how="one line", extra=None, drop=(), after="", pasted=False, flags=()):
         """The installer as the README's one line runs it (irm | iex; with
         options, the scriptblock form the header gives), or as a file from
         inside a copy (-File install.ps1). `after` runs next in the same
         PowerShell. pasted=True runs it all without -Command, as in a window
-        someone pasted the line into, where a stop does not exit."""
+        someone pasted the line into, where a stop does not exit. `flags` go to
+        PowerShell itself."""
         e = {**env, **(extra or {})}
         for k in drop:
             e.pop(k, None)
@@ -287,7 +289,7 @@ def pc(tmp_path):
         how_given = ["-Command", command]
         if pasted:
             how_given = ["-EncodedCommand", base64.b64encode(command.encode("utf-16-le")).decode()]
-        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", *how_given],
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", *flags, *how_given],
                            env=e, cwd=str(tmp_path), capture_output=True, text=True, timeout=180,
                            stdin=subprocess.DEVNULL)
         r.calls = (state / "calls").read_text().splitlines()
@@ -490,6 +492,88 @@ def test_someone_elses_job_search_is_left_alone(pc):
     assert pc.shortcut(pc.start_menu)["TargetPath"] == str(pc.copy / "start.cmd")
 
 
+@needs_pwsh
+def test_a_copy_without_start_cmd_is_brought_up_to_date(pc):
+    subprocess.run(["git", "clone", "-q", str(pc.template), str(pc.copy)], check=True)
+    subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=pc.copy, check=True)
+    assert not (pc.copy / "start.cmd").exists()
+    r = pc.run("-NoLatex", "-NoOpen")
+    assert r.returncode == 0, r.all
+    assert (pc.copy / "start.cmd").is_file()
+    assert "brought in the template's last 1 update(s)" in r.stdout
+
+
+@needs_pwsh
+def test_a_copy_with_work_in_it_is_never_updated_by_force(pc):
+    subprocess.run(["git", "clone", "-q", str(pc.template), str(pc.copy)], check=True)
+    subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=pc.copy, check=True)
+    (pc.copy / "ui/server.py").write_text("# my change\n")
+    r = pc.run("-NoLatex", "-NoOpen")
+    assert r.returncode == 1
+    assert "Update" in r.stderr and (pc.copy / "ui/server.py").read_text() == "# my change\n"
+    assert not (pc.copy / "start.cmd").exists()
+
+
+# uv.lock as the template has it, and as uv rewrites it where a mirror is set.
+LOCK = """version = 1
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/demo-1.0-py3-none-any.whl", hash = "sha256:aa", size = 10, upload-time = "2026-01-02T03:04:05.678Z" },
+]
+"""
+MIRRORED = """version = 1
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://mirror.example.com/simple" }
+wheels = [
+    { url = "https://mirror.example.com/files/demo-1.0-py3-none-any.whl", hash = "sha256:aa" },
+]
+"""
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lock, updated", [
+    (MIRRORED, True),
+    (MIRRORED.replace("sha256:aa", "sha256:bb"), False),
+    (MIRRORED.replace('"1.0"', '"1.1"'), False),
+])
+def test_a_mirrors_addresses_in_uv_lock_do_not_hold_up_the_update(pc, lock, updated):
+    """A uv set to a company's mirror writes its addresses into uv.lock, which is
+    no work of the user's; a change of the packages themselves may be."""
+    (pc.template / "uv.lock").write_text(LOCK)
+    commit(pc.template, "a lockfile")
+    copy = pc.copy
+    subprocess.run(["git", "clone", "-q", str(pc.template), str(copy)], check=True)
+    (pc.template / "uv.lock").write_text(LOCK.replace("demo", "newer"))
+    commit(pc.template, "a newer lockfile")
+    (copy / "uv.lock").write_text(lock)
+    # The packages install only once the template's fix is in.
+    script(str(pc.state / "uv"), UV.replace("sync)", "sync) grep -q newer uv.lock || exit 1;"))
+    r = pc.run("-NoLatex", "-NoOpen")
+    assert r.returncode == (0 if updated else 1), r.all
+    assert ("brought in the template's last 1 update(s)" in r.stdout) == updated
+    assert (copy / "uv.lock").read_text() == (LOCK.replace("demo", "newer") if updated else lock)
+
+
+@needs_pwsh
+def test_a_uv_older_than_the_lockfile_updates_itself(pc):
+    script(str(pc.state / "uv"), UV.replace(
+        "sync)", 'self) touch "$STUB_STATE/updated" ;;\n  sync) [ -f "$STUB_STATE/updated" ] || '
+                 '{ echo "error: Failed to parse uv.lock: unsupported version" >&2; exit 2; };'))
+    r = pc.run("-NoLatex", "-NoOpen")
+    assert r.returncode == 0, r.all
+    assert [c for c in r.calls if c.startswith(("uv self", "uv sync"))] == [
+        "uv sync --inexact", "uv self update", "uv sync --inexact"]
+    assert "so it updated itself" in r.stdout
+    assert (pc.copy / ".venv").is_dir()
+
+
 @pytest.mark.parametrize("extra, drop, says", [
     ({}, ("OS",), "This installer is for Windows"),
     ({"STUB_BUILD": "17134"}, (), "needs Windows 10 version 1809"),
@@ -535,6 +619,17 @@ def test_pasted_into_a_window_a_stop_leaves_the_window_open(pc):
                        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     assert "This installer is for Windows" in r.stderr
     assert r.stdout.strip().endswith("still here")
+
+
+@needs_pwsh
+@pytest.mark.parametrize("flags, stays", [(("-NoExit",), True), (("-noe",), True), ((), False)])
+def test_a_stop_leaves_a_window_open_that_was_started_with_noexit(pc, flags, stays):
+    """VS Code's PowerShell terminal is one: powershell -noexit -command. A
+    -Command without it is a run of its own, and ends with exit code 1."""
+    r = pc.run("-NoLatex", "-NoOpen", drop=("OS",), after="'still here'", flags=flags)
+    assert "This installer is for Windows" in r.stderr, r.all
+    assert ("still here" in r.stdout.splitlines()) == stays
+    assert stays or r.returncode == 1
 
 
 @needs_pwsh

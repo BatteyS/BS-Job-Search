@@ -12,8 +12,8 @@ Write the message describing what changed and why, nothing else.
 | File | Role |
 |---|---|
 | `profile/profile.md` | Career profile, constraints, scoring rubric. Human-maintained. |
-| `content/master.md` | Every resume fact. Facts come from the user: added by hand, or through the two interviews below. |
-| `content/story.md` | Motivations and stories for cover letters, in the user's words. Human-maintained, plus the two interviews below. |
+| `content/master.md` | Every resume fact. Facts come from the user: added by hand, or through the interviews below. |
+| `content/story.md` | Motivations and stories for cover letters, in the user's words. Human-maintained, plus the interviews below. |
 
 Skills and scripts **select** from these; they never invent, embellish, or infer a claim.
 If a posting wants something the user genuinely lacks, that is a gap to report, not
@@ -27,8 +27,9 @@ the user approves it:
 - **`/setup`** writes the first version of each file from the user's own resume and what
   they say in its interview. Each is a draft until the user has read all of it and
   approved it, and `/setup` never rewrites a file that exists unless the user asks it to.
-- **The cover-letter interview** (`/cover-letter`, and `/tailor-digest` for roles ticked
-  `cover letter`; added 2026-11-02) asks for what a letter needs that these files lack.
+- **The cover-letter interview** (`/cover-letter`, `/tailor-digest` for roles ticked
+  `cover letter`, and `/interview-prep`; added 2026-11-02) asks for what a letter or a
+  prep sheet needs that these files lack.
   It then adds the answers to `story.md`, and any new resume fact to `master.md`. It shows
   the exact text first and writes only what the user approves. It adds without rewriting
   or removing what is there, except to end a role the user says has ended, and it never
@@ -61,7 +62,7 @@ the user approves it:
 ## Personal data
 
 `content/contact.local.md` is the only file holding contact details, and it is gitignored
-so this repo stays scrubbed. Never write a phone number or email into a tracked file.
+so they stay out of the repository. Never write a phone number or email into a tracked file.
 
 ## Per-machine setup
 

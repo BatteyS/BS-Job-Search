@@ -42,6 +42,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import unicodedata
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -135,12 +138,13 @@ def parse_master(path: str) -> tuple[dict, list[Entry]]:
 
 def read_master(path: str) -> tuple[dict, list[Entry], list[str]]:
     """parse_master, plus the lines that are no bullet, heading or detail it can
-    read ("- [p2] ...", "* ...", "### ...", plain text), each with the place it
-    stands. They reach no page, so whoever wrote them has to be told."""
-    raw = open(path, encoding="utf-8").read()
+    read ("- [p2] ...", "* ...", "### ...", "GPA: 3.8", plain text), each with the
+    place it stands. They reach no page, so whoever wrote them has to be told."""
+    # -sig: Notepad's "UTF-8 with BOM" puts a mark ahead of the front matter.
+    raw = open(path, encoding="utf-8-sig").read()
 
     front: dict = {}
-    m = re.match(r"^---\n(.*?)\n---\n", raw, re.S)
+    m = re.match(r"^---\n(.*?)\n---[ \t]*(?:\n|\Z)", raw, re.S)
     if m:
         for line in m.group(1).splitlines():
             if ":" in line:
@@ -193,6 +197,9 @@ def read_master(path: str) -> tuple[dict, list[Entry], list[str]]:
             parts = [p.strip() for p in s[3:].split("|")]
             cur = Entry(section=section, title_parts=parts)
             entries.append(cur)
+            extra = " | ".join(p for p in parts[3:] if p)
+            if extra:
+                skip(f"{extra} (a heading has three parts)")
         elif re.match(r"###+\s", s) or re.match(r"#+[^\W\d]", s):
             flush()
             skip(s)
@@ -205,9 +212,9 @@ def read_master(path: str) -> tuple[dict, list[Entry], list[str]]:
             buf.append(s)
         elif not s:
             flush()
-        elif s and cur is not None and ":" in s and not s.startswith("-"):
-            k, v = s.split(":", 1)
-            cur.meta[k.strip()] = v.strip()
+        # The one detail that prints: where a school is.
+        elif cur is not None and section.lower() == "education" and re.match(r"location\s*:", s):
+            cur.meta["location"] = s.split(":", 1)[1].strip()
         elif re.search(r"\w", s):       # plain text under a heading; a rule is not
             skip(s)
     flush()
@@ -409,10 +416,22 @@ def esc(s: str) -> str:
     return shield(re.sub(r"\*\*(.+?)\*\*", r"\\textbf{\1}", s))
 
 
+# Signs pasted from a PDF or a web page that pdflatex cannot set: the invisible
+# ones go, thin spaces and the minus sign become what LaTeX has for them (inside $...$
+# a minus is one "-", as "--" would print two).
+_PASTED = {**dict.fromkeys((0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF)),
+           0x2009: "~", 0x202F: "~", 0x2212: r"\ifmmode-\else--\fi{}"}
+
+
 def shield(s: str) -> str:
-    """Put a leading [ or * in braces. After \\item, LaTeX reads "[Award]" as the
-    label and drops the bullet mark; after \\\\, it reads "[2]" as a length and
-    stops, and swallows a "*"."""
+    """The last step for all text, plain or LaTeX: mend what was pasted (_PASTED,
+    and an accent stored apart from its letter), and put a leading [ or * in
+    braces. After \\item, LaTeX reads "[Award]" as the label and drops the bullet
+    mark; after \\\\, it reads "[2]" as a length and stops, and swallows a "*"."""
+    # Only the accents: NFC on everything would also turn the ohm sign, which sets, into
+    # a Greek letter, which does not.
+    s = re.sub(r"\w[\u0300-\u036f]+", lambda m: unicodedata.normalize("NFC", m[0]),
+               s.translate(_PASTED))
     return re.sub(r"\A(\s*)([\[*])", r"\1{\2}", s)
 
 
@@ -435,7 +454,7 @@ def master_format(path: str, front: dict) -> tuple[str, str]:
         return stated, "set in its front matter"
     if stated:
         raise SystemExit(f"{path}: format must be text or latex, not {stated!r}")
-    raw = re.sub(r"<!--.*?-->", "", open(path, encoding="utf-8").read(), flags=re.S)
+    raw = re.sub(r"<!--.*?-->", "", open(path, encoding="utf-8-sig").read(), flags=re.S)
     if LATEX_SOURCE.search(raw):
         return "latex", "it contains LaTeX escapes such as \\$ or \\%"
     return "text", "it contains no LaTeX escapes"
@@ -460,8 +479,9 @@ class Fmt:
 
 def render_entry(e: Entry, fmt: Fmt) -> str:
     lines = []
-    if e.section == "Skills":
-        return ""
+    if e.meta.get("list"):      # bare bullets: there is no name to print above them
+        return "\n".join(["\\begin{itemize}", *(f"  \\item {fmt.prose(b.text)}" for b in e.bullets),
+                          "\\end{itemize}"]) if e.bullets else ""
     if e.section == "Education":
         loc = fmt.label(e.meta.get("location", ""))
         lines.append(f"\\textbf{{{fmt.label(e.employer)}}} \\hfill {loc} \\\\")
@@ -471,6 +491,8 @@ def render_entry(e: Entry, fmt: Fmt) -> str:
             lines.append("\\begin{itemize}")
             lines += [f"  \\item {fmt.prose(b.text)}" for b in e.bullets]
             lines.append("\\end{itemize}")
+        else:
+            lines.append("\\par")
         lines.append("\\vspace{0pt}")
         return "\n".join(lines)
 
@@ -592,10 +614,11 @@ def contact_header(path: str) -> tuple[dict, str]:
 def load_contact(path: str = CONTACT) -> dict:
     """Contact details, kept out of the repo.
 
-    This is the only file holding personal contact information, so the project
-    can be shared or made public without a scrub. It is gitignored, which means
-    it does NOT sync between machines -- fail loudly rather than silently
-    shipping a resume that says "Your Name / you@example.com".
+    This is the only file holding personal contact information, so your phone
+    number and email stay out of the repository. Keep the repository private all
+    the same: your profile and resume facts are tracked in it. This one
+    is gitignored, which means it does NOT sync between machines -- fail loudly rather
+    than silently shipping a resume that says "Your Name / you@example.com".
     """
     if not os.path.exists(path):
         raise SystemExit(
@@ -670,13 +693,48 @@ COMPILER = None
 def run_pdflatex(texpath: str, build: str) -> str:
     """The default compiler: the pdflatex scripts/latex.py picks, one that has
     every package, wherever it is installed, so PATH need not name it.
-    max_print_line keeps TeX from cutting its error lines at 79 columns."""
+    max_print_line keeps TeX from cutting its error lines at 79 columns. It runs in
+    the .tex file's folder, as TeX reads a ~ or % in a path as a command."""
     r = subprocess.run(
         [latex.pdflatex(), "-interaction=nonstopmode", "-halt-on-error",
-         "-file-line-error", "-output-directory", build, texpath],
+         "-file-line-error", "-output-directory", build, os.path.basename(texpath)],
         capture_output=True, text=True, errors="replace", timeout=180,
+        cwd=os.path.dirname(os.path.abspath(texpath)),
         env={**os.environ, "max_print_line": "1000"})
     return r.stdout or ""
+
+
+def _try_lock(fh) -> None:
+    """Lock an open file, or raise BlockingIOError or PermissionError (Windows)
+    while another build has it. The system frees it when a build is stopped."""
+    try:
+        import fcntl
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        import msvcrt
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+@contextmanager
+def one_build():
+    """Wait for any other build, then keep others out until this one has filed.
+    Builds share editing_<variant>.tex and its PDF, so two at once would file one
+    employer's resume under the other."""
+    os.makedirs(BUILD, exist_ok=True)
+    told = False
+    with open(os.path.join(BUILD, ".lock"), "a") as fh:     # closing it frees the lock
+        while True:
+            try:
+                _try_lock(fh)
+                break
+            except (BlockingIOError, PermissionError):
+                if not told:
+                    print("waiting for another build to finish", file=sys.stderr)
+                    told = True
+                time.sleep(0.2)
+            except (ImportError, OSError):      # a host or a disk without locks
+                break
+        yield
 
 
 def compile_pdf(texpath: str) -> tuple[bool, int, str]:
@@ -773,9 +831,9 @@ def norm_match(s: str) -> str:
 def blank_math(text: str) -> tuple[str, bool]:
     """Blank out balanced $...$ math spans so their contents aren't misjudged.
 
-    master.md writes subscripts as real math -- CO$_2$, Li$_4$ZrF$_8$ -- so a
+    master.md writes subscripts as real math -- CO$_2$, Fe$_2$O$_3$ -- so a
     check that flagged every unescaped '$' would reject the correct spelling of
-    half the battery bullets. Inside math, '_' and '^' are also legitimate.
+    every formula. Inside math, '_' and '^' are also legitimate.
 
     A span only counts as math if it is short and space-free, which is what
     distinguishes CO$_2$ from a pay range like "$125,000 to $165,000" that
@@ -829,6 +887,10 @@ _RANGE = re.compile(
     rf"(\s?{_SCALE}|(?-i:MM|M|BN|Bn|bn|B|K|k)\b))", re.I)
 
 
+# "B2B", "H1B" and "H-1B" are names, not two and one billion.
+_CODE = re.compile(r"\b(?:[A-Z]{1,2}|[A-Z]-)\d[A-Z]\b")
+
+
 def _value(n: str) -> Decimal:
     """The amount of one _NUMBER, in digits or words."""
     return Decimal(n) if n[-1].isdigit() else max(map(Decimal, numbers(n)), default=Decimal(1))
@@ -877,7 +939,7 @@ def numbers(s: str) -> set[str]:
     "One" counts only inside a larger number ("one million", "twenty-one"),
     because alone it is rarely a quantity ("one of the", "one-on-one").
     """
-    s = _RANGE.sub(_share_scale, _halves_in_digits(s))
+    s = _RANGE.sub(_share_scale, _halves_in_digits(_CODE.sub(" ", s)))
     toks = [(m[1] or m[3] or "", (m[2] or m[4] or "").lower(), (m[5] or "").lower())
             for m in _QUANTITY.finditer(s)]
     words = [t[2] for t in toks] + ["", ""]
@@ -945,8 +1007,13 @@ def _whole(n: Decimal) -> Decimal:
 # Amounts with no figure to compare. A source can say the same another way ("half"
 # for 50%), so one it lacks is for the writer to check, not an error.
 _VAGUE = [re.compile(rf"\b(?:{w})\b", re.I) for w in (
-    r"half|halves|halved?|halving", r"doubl(?:e|es|ed|ing)|twice", r"tripl(?:e|es|ed|ing)",
-    r"quadrupl(?:e|es|ed|ing)", "dozens", "hundreds", "thousands", "millions", "billions")]
+    r"half|halves|halved?|halving", r"doubl(?:e|es|ed|ing)|twice|twofold",
+    r"tripl(?:e|es|ed|ing)|threefold", r"quadrupl(?:e|es|ed|ing)|fourfold", "fivefold",
+    "tenfold", "hundredfold", "dozens", "hundreds", "thousands", "millions", "billions",
+    # Not "a third party", nor "$2M a quarter".
+    *(rf"(?:a|one)[\s-]{part}(?=\sof\b)|(?<=\bby )(?:a|one)[\s-]{part}(?=\s*(?:[^\w\s-]|$)"
+      r"|\s(?:in|over|within|and|while|through|after|with|from|since|for|at|on|to|across)\b)"
+      for part in ("third", "quarter")))]
 
 
 def vague_amounts(text: str, backing: str) -> list[str]:
@@ -964,6 +1031,80 @@ def unescaped_specials(text: str) -> list[tuple[int, str]]:
                 if c == "$" and (i == 0 or text[i - 1] != BS)]
     return [(i, c) for i, c in enumerate(rest)
             if c in LATEX_SPECIALS and c != "$" and (i == 0 or rest[i - 1] != BS)]
+
+
+# A link's address may hold any special.
+_LINK = re.compile(r"\\(?:href|url)\s*\{[^{}]*\}")
+
+
+def _is_math(span: str, after: str) -> bool:
+    """Whether what stands between two dollar signs is a formula, not two amounts:
+    "$5 to $10" has a space just inside, and "$5M-$10M" a digit on both sides."""
+    if not span.strip():
+        return False
+    if not re.search(r"\w", span) or re.search(r"[\^_]|\\(?!text|emph|href|url)[a-zA-Z]", span):
+        return True                       # as "$ \\sim $50"
+    if re.match(r"\.?\d", span) and re.match(r"\.?\d", after):
+        return span == span.strip() and "=" in span
+    return span == span.strip() or bool(re.search("[<>]", span))
+
+
+def bare_specials(line: str) -> set[str]:
+    """The specials that LaTeX would act on in a line of a LaTeX-source master.md.
+
+    Looser than unescaped_specials(), the check on a rewrite: links and long math,
+    which compile, pass. Dollar signs pair from left to right, as LaTeX pairs them.
+    """
+    line = re.sub(r"\\[()]", "$", _LINK.sub(" ", line))     # \(x\) is $x$
+    parts = re.split(r"(?<!\\)\$", line)
+    if len(parts) % 2 == 0 or not all(map(_is_math, parts[1::2], parts[2::2])):
+        return {"$"}
+    # A % starts a comment in math too.
+    return ({c for p in parts[::2] for c in re.findall(r"(?<!\\)[&%#_]", p)}
+            | {c for p in parts[1::2] for c in re.findall(r"(?<!\\)%", p)})
+
+
+def check_escapes(lines: list[str]) -> None:
+    """Stop the build when a line of a LaTeX-source master.md holds a bare special.
+
+    One \\$ anywhere makes the whole file LaTeX, and a bullet added later as plain
+    text then loses all that follows its "%", without an error from LaTeX.
+    """
+    bad = []
+    for line in dict.fromkeys(lines):
+        chars = sorted(bare_specials(line))
+        if chars:
+            bad.append(f"  {' '.join(chars)}  in: {line}")
+    if bad:
+        raise SystemExit(
+            "master.md is read as LaTeX source, and these lines have special characters "
+            "without a\nbackslash, which would cut the line off or break the build:\n"
+            + "\n".join(bad) + f"\nWrite them as {BS}$11M, M{BS}&V, 10{BS}%. If the file is "
+            "meant as plain text, set `format: text`\nin its front matter and take the "
+            "backslashes out.")
+
+
+def page_lines(plan: Plan, edu: list[Entry], fill: list[dict],
+               display: dict[str, str]) -> list[str]:
+    """Every heading, label and bullet that is on the page, or may be by `fill`."""
+    entries = edu + plan.experience + plan.projects
+    bullets = list(plan.skills)
+    names = ["Skills"] if plan.skills else []
+    for name, items in plan.extra.items():
+        for it in items:
+            (bullets if isinstance(it, Bullet) else entries).append(it)
+            names.append(name)
+    for c in fill:
+        if "entry" in c:
+            entries.append(Entry(c["entry"].section, c["entry"].title_parts, c["bullets"]))
+        else:
+            bullets.append(c["bullet"])
+            names.append(c.get("section", "Skills"))
+    names += [e.section for e in entries]
+    return ([display.get(n, n) for n in names]
+            + [t for e in entries for t in [*e.title_parts[:3], e.meta.get("location", ""),
+                                            *(b.text for b in e.bullets)]]
+            + [b.text for b in bullets])
 
 
 @dataclass
@@ -999,28 +1140,42 @@ def section_pool(entries: list[Entry], name: str) -> Entry:
     return Entry(name, [name], [b for e in entries if e.section == name for b in e.bullets])
 
 
-def find_entry(entries: list[Entry], section: str, employer: str, role: str) -> Entry:
+def find_entry(entries: list[Entry], section: str, employer: str, role: str,
+               dates: str = "") -> Entry:
+    def fold(s: str) -> str:
+        return re.sub(r"\s*[–—-]\s*", "-", s.lower())
+
     hits = [e for e in entries
             if e.section == section
             and employer.lower() in e.employer.lower()
-            and (not role or role.lower() in e.role.lower())]
-    # A promotion leaves one title inside the other ("Product Marketing Manager"
-    # in "Senior Product Marketing Manager"); an exact title picks the earlier role.
-    exact = [e for e in hits if role and e.role.lower() == role.lower()]
-    if len(hits) > 1 and len(exact) == 1:
-        hits = exact
+            and (not role or role.lower() in e.role.lower())
+            and fold(dates) in fold(e.dates)]
+    # One name can stand inside another ("Acme" in "Acme Labs"), and a promotion
+    # leaves one title inside the other ("Product Marketing Manager" in "Senior
+    # Product Marketing Manager"): the exact name goes first, then the exact title.
+    hits = [e for e in hits if e.employer.lower() == employer.lower()] or hits
+    hits = [e for e in hits if role and e.role.lower() == role.lower()] or hits
     if len(hits) != 1:
-        where = "; ".join(f"{e.employer} | {e.role}" for e in hits) or "nothing"
+        where = "; ".join(" | ".join(e.title_parts[:3]) for e in hits) or "nothing"
         raise SystemExit(
-            f"manifest: {section} entry {employer!r} / {role!r} matched "
-            f"{len(hits)} roles ({where}). Name it as it appears in master.md.")
+            f"manifest: {section} entry {employer!r} / {role!r}"
+            + (f" / {dates!r}" if dates else "")
+            + f" matched {len(hits)} roles ({where}). Name it as it appears in master.md"
+            + (', and add "dates" where only those differ.' if hits else "."))
     return hits[0]
+
+
+def same_role(a: Entry, b: Entry) -> bool:
+    """One job held twice at one employer is two roles, told apart by the dates."""
+    return (a.employer, a.role, a.dates) == (b.employer, b.role, b.dates)
 
 
 def find_bullet(entry: Entry, match: str, used: set[int] | None = None) -> Bullet:
     """The one bullet `match` names. `used` holds the bullets already taken, by
     identity, and one named again is an error: it would print twice."""
     hits = [b for b in entry.bullets if norm_match(match) in norm_match(b.text)]
+    if len(hits) > 1:       # "Excel" is also inside "Python, SQL, Excel"
+        hits = [b for b in hits if norm_match(match) == norm_match(b.text)] or hits
     if len(hits) != 1:
         raise SystemExit(
             f"manifest: under {entry.employer} | {entry.role}, match {match!r} hit "
@@ -1034,6 +1189,18 @@ def find_bullet(entry: Entry, match: str, used: set[int] | None = None) -> Bulle
                 "bullet the manifest already has, so it would print twice. Take one out.")
         used.add(id(hits[0]))
     return hits[0]
+
+
+def find_line(pool: Entry, item, used: set[int] | None = None) -> Bullet:
+    """The one line of Skills or another list section a manifest item names."""
+    if isinstance(item, str):
+        item = {"match": item}
+    if item.get("text"):
+        raise SystemExit(
+            f"manifest: under {pool.employer}, {item['match']!r} has a `text`, but only the "
+            "bullets of an entry can be reworded. A line of this section prints as it is in "
+            "master.md: take the `text` out.")
+    return find_bullet(pool, item["match"], used)
 
 
 def take(entry: Entry, spec: list, mode: str = "latex",
@@ -1091,7 +1258,8 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
     used: set[int] = set()
 
     for item in man.get("experience", []):
-        e = find_entry(entries, "Experience", item["employer"], item.get("role", ""))
+        e = find_entry(entries, "Experience", item["employer"], item.get("role", ""),
+                       item.get("dates", ""))
         bullets, rw = take(e, item.get("bullets", []), mode, used)
         plan.rewrites += rw
         ne = Entry("Experience", e.title_parts, bullets, dict(e.meta))
@@ -1099,7 +1267,8 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
         plan.experience.append(ne)
 
     for item in man.get("projects", []):
-        e = find_entry(entries, "Projects", item["employer"], item.get("role", ""))
+        e = find_entry(entries, "Projects", item["employer"], item.get("role", ""),
+                       item.get("dates", ""))
         bullets, rw = take(e, item.get("bullets", []), mode, used)
         plan.rewrites += rw
         plan.projects.append(
@@ -1108,8 +1277,7 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
     skill_pool = Entry("Skills", ["Skills"],
                        [b for e in entries if e.section == "Skills" for b in e.bullets])
     for item in man.get("skills", []):
-        match = item if isinstance(item, str) else item["match"]
-        plan.skills.append(find_bullet(skill_pool, match, used))
+        plan.skills.append(find_line(skill_pool, item, used))
 
     # Any other section: lines by match for a list section, entries like
     # projects otherwise.
@@ -1117,12 +1285,12 @@ def resolve_manifest(entries: list[Entry], man: dict, mode: str = "latex",
         s = extra_section(name, kinds)
         if kinds[s] == "list":
             pool = section_pool(entries, s)
-            plan.extra[s] = [find_bullet(pool, it if isinstance(it, str) else it["match"], used)
-                             for it in spec]
+            plan.extra[s] = [find_line(pool, it, used) for it in spec]
             continue
         items = []
         for item in spec:
-            e = find_entry(entries, s, item["employer"], item.get("role", ""))
+            e = find_entry(entries, s, item["employer"], item.get("role", ""),
+                           item.get("dates", ""))
             bullets, rw = take(e, item.get("bullets", []), mode, used)
             plan.rewrites += rw
             items.append(Entry(s, e.title_parts, bullets, dict(e.meta)))
@@ -1152,7 +1320,7 @@ def resolve_fill(entries: list[Entry], man: dict, mode: str = "latex",
             pool = Entry("Skills", ["Skills"],
                          [b for e in entries if e.section == "Skills"
                           for b in e.bullets])
-            b = find_bullet(pool, item["match"])
+            b = find_line(pool, item)
             out.append({"kind": "skills", "bullet": b, "rewrites": [],
                         "label": f"skills line: {b.text[:52]}"})
             continue
@@ -1160,11 +1328,12 @@ def resolve_fill(entries: list[Entry], man: dict, mode: str = "latex",
         if kind not in ("projects", "experience"):
             s = extra_section(kind, kinds)
             if kinds[s] == "list":
-                b = find_bullet(section_pool(entries, s), item["match"])
+                b = find_line(section_pool(entries, s), item)
                 out.append({"kind": "list", "section": s, "bullet": b, "rewrites": [],
                             "label": f"{s} line: {b.text[:52]}"})
                 continue
-            e = find_entry(entries, s, item["employer"], item.get("role", ""))
+            e = find_entry(entries, s, item["employer"], item.get("role", ""),
+                           item.get("dates", ""))
             bullets, rw = take(e, item.get("bullets", []), mode)
             if not bullets:
                 raise SystemExit(f"fill: {item['employer']} names no bullets")
@@ -1174,7 +1343,8 @@ def resolve_fill(entries: list[Entry], man: dict, mode: str = "latex",
             continue
 
         sec = "Projects" if kind == "projects" else "Experience"
-        e = find_entry(entries, sec, item["employer"], item.get("role", ""))
+        e = find_entry(entries, sec, item["employer"], item.get("role", ""),
+                       item.get("dates", ""))
         bullets, rw = take(e, item.get("bullets", []), mode)
         if not bullets:
             raise SystemExit(f"fill: {item['employer']} names no bullets")
@@ -1254,8 +1424,7 @@ def apply_fill(plan: Plan, cand: dict):
         target = plan.projects if cand["kind"] == "projects" else plan.experience
     e = cand["entry"]
     for existing in target:
-        if (existing.employer == e.employer
-                and existing.role == e.role):
+        if same_role(existing, e):
             n = len(cand["bullets"])
             existing.bullets += cand["bullets"]
             cand["applied"] = f"{n} bullet(s) to {e.employer} - {e.role}"
@@ -1366,6 +1535,12 @@ def drop_one(plan: Plan) -> str | None:
 
 
 def main() -> int:
+    with ExitStack() as held:
+        return build(held)
+
+
+def build(held: ExitStack) -> int:
+    """What main() does; `held` keeps the lock on the shared files until it ends."""
     # Piped, stdout is block-buffered and stderr is not, so NOT FILED landed
     # above the report it ends, where a skill reading the tail missed it.
     sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
@@ -1420,8 +1595,11 @@ def main() -> int:
     order = section_order(master_front, man, present)
 
     edu = [e for e in entries if e.section == "Education"]
+    if mode == "latex":
+        check_escapes(page_lines(plan, edu, fill, display))
     base = args.out or f"editing_{plan.variant}"
     texpath = os.path.join(LATEX, base + ".tex")
+    held.enter_context(one_build())
 
     def attempt(density: dict) -> tuple[int, str]:
         body = build_body(plan, edu, fmt, order, display)
@@ -1474,9 +1652,7 @@ def main() -> int:
             # is not allowed to cause it.
             new_thin = (cand["kind"] == "experience"
                         and len(cand["bullets"]) == 1
-                        and not any(e.employer == cand["entry"].employer
-                                    and e.role == cand["entry"].role
-                                    for e in plan.experience))
+                        and not any(same_role(e, cand["entry"]) for e in plan.experience))
             if new_thin and len(single_bullet_roles(plan)) >= 3:
                 rejected.append(
                     f"{cand['label']}  [would be a 4th single-bullet role]")
@@ -1540,7 +1716,8 @@ def main() -> int:
 
     if unread:
         print("\nlines of master.md that cannot be read, so they are on no resume (a bullet "
-              "starts\nwith - [P1], - [P2], - [P3] or - [S], a heading with # or ##):")
+              "starts\nwith - [P1], - [P2], - [P3] or - [S], a heading with # or ##, and "
+              "\na school's place is a line location: City, ST):")
         for line in unread:
             print(f"  {line}")
 
@@ -1579,8 +1756,10 @@ def main() -> int:
             print(f"  - {d}")
 
     if pages > max_pages:
-        print(f"\nWARNING: still {pages} pages with nothing left to trim.",
+        print(f"\nNOT FILED -- still {pages} pages at a limit of {max_pages}, with nothing "
+              "left to trim. Shorten\nthe longest bullets, or raise the limit (max_pages).",
               file=sys.stderr)
+        return 1
 
     for e in plan.experience:
         if not e.bullets:

@@ -53,11 +53,10 @@ python scripts/build_resume.py --all --master examples/nurse-sacramento/master.m
 The PDF lands in `Resume/pdf/editing_example.pdf`. Use `uv run python` in place of
 `python` if you set up with uv.
 
-See which job titles an example's clusters would keep, among the company boards in
-`sources/companies.yaml` (this reads those boards, so it needs a network connection):
+See which job titles an example's clusters would keep:
 
 ```bash
-python scripts/fetch_jobs.py --all-clusters --preview --sources boards --clusters-file examples/nurse-sacramento/clusters.yaml --filters examples/nurse-sacramento/filters.yaml
+python scripts/try_titles.py --clusters-file examples/nurse-sacramento/clusters.yaml "Clinical Informatics Nurse" "Travel Nurse"
 ```
 
 ## Starting your own

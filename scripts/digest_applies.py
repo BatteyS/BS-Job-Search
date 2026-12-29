@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import glob
+import functools
 import json
 import os
 import re
@@ -67,22 +67,25 @@ RE_SKIP_REASON = re.compile(r"^-\s*\[[ xX]\]\s*skip\b\s*[—–-]*\s*(?:reason\s
                             re.I)
 RE_SCORE = re.compile(r"^\*\*(\d+)\*\*$")
 RE_RESUME = re.compile(r"^\*\*Resume:\*\*\s*([A-Za-z_-]+)")
-RE_URL = re.compile(r"\[View posting\]\(([^)]+)\)")
+# The address may hold a (pair), as in ui/app.js; one with a space is read to the first ")".
+RE_URL = re.compile(r"\[View posting\]\(((?:\([^()\s]*\)|[^)\s])+|[^)]+)\)")
 RE_FIELD = re.compile(r"^\*\*([A-Za-z ]+):\*\*\s*(.*)$")
 RE_DIGEST_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 
 
-def digest_files() -> list[str]:
-    """Every digest, oldest first: the names are ISO dates."""
-    if not os.path.isdir(DIGESTS):
+def digest_files(folder: str | None = None) -> list[str]:
+    """Every digest in `folder` (digests/ unless given), oldest first: the names
+    are ISO dates."""
+    folder = folder or DIGESTS
+    if not os.path.isdir(folder):
         return []
-    return [os.path.join(DIGESTS, n) for n in sorted(os.listdir(DIGESTS))
+    return [os.path.join(folder, n) for n in sorted(os.listdir(folder))
             if RE_DIGEST_NAME.match(n)]
 
 
 def newest_digest() -> str:
     """Newest by filename -- the names are ISO dates, so that is chronological."""
-    files = sorted(glob.glob(os.path.join(DIGESTS, "*.md")))
+    files = digest_files()
     if not files:
         raise SystemExit(f"No digests in {os.path.relpath(DIGESTS, ROOT)}")
     return files[-1]
@@ -98,13 +101,20 @@ def norm_company(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower().replace("&", " and "))
 
 
+def norm_role(role: str) -> str:
+    """Fold a job title the same way, keeping "C++" and "C#" two titles."""
+    return norm_company(role.replace("+", " plus ").replace("#", " sharp "))
+
+
 def split_heading(text: str) -> tuple[str, str, int | None, str, str]:
-    """Company, title, score, metro, comp from one `###` heading."""
+    """Company, title, score, metro, comp from one `###` heading. The score follows
+    the title, so a middle dot before it is the title's own."""
     fields = [f.strip() for f in text.split(MIDDOT)]
-    company, _, title = fields[0].partition(EM_DASH)
+    named = next((i for i, f in enumerate(fields) if i and RE_SCORE.match(f)), 1)
+    company, _, title = f" {MIDDOT} ".join(fields[:named]).partition(EM_DASH)
 
     score, metro, comp = None, "", ""
-    for f in fields[1:]:
+    for f in fields[named:]:
         m = RE_SCORE.match(f)
         if m:
             score = int(m.group(1))
@@ -153,19 +163,209 @@ def read_prose(body: list[str]) -> dict[str, str]:
 
 
 def employer_folders() -> dict[str, str]:
-    """The employer folders under Applications/, by folded name."""
+    """The employer folders under Applications/, by folded name. Of two for one
+    employer, the one the builders file into: its name is as safe_name() leaves it."""
     if not os.path.isdir(APPS):
         return {}
     # A leading underscore marks a folder that is not an employer.
-    return {norm_company(d): d for d in os.listdir(APPS)
+    return {norm_company(d): d
+            for d in sorted(os.listdir(APPS), key=lambda d: (safe_name(d) == d, d))
             if not d.startswith("_") and os.path.isdir(os.path.join(APPS, d))}
+
+
+def folder_for(company: str, existing: dict[str, str]) -> str:
+    """The folder the builders file `company` into, given the name of the one it
+    has: they clean every name, so a folder called "Acme, Inc." gets nothing new.
+    Of two folders for one employer, the one spelled as `company` is."""
+    near, plain = existing.get(norm_company(company), ""), safe_name(company)
+    if near.casefold() != plain.casefold() and os.path.isdir(os.path.join(APPS, plain)):
+        return plain
+    return safe_name(near) or plain
 
 
 def tracked_roles() -> dict[tuple[str, str], tracker.Entry]:
     """The tracker's applications by folded employer and role, so a digest entry
     finds its own whichever spelling of the employer each uses."""
-    return {(norm_company(e.company), norm_company(e.role)): e
+    return {(norm_company(e.company), norm_role(e.role)): e
             for e in tracker.load().entries if e.role and not e.problem}
+
+
+def read_marks(body: list[str]) -> dict[str, bool]:
+    """An entry's boxes: apply, skip and letter, each ticked or not."""
+    marks = {}
+    for line in body:
+        m = RE_CHECKBOX.match(line)
+        if m:
+            box = m.group(2).lower()
+            marks["letter" if box.startswith("cover") else box] = m.group(1).lower() == "x"
+    return marks
+
+
+def read_url(body: list[str]) -> str:
+    """An entry's link to its posting, or ""."""
+    found = [m.group(1) for m in map(RE_URL.search, body) if m]
+    return found[-1] if found else ""
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def role_key(company: str, title: str) -> tuple[str, str]:
+    """What two entries share when their files would get the same name."""
+    return norm_company(company) or company.casefold(), safe_name(title).casefold()
+
+
+def roles_of(blocks: list[tuple[int, str, list[str]]]) -> list[tuple[int, str, str, str, dict, str]]:
+    """(number, company, title, metro, marks, link) of each entry."""
+    out = []
+    for n, heading, body in blocks:
+        company, title, _, metro, _ = split_heading(heading)
+        out.append((n, company, title, metro, read_marks(body), read_url(body)))
+    return out
+
+
+@functools.lru_cache(maxsize=1024)
+def _roles_in(path: str, stamp: tuple) -> dict[tuple[str, str], list]:
+    """A digest's roles_of() by role_key, read again only when its `stamp`
+    changes: every digest looks through the ones before it."""
+    lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    out: dict[tuple[str, str], list] = {}
+    for role in roles_of(entry_blocks(lines)):
+        out.setdefault(role_key(role[1], role[2]), []).append(role)
+    return out
+
+
+def name_files(roles: list[tuple[int, str, str, str, dict, str]],
+               taken: dict[tuple[str, str], dict],
+               kept: dict[tuple[str, str], dict]) -> list[tuple[str, str]]:
+    """(file title, why it is not the plain title or "") for each of a digest's
+    `roles`. The same title in two cities is two jobs. The first keeps the plain
+    name, which its files may already have; a later one's carries its city, and a
+    number too when the city does not tell them apart. `taken` holds the names
+    earlier digests gave: {role_key: {city: (file title, which entry)}}. `kept`
+    holds names_kept(), which come first."""
+    out = []
+    named: dict[tuple[str, str], list[tuple[int, str, str]]] = {}
+    for n, company, title, metro, *_ in roles:
+        key, city = role_key(company, title), metro.casefold()
+        same, before = named.setdefault(key, []), {**taken.get(key, {}), **kept.get(key, {})}
+        # The one the plain name belongs to. With no city given, who knows.
+        plain = next((ref for c, (name, ref) in before.items()
+                      if role_key(company, name) == key and c and city and c != city), "")
+        file_title, other = title, ""
+        if city in before and before[city][0] not in [name for _, _, name in same]:
+            file_title, ref = before[city]
+            other = "" if role_key(company, file_title) == key else plain or ref
+        elif same or plain:
+            twins = sum(c == city for _, c, _ in same)
+            place = (str(len(same) + 1) if not metro
+                     else f"{metro} {twins + 1}" if twins else metro)
+            file_title, other = f"{title} ({place})", f"#{same[0][0]}" if same else plain
+        same.append((n, city, file_title))
+        out.append((file_title, f"same employer and title as {other}, so its files are named "
+                                f"'{safe_name(file_title)}'" if other else ""))
+    return out
+
+
+def posting_links(path: str) -> set[str]:
+    """The addresses in a saved posting's header (fetch_posting.save_posting):
+    where it was found, and the link it was looked for under."""
+    links = set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"# (\w+): (.*)", line)
+                if not m:
+                    break
+                if m.group(1) in ("source", "link"):
+                    links.add(m.group(2).strip())
+    except OSError:
+        pass
+    return links
+
+
+def names_kept(path: str, roles: list, existing: dict[str, str],
+               tracked: dict) -> dict[tuple[str, str], dict]:
+    """The names some cities of `roles` have for good, whatever is ticked later,
+    as name_files() reads them. One whose files or application carry its city
+    keeps that name. The plain name is the city's whose link its saved posting
+    came from. Digests after `path` count too: ticking a city in an old one must
+    not take the name of a role built since."""
+    kept: dict[tuple[str, str], dict] = {}
+    if not RE_DIGEST_NAME.match(os.path.basename(path)):
+        return kept
+    listed: dict[tuple[str, str], list] = {}
+    wanted = {role_key(company, title) for _, company, title, *_ in roles}
+    digests = []
+    for f in digest_files(os.path.dirname(os.path.abspath(path))):
+        st = os.stat(f)
+        found = _roles_in(f, (st.st_mtime_ns, st.st_size, st.st_ino))
+        digests.append(found)
+        for key in wanted & found.keys():
+            listed.setdefault(key, []).extend((os.path.basename(f)[:-3], role) for role in found[key])
+    for key, all_of in listed.items():
+        # {city: (its name in full, which entry)}, the first time each was shown.
+        cities: dict[str, tuple[str, str]] = {}
+        for date, (n, _, title, metro, *_) in all_of:
+            if metro:
+                cities.setdefault(metro.casefold(),
+                                  (f"{title} ({metro})", f"#{n} of {date} ({metro})"))
+        if len(cities) < 2:
+            continue
+        names = kept.setdefault(key, {})
+        _, (_, company, title, *_) = all_of[0]
+        folder = os.path.join(APPS, folder_for(company, existing))
+        for city, (name, _) in cities.items():
+            there = ((norm_company(company), norm_role(name)) in tracked
+                     or any(os.path.exists(os.path.join(folder, safe_name(name) + end))
+                            for end in (".pdf", ".tex", tracker.POSTING)))
+            # A role can also be titled "Engineer (Denver)" in a digest itself.
+            if there and not any(role_key(company, name) in found for found in digests):
+                names[city] = (name, next(ref for c, (_, ref) in cities.items() if c != city))
+        links = posting_links(os.path.join(folder, safe_name(title) + tracker.POSTING))
+        owners = {metro.casefold() for _, (*_, metro, _, url) in all_of if url and url in links}
+        # A link that two cities share does not say which of them it was.
+        if len(owners) == 1 and owners <= cities.keys():
+            city = owners.pop()
+            names[city] = (title, cities[city][1])
+    return kept
+
+
+def names_taken(path: str, roles: list, tracked: dict,
+                kept: dict[tuple[str, str], dict]) -> dict[tuple[str, str], dict]:
+    """The file names that the digests before `path`, beside it, gave to those of
+    its `roles` applied to, as name_files() reads them. Past `kept`, a mark
+    decides, never whether a file is there: a role's own files would then change
+    its name. So does the tracker, for a role not ticked now that was applied to
+    before the next digest."""
+    taken: dict[tuple[str, str], dict] = {}
+    here = os.path.basename(path)
+    if not RE_DIGEST_NAME.match(here):
+        return taken
+    shown: dict[tuple[str, str], dict] = {}    # {role_key: {city: which entry}}, not applied to
+    wanted = {role_key(company, title) for _, company, title, *_ in roles}
+    for f in digest_files(os.path.dirname(os.path.abspath(path))):
+        date = os.path.basename(f)[:-3]
+        st = os.stat(f)
+        listed = _roles_in(f, (st.st_mtime_ns, st.st_size, st.st_ino))
+        again = [role for key in wanted & listed.keys() for role in listed[key]]
+        for _, company, title, metro, *_ in again:
+            key = role_key(company, title)
+            app = tracked.get((norm_company(company), norm_role(title)))
+            held = {**taken.get(key, {}), **kept.get(key, {})}.values()
+            if (key in shown and metro.casefold() not in shown[key]
+                    and not any(role_key(company, name) == key for name, _ in held)
+                    and app and app.history and app.history[0][0] < date):
+                city, ref = next(iter(shown[key].items()))
+                taken.setdefault(key, {})[city] = (title, ref)
+        if os.path.basename(f) == here:
+            break
+        for (n, company, title, metro, marks, _), (name, _) in zip(
+                again, name_files(again, taken, kept)):
+            key, ref = role_key(company, title), f"#{n} of {date}" + (f" ({metro})" if metro else "")
+            if marks.get("apply") and not marks.get("skip"):
+                taken.setdefault(key, {}).setdefault(metro.casefold(), (name, ref))
+            elif role_key(company, name) == key:
+                shown.setdefault(key, {}).setdefault(metro.casefold(), ref)
+    return taken
 
 
 def read_entries(path: str, existing: dict[str, str] | None = None,
@@ -177,63 +377,61 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
     tracked = tracked_roles() if tracked is None else tracked
 
     entries = []
-    named: dict[tuple[str, str], list[dict]] = {}   # entries by the file name they ask for
-    for n, heading, body in entry_blocks(lines):
+    blocks = entry_blocks(lines)
+    roles = roles_of(blocks)
+    kept = names_kept(path, roles, existing, tracked)
+    names = name_files(roles, names_taken(path, roles, tracked, kept), kept)
+    for (n, heading, body), (*_, marks, url), (file_title, clash) in zip(blocks, roles, names):
         company, title, score, metro, comp = split_heading(heading)
 
-        marks = {}
         reason = ""
         for line in body:
-            m = RE_CHECKBOX.match(line)
-            if m:
-                box = m.group(2).lower()
-                marks["letter" if box.startswith("cover") else box] = m.group(1).lower() == "x"
             r = RE_SKIP_REASON.match(line)
             if r:
                 reason = r.group(1)
 
         variant = ""
-        url = ""
         for line in body:
             m = RE_RESUME.match(line)
             if m:
                 variant = m.group(1).lower()
-            u = RE_URL.search(line)
-            if u:
-                url = u.group(1)
         prose = read_prose(body)
 
-        folder_name = safe_name(company)
+        folder_name, plain_name = folder_for(company, existing), safe_name(company)
         near = existing.get(norm_company(company))
-        note = ""
-        if near and near != folder_name:
-            note = (f"Applications/{near} already exists and reads as the same "
-                    f"employer -- confirm before creating '{folder_name}'")
-            folder_name = near
-
-        # The same title in two cities is two jobs. The first keeps the plain name,
-        # which its files may already have; a later one's carries its city, and
-        # a number too when the city does not tell them apart.
-        file_title = title
-        same = named.setdefault((folder_name.casefold(), safe_name(title).casefold()), [])
-        if same:
-            twins = sum(e["metro"].casefold() == metro.casefold() for e in same)
-            place = (str(len(same) + 1) if not metro
-                     else f"{metro} {twins + 1}" if twins else metro)
-            file_title = f"{title} ({place})"
-            clash = (f"same employer and title as #{same[0]['n']}, so its files are named "
-                     f"'{safe_name(file_title)}'")
-            note = f"{note}; {clash}" if note else clash
-
         stem = safe_name(file_title)
+        notes = []
+        if near and folder_name != plain_name:
+            notes.append(f"Applications/{near} already exists and reads as the same "
+                         f"employer -- confirm before creating '{plain_name}'")
+        # A folder whose name the builders would clean, as "Acme, Inc.", from when
+        # postings were saved under the digest's own spelling.
+        older = [d for d in dict.fromkeys((near, company)) if d and d != folder_name]
+        at = lambda d, end: os.path.join(APPS, d, stem + end)  # noqa: E731
+        if not os.path.exists(at(folder_name, tracker.POSTING)):
+            notes += [f"its posting is in Applications/{d}, but the files go to "
+                      f"'{folder_name}' -- move it there"
+                      for d in older if os.path.exists(at(d, tracker.POSTING))][:1]
+        if clash:
+            notes.append(clash)
+        note = "; ".join(notes)
+
         folder = os.path.join(APPS, folder_name)
         pdf = os.path.join(folder, stem + ".pdf")
         tex = os.path.join(folder, stem + ".tex")
+        if not (os.path.exists(pdf) and os.path.exists(tex)):
+            # Filed by hand in the older folder, it is built all the same.
+            for d in older:
+                if os.path.exists(at(d, ".pdf")) and os.path.exists(at(d, ".tex")):
+                    pdf, tex = at(d, ".pdf"), at(d, ".tex")
+                    break
         # Where build_letter.py files it.
-        letter_pdf = os.path.join(folder, stem + " - cover letter.pdf")
+        letter_pdf = next((p for d in (folder_name, *older)
+                           if os.path.exists(p := at(d, " - cover letter.pdf"))),
+                          at(folder_name, " - cover letter.pdf"))
         posting = os.path.join(folder, stem + " - posting.txt")
         rel = lambda p: os.path.relpath(p, ROOT).replace(os.sep, "/")  # noqa: E731
-        app = tracked.get((norm_company(company), norm_company(file_title)))
+        app = tracked.get((norm_company(company), norm_role(file_title)))
 
         entries.append({
             "n": n,
@@ -252,6 +450,9 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
             "marked_skip": marks.get("skip", False),
             "marked_letter": marks.get("letter", False),
             "skip_reason": reason,
+            # What to pass the builders as --company and --title, to file it there.
+            "build_company": folder_name,
+            "build_title": stem,
             "folder": rel(folder),
             "posting": rel(posting),
             "pdf": rel(pdf),
@@ -263,7 +464,6 @@ def read_entries(path: str, existing: dict[str, str] | None = None,
             "status": app.status if app else None,
             "status_since": app.since if app else None,
         })
-        same.append(entries[-1])
     return entries
 
 
@@ -298,12 +498,13 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
                 letter: bool | None = None, skip_reason: str | None = None,
                 expect: dict | None = None, entry: dict | None = None) -> bool:
     """Set entry `n`'s boxes in place, touching nothing else in the file. None
-    leaves a box as it is. A ticked letter on an entry written before the box
-    existed adds the line. Unticking skip clears its reason unless one is given,
-    so a stale reason never counts against a role later.
+    leaves a box as it is. A box ticked here that the entry has no line for gets
+    one. Unticking skip clears its reason unless one is given, so a stale reason
+    never counts against a role later.
 
-    `entry` ({company, title}) is the role the caller means: when entry `n` now
-    names another, as after a scan added a run, it raises tracker.Conflict.
+    `entry` ({company, title}) is the role the caller means, which picks among
+    several entries numbered `n`, as when a second run starts again at 1. When
+    none names it, as after a scan added a run, it raises tracker.Conflict.
     `expect` holds what the caller saw in the boxes. A box already at its new
     value is left; one still as expected is written; one at neither is a
     Conflict, with nothing written. Boxes are judged apart, so a letter ticked
@@ -318,17 +519,17 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
         text = open(path, encoding="utf-8").read()
         lines = text.split("\n")
 
-        start, end = None, len(lines)
-        for i, line in enumerate(lines):
-            m = RE_HEADING.match(line)
-            if start is None:
-                if m and int(m.group(1)) == n:
-                    start = i
-            elif m or line.startswith("## "):
-                end = i
-                break
-        if start is None:
+        def role(company: str, title: str) -> tuple[str, str]:
+            return norm_company(company), title.strip().casefold()
+
+        meant = entry and role(str(entry.get("company", "")), str(entry.get("title", "")))
+        numbered = {i: split_heading(m.group(2))[:2]
+                    for i, m in enumerate(map(RE_HEADING.match, lines)) if m and int(m.group(1)) == n}
+        if not numbered:
             raise ValueError(f"no entry #{n} in {os.path.relpath(path, ROOT)}")
+        start = next((i for i, named in numbered.items() if role(*named) == meant), min(numbered))
+        end = next((i for i in range(start + 1, len(lines))
+                    if RE_HEADING.match(lines[i]) or lines[i].startswith("## ")), len(lines))
 
         now = {"apply": False, "skip": False, "letter": False, "skip_reason": ""}
         boxes = {}
@@ -344,10 +545,8 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
                 now["skip_reason"] = RE_SKIP_REASON.match(lines[i]).group(1)
 
         if entry is not None:
-            company, title = split_heading(RE_HEADING.match(lines[start]).group(2))[:2]
-            if (norm_company(company), title.strip().casefold()) != (
-                    norm_company(str(entry.get("company", ""))),
-                    str(entry.get("title", "")).strip().casefold()):
+            company, title = numbered[start]
+            if role(company, title) != meant:
                 raise tracker.Conflict(
                     f"entry #{n} is now {company.strip()} {EM_DASH} {title.strip()}, not the role "
                     "this was ticked for: the digest changed. Look again, then tick it.",
@@ -367,7 +566,11 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
                 raise tracker.Conflict(f"entry #{n} changed since this was shown: {said} now. "
                                        "Look again, then tick it.", dict(now))
 
-        seen = set(boxes)
+        for key, asked in (("apply", apply), ("skip", skip)):
+            if asked and key not in boxes:
+                at = boxes.get("apply", start) + 1
+                lines.insert(at, f"- [ ] {key}")         # ticked below
+                boxes = {k: i + (i >= at) for k, i in boxes.items()} | {key: at}
         last_box = max(boxes.values(), default=start)
         for key, i in boxes.items():
             ticked = now[key]
@@ -386,7 +589,7 @@ def write_marks(path: str, n: int, *, apply: bool | None = None, skip: bool | No
                 value = apply if key == "apply" else letter
                 if value is not None:
                     lines[i] = re.sub(r"\[[ xX]\]", "[x]" if value else "[ ]", lines[i], count=1)
-        if "letter" not in seen and letter:
+        if "letter" not in boxes and letter:
             lines.insert(last_box + 1, "- [x] cover letter")
 
         out = "\n".join(lines)
@@ -476,13 +679,13 @@ def digest_index() -> dict[tuple[str, str], dict]:
     application came from: the newest one marked apply, else the newest. A scan
     shows a role it has seen only once, so there is rarely a choice."""
     index: dict = {}
-    existing = employer_folders()
+    existing, tracked = employer_folders(), tracked_roles()
     for path in digest_files():
         date = os.path.splitext(os.path.basename(path))[0]
-        for e in read_entries(path, existing, tracked={}):
+        for e in read_entries(path, existing, tracked):
             applied = e["marked_apply"] and not e["marked_skip"]
             # By the name its files have, which is what the tracker calls the role.
-            key = (norm_company(e["company"]), norm_company(e["file_title"]))
+            key = (norm_company(e["company"]), norm_role(e["file_title"]))
             old = index.get(key)
             if old is None or applied or not old["marked_apply"]:
                 index[key] = {"date": date, "n": e["n"], "company": e["company"],
@@ -500,9 +703,9 @@ def outcomes(today: dt.date | None = None) -> dict:
     index = {} if t.problem else digest_index()
     rows = []
     for e in t.entries:
-        found = index.get((norm_company(e.company), norm_company(e.role))) if e.role else None
+        found = index.get((norm_company(e.company), norm_role(e.role))) if e.role else None
         rows.append({**tracker.as_dict(e, today), "digest": found})
-    known = {(norm_company(e.company), norm_company(e.role)) for e in t.entries}
+    known = {(norm_company(e.company), norm_role(e.role)) for e in t.entries}
     filed = []
     if os.path.isdir(APPS):
         for company in sorted(os.listdir(APPS), key=str.casefold):
@@ -511,7 +714,7 @@ def outcomes(today: dt.date | None = None) -> dict:
                 continue
             filed += [{"company": company, "role": role}
                       for role in tracker.roles_on_disk(folder)
-                      if (norm_company(company), norm_company(role)) not in known]
+                      if (norm_company(company), norm_role(role)) not in known]
     return {"tracker": tracker.TRACKER, "problem": t.problem, "today": today.isoformat(),
             "applications": rows, "filed_no_status": filed}
 
@@ -610,13 +813,14 @@ def find_on_board(company: str, title: str, boards: list[dict],
     place is not sure then), and in one city only if it does not. Anything less is
     named in the reason, for the user to say."""
     def norm(s: str) -> str:
-        return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+        s = s.lower().replace("+", " plus ").replace("#", " sharp ")     # C++ is not C#
+        return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
     board = next((b for b in boards if norm_company(b.get("name", "")) == norm_company(company)),
                  None)
     if board is None:
         return None, "the employer's board is not in sources/companies.yaml"
-    jobs, ok, _ = list_board(board)
+    jobs, ok = list_board(board)
     if not ok:
         return None, f"its {board.get('ats')} board could not be read"
     want = norm(title)
@@ -667,14 +871,15 @@ def fetch_postings(entries: list[dict]) -> int:
                 print("       DEAD -- closed, expired, or gone. Skip this role.")
                 continue
             if status == "ok":
-                fetch_posting.save_posting(path, meta.get("final_url", e["url"]), meta, text)
+                fetch_posting.save_posting(path, meta.get("final_url", e["url"]), meta, text,
+                                           e["url"])
                 print(f"       saved -> {e['posting']}")
                 continue
         job, why = find_on_board(e["company"], e["title"], boards, list_board, fetch_detail,
                                  e.get("metro", ""))
         if job is not None:
             meta = {"title": job.title, "company": e["company"], "date_posted": job.posted_at}
-            fetch_posting.save_posting(path, job.url, meta, job.description)
+            fetch_posting.save_posting(path, job.url, meta, job.description, e["url"])
             print(f"       the link gave '{status}'; saved from the employer's "
                   f"{job.ats} board: {on_board(job)} -> {e['posting']}")
             continue
@@ -683,7 +888,13 @@ def fetch_postings(entries: list[dict]) -> int:
     return 2 if stuck else 0
 
 
+def quoted(name: str) -> str:
+    """A name in double quotes for a shell, where a title's "$" would be expanded."""
+    return '"' + re.sub(r"([$`])", r"\\\1", name) + '"'
+
+
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--digest", help="path to a digest (default: the newest)")
     ap.add_argument("--date", help="digest date, YYYY-MM-DD")
@@ -755,6 +966,8 @@ def main() -> int:
         if e["marked_letter"]:
             print(f"       -> {e['letter_pdf']}  "
                   f"[{'written' if e['letter_built'] else 'TO WRITE'}]")
+        print(f"       build as: --company {quoted(e['build_company'])} "
+              f"--title {quoted(e['build_title'])}")
         if e["folder_note"]:
             print(f"       !! {e['folder_note']}")
         print()

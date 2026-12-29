@@ -73,6 +73,9 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Not addresses: the examples' own, GitHub's for git, and the @2x.png that names
 # a Retina image (ui/icon.py's iconset).
 SAFE_EMAIL = re.compile(r"@example\.(com|org|net)$|^git@github\.com$|@\dx\.png$", re.I)
+# Between two words of a name: a space, or a line end and what the next line opens
+# with in a comment, a quote or a heading.
+GAP = r"(?:[^\S\n]+|[^\S\n]*\n(?:[#>*]|//|[^\S\n])*)"
 PHONE = re.compile(r"(?<![\d.])\(?(\d{3})(?:\)[ .-]?|[ .-])(\d{3})[ .-]\d{4}(?!\d|\.\d)")
 
 
@@ -87,9 +90,10 @@ def is_source() -> bool:
 
 
 def git_files(*args: str) -> list[str]:
-    out = subprocess.run(["git", "ls-files", *args], cwd=ROOT, capture_output=True,
-                         text=True, check=True).stdout
-    return [p for p in out.splitlines() if p and is_engine(p)
+    # -z: without it git puts a name with an accent in quotes, as number codes.
+    out = subprocess.run(["git", "ls-files", "-z", *args], cwd=ROOT, capture_output=True,
+                         check=True).stdout
+    return [p for p in os.fsdecode(out).split("\0") if p and is_engine(p)
             and os.path.isfile(os.path.join(ROOT, p))]
 
 
@@ -111,9 +115,13 @@ def personal_terms(phone_only: bool = False) -> list[tuple[str, re.Pattern]]:
         front = {k: v.strip("\"'") for k, v in front.items()}
         for key in ("name", "email", "phone", "linkedin", "github", "website", "portfolio"):
             value = str(front.get(key) or "").strip()
+            if key in ("linkedin", "github", "website", "portfolio"):
+                # A shared file may write the same link shorter.
+                value = re.sub(r"^(?:https?://)?(?:www\.)?", "", value, flags=re.I).rstrip("/")
             if value:
                 found.append((f"your {key}", value))
         for part in str(front.get("name") or "").split():
+            part = part.strip('.,;:()"')                # "Maria Santos, RN"
             if len(part) >= 3:
                 found.append(("a part of your name", part))
     master = os.path.join(ROOT, "content/master.md")
@@ -157,7 +165,7 @@ def personal_terms(phone_only: bool = False) -> list[tuple[str, re.Pattern]]:
         # exchange, the middle three digits, tells: a real number can end in 5553.
         found = [(label, term) for label, term in found
                  if label == "your phone" and re.sub(r"\D", "", term)[-7:-4] != "555"]
-    terms = [(label, re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.I))
+    terms = [(label, re.compile(rf"(?<!\w){GAP.join(map(re.escape, term.split()))}(?!\w)", re.I))
              for label, term in found]
     # The phone by its digits too, however they are separated.
     digits = re.sub(r"\D", "", dict(found).get("your phone", "")).lstrip("1")
@@ -169,7 +177,8 @@ def personal_terms(phone_only: bool = False) -> list[tuple[str, re.Pattern]]:
 
 def scan(base: str, files: list[str],
          terms: list[tuple[str, re.Pattern]]) -> list[str]:
-    """Every line in `files` that carries personal data, as 'path:line: what'."""
+    """Every line in `files` that carries personal data, as 'path:line: what'. A
+    term may run over a line end; it is named by the line it starts on."""
     hits = []
     for rel in files:
         for label, rx in terms:
@@ -177,24 +186,32 @@ def scan(base: str, files: list[str],
                 hits.append(f"{rel}: the path holds {label}")
         if rel in NOT_SCANNED:
             continue
+        with open(os.path.join(base, rel), "rb") as fh:
+            data = fh.read()
         try:
-            with open(os.path.join(base, rel), encoding="utf-8") as fh:
-                lines = fh.read().splitlines()
+            lines = data.decode("utf-8").splitlines()
         except UnicodeDecodeError:
-            continue                                # binary: nothing to read
+            if b"\0" in data:
+                continue                            # binary: nothing to read
+            lines = data.decode("utf-8", errors="replace").splitlines()
         allowed = ALLOWED_LINES.get(rel)
+        if allowed:
+            lines = ["" if allowed.search(line) else line for line in lines]
+        found: list[tuple[int, str]] = []
         for n, line in enumerate(lines, 1):
-            if allowed and allowed.search(line):
-                continue
             for m in EMAIL.finditer(line):
                 if not SAFE_EMAIL.search(m.group()):
-                    hits.append(f"{rel}:{n}: an email address, {m.group()}")
+                    found.append((n, f"an email address, {m.group()}"))
             for m in PHONE.finditer(line):
                 if "555" not in m.groups():
-                    hits.append(f"{rel}:{n}: a phone number, {m.group()}")
-            for label, rx in terms:
-                if rx.search(line):
-                    hits.append(f"{rel}:{n}: {label}")
+                    found.append((n, f"a phone number, {m.group()}"))
+        text = "\n".join(lines)
+        for label, rx in terms:
+            # The phone's pattern can start on the line end before the number.
+            found += [(n, label) for n in sorted({
+                text.count("\n", 0, m.start() + re.match(r"\W*", m.group()).end()) + 1
+                for m in rx.finditer(text)})]
+        hits += [f"{rel}:{n}: {what}" for n, what in sorted(found, key=lambda f: f[0])]
     return hits
 
 

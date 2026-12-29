@@ -14,7 +14,8 @@ import time
 
 import pytest
 
-from helpers import ROOT
+from helpers import ROOT, free_port, request
+from test_ui import play
 
 pytest.importorskip("fastapi")
 
@@ -36,26 +37,7 @@ ORIGIN = ("origin", f"https://{NAME}")
 
 def ask(path, method="GET", headers=GOOD, peer=PEER, app=None):
     """One request as the gated listener hands it over: status, headers, body."""
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-             "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
-             "query_string": b"", "root_path": "", "client": (peer, 50000),
-             "server": ("127.0.0.1", 8765),
-             "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers]}
-    sent, asked = [], []
-
-    async def receive():
-        if not asked:
-            asked.append(True)
-            return {"type": "http.request", "body": b"", "more_body": False}
-        await asyncio.Event().wait()
-
-    async def send(message):
-        sent.append(message)
-
-    asyncio.run((app or gate.Gate(server.app, CONFIG))(scope, receive, send))
-    start = next(m for m in sent if m["type"] == "http.response.start")
-    head = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start["headers"]}
-    return start["status"], head, b"".join(m.get("body", b"") for m in sent[1:])
+    return request(app or gate.Gate(server.app, CONFIG), path, method, headers, peer=peer)
 
 
 def without(name):
@@ -154,11 +136,19 @@ def test_no_websocket():
     assert sent == [{"type": "websocket.close", "code": 1008}]
 
 
-@pytest.mark.parametrize("path", ["/api/quit", "/api/restart", "/api/quit/", "/api/restart/"])
+@pytest.mark.parametrize("path", ["/api/quit", "/api/restart", "/api/quit/", "/api/restart/",
+                                  "/api/quit\n", "/api/restart\n", "/api/quit\n/"])   # %0A in the address
 def test_no_quit_or_restart_through_the_gate(path, monkeypatch):
     monkeypatch.setattr(core, "restart", lambda *a: pytest.fail("restarted"))
     monkeypatch.setattr(server, "SERVER", object())
     assert ask(path, "POST", GOOD + [ORIGIN])[::2] == (403, b"Forbidden")
+
+
+def test_a_wrong_address_shows_its_page_through_the_gate_alone():
+    here = GOOD + [("accept", "text/html")]
+    status, head, page = ask("/nothing", headers=here)
+    assert status == 404 and head["cache-control"] == "no-store" and b"There is no page at this address" in page
+    assert ask("/nothing", headers=here, peer="192.0.2.7")[::2] == (403, b"Forbidden")
 
 
 def test_the_page_offers_no_restart_through_the_gate(monkeypatch):
@@ -174,12 +164,29 @@ def test_no_service_worker_through_the_gate():
     # Without the gate's mark the page and its worker are as they were.
     plain = server.page_html()
     assert "data-gated" not in plain and "crossorigin" not in plain
-    with open(os.path.join(UI, "app.js"), encoding="utf-8") as fh:
-        script = fh.read()
-    assert 'const GATED = document.documentElement.hasAttribute("data-gated");' in script
-    assert "const CAN_COPY = !ON_MAC && !DEMO && !GATED && " in script
-    # A change is not cut off after the phone's 12 s: an update takes longer.
-    assert "const ctl = write && !ON_MAC && !GATED && " in script
+
+
+GATED_STORY = """
+const slow = () => wait(150).then(() => ({ ok: true }));   // 30 s: the page's own waits run 200 times as fast
+const tried = async html => {
+  const page = open("jobs.example.com", "#digests", { "/api/health": { started: 1 }, "PUT /slow": slow }, {}, html);
+  await wait();
+  return [page.run("CAN_COPY"), await page.run('api("/slow", { method: "PUT" }).then(() => "done", e => e.message)')];
+};
+seen.gated = await tried(PAGE);
+seen.phone = await tried(PAGE.replace("data-gated", "data-other"));
+"""
+
+
+def test_the_page_through_the_gate_keeps_no_copy_and_cuts_no_change_off():
+    """What app.js does with the gate's mark: no copy on the device, and a change
+    is not cut off after the phone's 12 s, since an update takes longer."""
+    page = ask("/")[2].decode()
+    assert "<html data-gated " in page
+    # The stand-in page reads only attributes with a value.
+    seen = play(GATED_STORY, page.replace("<html data-gated ", '<html data-gated="" '))
+    assert seen["gated"] == [False, "done"]
+    assert seen["phone"][0] is True and "cannot be saved" in seen["phone"][1]
 
 
 def test_the_loopback_page_is_as_before():
@@ -261,12 +268,6 @@ def test_a_missing_secret_is_refused(tmp_path):
 
 
 # ------------------------------------------------------------ a real listener
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
 
 def get(port, path, headers, source=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5,

@@ -34,6 +34,7 @@ MARKETER = [
     ("Director, Go-To-Market Strategy", {"gtm-strategy"}),
     ("Competitive Intelligence Manager", {"gtm-strategy"}),
     ("VP, Product Marketing", set()),
+    ("SVP, Product Marketing", set()),
     ("MBA Full-Time Hire - Product Marketing", set()),
     ("Data Engineer, GTM", set()),
     ("Demand Generation Manager", set()),
@@ -57,8 +58,16 @@ PRESET_TITLES = [
      ["Three Phase Power Engineer"]),
     ("no_sales", ["Business Development Representative", "Account Executives, West"],
      ["Business Development Manager"]),
-    ("mid_career", ["New-Grad RN", "New Graduate Nurse", "CFO", "CMO", "Interim CMO, Health", "CTO"],
-     ["CMO Operations Engineer", "Senior Engineer", "Chief of Staff"]),
+    ("mid_career", ["New-Grad RN", "New Graduate Nurse", "CFO", "CMO", "Interim CMO, Health", "CTO",
+                    "SVP, Operations"],
+     ["CMO Operations Engineer", "Senior Engineer", "Chief of Staff", "MVP Program Manager"]),
+    ("early_career", ["Lead Engineer", "Project Engineer, Lead", "Project Engineer, Lead (Hybrid)",
+                      "Project Engineer, Lead - Grid",
+                      "EVP Operations"],
+     ["Marketing Manager, Lead Generation", "Environmental Scientist, Lead and Copper",
+      "Marketing Manager, Lead-Generation", "Scientist, Lead & Copper",
+      "Project Engineer"]),
+    ("senior", ["AVP, Engineering"], ["Director of Engineering"]),
 ]
 
 
@@ -91,3 +100,10 @@ def test_try_titles_explains_a_drop():
     assert code == 0, out
     assert "dropped from cardiac-critical-care (global:" in out
     assert "kept by cardiac-critical-care" in out
+
+
+def test_try_titles_reads_no_file_of_titles(tmp_path):
+    """The command runs without asking, so it must not print any file."""
+    (tmp_path / "key").write_text("MADEUPLINE", encoding="utf-8")
+    code, out = run("try_titles", "--file", str(tmp_path / "key"), "Nurse")
+    assert code == 2 and "MADEUPLINE" not in out

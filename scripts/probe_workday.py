@@ -5,8 +5,8 @@ That fails on single-page careers sites -- many large enterprises
 render the job search entirely in JavaScript,
 so a plain fetch sees no ATS at all even though a Workday board exists.
 
-This probes the CXS API directly instead: tenant x host x site-name, keeping
-any combination that returns real postings. Guessing is cheap here and, unlike
+This probes the CXS API directly instead: tenant x host x site-name, stopping
+at the first combination that returns real postings. Guessing is cheap here and, unlike
 slug-guessing for Greenhouse, near-impossible to get *wrong* -- a Workday
 tenant is company-specific, so a hit is the right company by construction.
 
@@ -18,10 +18,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from detect_ats import emit  # noqa: E402
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120 Safari/537.36")
@@ -60,7 +64,6 @@ def probe(tenant: str, host: str, site: str, timeout: int = 12) -> int | None:
 
 def find(tenant: str) -> tuple[str, str, str, int] | None:
     for host in HOSTS:
-        # One cheap probe per host before trying every site name.
         combos = [(host, s) for s in site_names(tenant)]
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda c: (c[1], probe(tenant, c[0], c[1])), combos))
@@ -91,12 +94,8 @@ def main() -> int:
     print("\n# Paste into the `manual:` list in sources/companies.yaml")
     for tenant, host, site, n in hits:
         name = args.name if (args.name and len(args.tenants) == 1) else tenant
-        print(f'  - name: "{name}"')
-        print("    ats: workday")
-        print(f"    tenant: {tenant}")
-        print(f"    host: {host}")
-        print(f"    site: {site}")
-        print(f"    confidence: verified   # {n} live postings at detection")
+        print(emit({"name": name, "ats": "workday", "tenant": tenant,
+                    "host": host, "site": site}, n))
     return 0
 
 

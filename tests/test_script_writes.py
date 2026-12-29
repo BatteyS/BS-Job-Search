@@ -1,7 +1,8 @@
 """The scripts .claude/settings.json approves run with no card, so none of them
-may write where a run's own guard would ask: over the code, the instructions or
-the settings. Each script here runs in a scratch copy of the project, which is
-how a test gets its own folders: no option or variable moves them."""
+may write where a run's own guard would ask: over the code, the instructions,
+the settings, the saved keys or the page's own records. Each script here runs in
+a scratch copy of the project, which is how a test gets its own folders: no
+option or variable moves them."""
 
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ WRITES = {
     "build_letter": {"--out": ["--letter", "none.json", "--out", "../../{}"]},
 }
 NAMES = {"build_resume": {"--company", "--title"}, "build_letter": {"--company", "--title"},
-         "build_prep": {"--company", "--title"}}
+         "build_prep": {"--company", "--title"}, "fetch_posting": {"--company", "--title"}}
 OTHERS = {
     "extract_text": "path",
     "fetch_posting": "--url --min-chars --timeout",
@@ -50,9 +51,13 @@ OTHERS = {
     "doctor": "",
     "detect_ats": "domains --name --workers",
     "probe_workday": "tenants --name",
-    "try_titles": "titles --file --clusters-file --clusters",
+    "try_titles": "titles --clusters-file --clusters",
 }
-GUARDED = ("scripts", ".claude")
+GUARDED = ("scripts", ".claude", "data", "sources")
+# The user's own records and keys, in folders these scripts may write to.
+KEPT = {"extract_text": ["data/ui-remote.json", "data/UI-Runs.json"],
+        "fetch_posting": ["data/ui-remote.json"],
+        "resolve_ats": ["sources/adzuna.local.yaml", "data/seen.sqlite"]}
 
 
 def approved() -> list[str]:
@@ -128,11 +133,11 @@ def targets(option: str, template: list[str]) -> list[str]:
 
 
 CASES = [(s, o, t) for s, options in WRITES.items() for o, a in options.items()
-         for t in targets(o, a)]
+         for t in targets(o, a) + KEPT.get(s, [])]
 
 
 @pytest.mark.parametrize("script, option, target", CASES)
-def test_an_approved_script_refuses_to_write_over_code(tmp_path, script, option, target):
+def test_an_approved_script_refuses_to_write_over_code_or_records(tmp_path, script, option, target):
     project = scratch(tmp_path)
     before = guarded(project)
     r = run(project, script, [a.format(target) for a in WRITES[script][option]])
@@ -152,7 +157,6 @@ def test_a_build_takes_only_a_plain_base_name(tmp_path, script, args, out):
 @pytest.mark.parametrize("out", ["editing_cv", "cv_generated", "demo_nurse_resume_0",
                                  "my resume v2.1"])
 def test_the_names_the_skills_use_are_plain(out):
-    import build_resume
     assert build_resume.plain_basename(out)
 
 

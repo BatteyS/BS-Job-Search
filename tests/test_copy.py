@@ -6,6 +6,8 @@ the test's own, with no one's name, signing, or credential helpers in it."""
 
 from __future__ import annotations
 
+import functools
+import http.server
 import os
 import re
 import subprocess
@@ -15,7 +17,7 @@ import types
 
 import pytest
 
-from helpers import ROOT
+from helpers import ROOT, request
 
 sys.path.insert(0, os.path.join(ROOT, "ui"))
 import core  # noqa: E402
@@ -282,6 +284,78 @@ def test_an_update_keeps_uncommitted_changes_it_does_not_touch(clone, template):
     template.release("v1.1", {"README.md": "new\n"})
     assert core.update_copy()["ok"]
     assert (clone / "ui/app.js").read_text(encoding="utf-8") == "// mine\n"
+
+
+# One package as uv writes it from the usual index, and as it writes it from a
+# mirror that says no size and no date.
+LOCKED = """version = 1
+
+[[package]]
+name = "tinypkg"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/tinypkg-1.0-py3-none-any.whl", hash = "sha256:aa11", size = 748, upload-time = "2024-01-01T00:00:00Z" },
+]
+"""
+MIRRORED = (LOCKED.replace("https://pypi.org/simple", "https://mirror.example.com/api/pypi/simple")
+            .replace("https://files.pythonhosted.org/packages/ab", "https://mirror.example.com/files/x")
+            .replace(', size = 748, upload-time = "2024-01-01T00:00:00Z"', ""))
+NEWER = LOCKED.replace("1.0", "1.1").replace("aa11", "bb22")
+
+
+@pytest.fixture
+def locked(clone, template):
+    template.release("v1.01", {"uv.lock": LOCKED})
+    git(clone, "pull", "-q")
+    return clone
+
+
+def test_a_mirrors_addresses_in_uv_lock_do_not_stop_an_update(locked, template):
+    write(locked, {"uv.lock": MIRRORED})
+    template.release("v1.1", {"README.md": "new\n"})
+    assert core.update_copy()["ok"]
+    assert (locked / "uv.lock").read_text(encoding="utf-8") == MIRRORED    # not in the way: left alone
+    template.release("v1.2", {"uv.lock": NEWER})
+    assert core.check_copy()["template"]["blocked"] == []
+    assert core.update_copy()["ok"]
+    assert (locked / "uv.lock").read_text(encoding="utf-8") == NEWER
+
+
+@pytest.mark.parametrize("mine", [
+    MIRRORED.replace("aa11", "cc33"), MIRRORED.replace("1.0", "0.9"),
+    MIRRORED + '\n[[package]]\nname = "mine"\nversion = "2"\n', LOCKED + "# mine\n"])
+def test_a_change_of_the_users_in_uv_lock_still_stops_an_update(locked, template, mine):
+    write(locked, {"uv.lock": mine})
+    template.release("v1.1", {"uv.lock": NEWER})
+    assert core.check_copy()["template"]["blocked"] == ["uv.lock"]
+    with pytest.raises(core.Stop, match="write over uv.lock"):
+        core.update_copy()
+    assert (locked / "uv.lock").read_text(encoding="utf-8") == mine
+
+
+def test_uv_lock_is_not_put_back_when_it_is_staged_or_the_update_stops_anyway(locked, template):
+    template.release("v1.1", {"uv.lock": NEWER, "README.md": "new\n"})
+    write(locked, {"uv.lock": MIRRORED, "README.md": "my edit\n"})
+    with pytest.raises(core.Stop, match="write over README.md, which"):
+        core.update_copy()
+    assert (locked / "uv.lock").read_text(encoding="utf-8") == MIRRORED
+    git(locked, "checkout", "-q", "--", "README.md")
+    git(locked, "add", "uv.lock")
+    with pytest.raises(core.Stop, match="write over uv.lock"):
+        core.update_copy()
+    assert (locked / "uv.lock").read_text(encoding="utf-8") == MIRRORED
+
+
+def test_a_mirrors_addresses_do_not_stop_the_first_update(from_the_button, template):
+    commit(from_the_button, "The lock", {"uv.lock": LOCKED})
+    core.link_template()
+    template.release("v1.01", {"uv.lock": LOCKED})
+    template.release("v1.1", {"uv.lock": NEWER})
+    write(from_the_button, {"uv.lock": MIRRORED})
+    assert core.check_copy()["template"]["blocked"] == []
+    assert core.update_copy()["ok"]
+    assert (from_the_button / "uv.lock").read_text(encoding="utf-8") == NEWER
 
 
 def test_an_update_stops_before_replacing_a_file_git_does_not_track(clone, template):
@@ -574,6 +648,21 @@ def test_an_update_does_not_push_to_a_repository_anyone_can_read(backed_up, temp
     assert git(tmp_path / "backup.git", "rev-parse", "main") == before
 
 
+def test_every_push_address_is_checked_for_being_public(backed_up, tmp_path, monkeypatch):
+    git(tmp_path, "clone", "-q", "--bare", str(tmp_path / "backup.git"), "public.git")
+    before = git(tmp_path / "public.git", "rev-parse", "main")
+    for name in ("backup.git", "public.git"):
+        git(backed_up, "remote", "set-url", "--add", "--push", "origin", str(tmp_path / name))
+    monkeypatch.setattr(core, "_readable_by_anyone", lambda url: url.endswith("public.git"))
+    write(backed_up, {"profile/profile.md": "candid\n"})
+    with pytest.raises(core.Stop, match="Anyone can read .*public.git"):
+        core.back_up("My profile")
+    assert "public.git" in core._push("origin", "main")
+    assert git(tmp_path / "public.git", "rev-parse", "main") == before
+    monkeypatch.setattr(core, "_readable_by_anyone", lambda url: False)
+    assert "backup.git and " in core.back_up("My profile")["message"]
+
+
 def test_a_backup_with_no_clear_answer_is_kept_here_and_not_pushed(backed_up, tmp_path,
                                                                    monkeypatch):
     def unclear(url):
@@ -632,6 +721,7 @@ def test_only_an_address_on_a_network_is_asked_whether_it_is_public(monkeypatch,
                                                "'https://github.com': terminal prompts disabled")
         return subprocess.CompletedProcess(args, 0, "", "")
 
+    monkeypatch.setattr(core, "_reach_settings", lambda address: "")
     monkeypatch.setattr(core, "_git", fake)
     assert not core._readable_by_anyone(str(tmp_path))                   # a folder on disk
     assert not core._readable_by_anyone(f"git{AT}git.example.org:pat/jobs.git")   # its own ssh host
@@ -647,7 +737,86 @@ def test_only_an_address_on_a_network_is_asked_whether_it_is_public(monkeypatch,
     assert "tok3n" not in " ".join(asked[-1])
 
 
+class GitHost(http.server.SimpleHTTPRequestHandler):
+    """Repositories as plain files: private.git answers 401 without a login."""
+
+    def do_GET(self):
+        if "/private.git/" in self.path and "Authorization" not in self.headers:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            super().do_GET()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.mark.parametrize("own_config", [True, False])      # GIT_CONFIG_GLOBAL, or ~/.gitconfig
+@pytest.mark.parametrize("login", ["none", "netrc", "rewrite", "header"])
+def test_a_login_git_finds_by_itself_does_not_make_a_backup_public(template, tmp_path, monkeypatch,
+                                                                   login, own_config):
+    for name in ("private.git", "public.git"):
+        git(tmp_path, "clone", "-q", "--bare", str(template.bare), name)
+        git(tmp_path / name, "update-server-info")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    if not own_config:
+        monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(GitHost, directory=str(tmp_path)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/"
+        if login == "netrc":
+            for name in (".netrc", "_netrc"):
+                (home / name).write_text("machine 127.0.0.1 login pat password x\n")
+        elif login == "rewrite":
+            git(tmp_path, "config", "--global", f"url.{tmp_path.as_uri()}/.insteadOf", base)
+        elif login == "header":
+            git(tmp_path, "config", "--global", f"http.{base}.extraHeader", "Authorization: Basic eA==")
+        monkeypatch.setattr(core, "ROOT", str(tmp_path))
+        assert not core._readable_by_anyone(base + "private.git")
+        assert core._readable_by_anyone(base + "public.git")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("files", [
+    {".gitconfig": "[include]\n path = ~/.gitconfig.local\n", ".gitconfig.local": "{proxy}"},
+    {".gitconfig": "[user]\n name = x\n", ".config/git/config": "{proxy}"},
+    {".gitconfig": "{proxy} sslVerify\n sslCAInfo = ~/ca.pem\n extraHeader = Authorization: Basic eA==\n"}])
+def test_the_way_to_a_backup_is_the_users_own(template, tmp_path, monkeypatch, files):
+    """git.invalid exists only behind the proxy that the user's config names."""
+    git(tmp_path, "clone", "-q", "--bare", str(template.bare), "private.git")
+    git(tmp_path / "private.git", "update-server-info")
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(GitHost, directory=str(tmp_path)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proxy = f"[http]\n proxy = http://127.0.0.1:{server.server_port}\n"
+    for name, text in files.items():
+        (tmp_path / "home" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "home" / name).write_text(text.replace("{proxy}", proxy))
+    for name in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "http_proxy", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(core, "ROOT", str(tmp_path))
+    try:
+        assert not core._readable_by_anyone("http://git.invalid/private.git")
+        if "sslCAInfo" in files[".gitconfig"]:
+            settings = core._reach_settings("https://git.invalid/private.git")
+            assert f'sslcainfo = "{tmp_path}/home/ca.pem"' in settings and "Basic" not in settings
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_an_outage_is_not_taken_for_a_private_repository(monkeypatch):
+    monkeypatch.setattr(core, "_reach_settings", lambda address: "")
     answers = [(128, "fatal: unable to access 'x': Could not resolve host: github.com"), (0, "")]
     monkeypatch.setattr(core, "_git", lambda *a, **kw: subprocess.CompletedProcess(
         a, answers[0][0], "", answers.pop(0)[1]))
@@ -665,6 +834,7 @@ def test_github_is_asked_under_its_other_ssh_names(monkeypatch):
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         return subprocess.CompletedProcess(argv, 0, "user git\nhostname github.com\n", "")
 
+    monkeypatch.setattr(core, "_reach_settings", lambda address: "")
     monkeypatch.setattr(core.subprocess, "run", ssh)
     monkeypatch.setattr(core, "_git", lambda *a, **kw: asked.append(a[-2])
                         or subprocess.CompletedProcess(a, 0, "", ""))
@@ -789,7 +959,6 @@ def test_outside_git_there_is_no_version(tmp_path, monkeypatch):
 
 def test_the_page_carries_its_version_and_a_tag_for_the_phones_copy(clone, monkeypatch):
     pytest.importorskip("fastapi")
-    import asyncio
     import server
     monkeypatch.setattr(core, "_version", {"head": "", "value": None})
     page = server.page_html()
@@ -798,21 +967,7 @@ def test_the_page_carries_its_version_and_a_tag_for_the_phones_copy(clone, monke
     assert f'class="version" title="Commit {sha} of ' in page and ">v1.0</span>" in page
 
     def get(headers):
-        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
-                 "scheme": "http", "path": "/", "raw_path": b"/", "query_string": b"", "root_path": "",
-                 "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8765),
-                 "headers": [(b"host", b"127.0.0.1:8765")] + [(k.encode(), v.encode()) for k, v in headers.items()]}
-        sent = []
-
-        async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
-
-        async def send(m):
-            sent.append(m)
-
-        asyncio.run(server.app(scope, receive, send))
-        start = next(m for m in sent if m["type"] == "http.response.start")
-        return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}
+        return request(server.app, "/", headers={"host": "127.0.0.1:8765", **headers})[:2]
 
     status, h = get({})
     assert status == 200 and h["etag"].startswith('"') and "default-src 'self'" in h["content-security-policy"]
@@ -877,6 +1032,17 @@ def test_a_clone_with_nothing_of_its_own_moves_onto_the_rewritten_history(clone,
     assert (clone / "content/contact.local.md").read_text(encoding="utf-8") == "phone\n"
     assert git(clone, "rev-parse", f"before-rewrite-{old[:7]}") == old   # the old history is kept
     assert core.update_copy()["message"] == "Already up to date."
+
+
+def test_a_mirrors_addresses_do_not_stop_the_move_onto_a_rewritten_history(locked, template):
+    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+    git(locked, "pull", "-q")
+    write(locked, {"uv.lock": MIRRORED})
+    rewrite_history(template)
+    template.release("v1.1", {"uv.lock": NEWER})
+    assert core.check_copy()["template"]["blocked"] == []
+    assert core.update_copy()["ok"] and head(locked) == head(template.work)
+    assert (locked / "uv.lock").read_text(encoding="utf-8") == NEWER
 
 
 def test_a_clone_already_at_the_rewritten_tip_is_moved_across_quietly(clone, template):

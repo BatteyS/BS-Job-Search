@@ -5,7 +5,10 @@ on 2026-08-12 carried 539-character Adzuna snippets -- about eighty words. This
 follows the posting URL (Adzuna links redirect to the employer), pulls the real
 description, and writes it to a file.
 
-    python scripts/fetch_posting.py --url <url> --out "Applications/X/Y - posting.txt"
+    python scripts/fetch_posting.py --url <url> --company "X" --title "Y"
+
+saves it as Applications/X/Y - posting.txt, the names cleaned the way the builders
+clean them, so that they find it there. --out names a file instead.
 
 Exit codes matter, because the caller has to know the difference between a
 posting it can tailor against and one it cannot:
@@ -15,7 +18,7 @@ posting it can tailor against and one it cannot:
        saved. Escalate to a browser fetch or ask for a paste.
     3  the posting looks closed or gone. Four of sixteen skips last digest were
        listings already dead, so this is worth catching before doing any work.
-    4  network or HTTP failure
+    4  network or HTTP failure, or not a web page (a PDF, say)
 
 Extraction tries JSON-LD first. Most boards embed a schema.org JobPosting whose
 `description` is the whole posting as clean HTML; scraping the rendered page is
@@ -57,8 +60,13 @@ OUT_FOLDERS = ("Applications", "data")
 def out_allowed(path: str, folders: tuple[str, ...] = OUT_FOLDERS,
                 folder_itself: bool = False) -> bool:
     """True if `path`, once ".." and links are resolved, is inside `folders`,
-    or is one of them when `folder_itself`."""
+    or is one of them when `folder_itself`. Never the page's own records in data/,
+    such as ui-remote.json, which says who may open it from a phone."""
     target = os.path.normcase(os.path.realpath(path))
+    folder, name = os.path.split(target)
+    if (name.lower().startswith("ui-")
+            and folder == os.path.normcase(os.path.realpath(os.path.join(ROOT, "data")))):
+        return False
     for folder in folders:
         base = os.path.normcase(os.path.realpath(os.path.join(ROOT, folder)))
         if target.startswith(base + os.sep) or (folder_itself and target == base):
@@ -79,10 +87,14 @@ SOMETHING_ELSE = (r"(from|by|via|through|for(?! this\b)[^.\n]{0,60}\b"
 DEAD_PATTERNS = [
     r"no longer accepting applications(?! " + SOMETHING_ELSE + ")",
     r"this (job|position|posting) (is|has been|has) (closed(?![ -]loop)|filled|expired)",
-    r"(job|position|posting) (no longer|not) available",
+    # Nor "visa sponsorship for this position not available".
+    r"(?<!for this )(?<!for the )(job|position|posting) (no longer|not) available(?! (for|to) (?!(new )?appl))",
     # "is not available" is left out: "... is not available for sponsorship" is live.
-    r"(job|position|posting)( you applied for)? (is|has been) no longer (available|active|open)(?! (for|to) (?!(new )?appl))",
-    r"we are no longer accepting(?! (\w+ ){1,3}" + SOMETHING_ELSE + ")",
+    r"(?<!for this )(?<!for the )(job|position|posting)( you applied for)? (is|has been) no longer (available|active|open)(?! (for|to) (?!(new )?appl))",
+    # What those two leave out, "for this job", is the job itself behind these words.
+    r"\b(posting|listing|advert|advertisement|ad|page|link|description|application|application window|vacancy|opening|requisition|recruitment)"
+    r" for (this|the) (job|position|role) (is |has been )?no longer (available|active|open)(?! (for|to) (?!(new )?appl))",
+    r"we are no longer accepting(?! (paper|mailed|faxed|emailed|walk-ins?|unsolicited)\b)(?! (\w+ ){1,3}" + SOMETHING_ELSE + ")",
     r"this job posting has expired",
     r"the page you.{0,20}looking for.{0,20}(cannot be found|does not exist)",
 ]
@@ -98,13 +110,44 @@ def normalize_url(url: str) -> str:
     return re.sub(r"(adzuna\.com)/land/ad/(\d+)", r"\1/details/\2", url)
 
 
+# The posting's server chooses the page, so nothing here may take time that grows
+# with the square of its length. A pattern like <li[^>]*> does where no ">" follows:
+# it reads to the end of the page from every "<li". So such patterns are only run on
+# the part up to the last ">".
+
+def closed_elements(html: str, names: str, tag_has: str = ""):
+    """Yield (start, end, inner) of each element called one of `names` (a|b) whose
+    start tag matches `tag_has`, up to its first end tag. One never closed is left out."""
+    opening, last = re.compile(rf"(?i)<({names})[^>]*>"), html.rfind(">") + 1
+    pos, unclosed = 0, set()
+    while m := opening.search(html, pos, last):
+        pos, name = m.end(), m.group(1).lower()
+        if name in unclosed or not re.search(tag_has, m.group(), re.I):
+            continue
+        close = re.compile(rf"(?i)</{name}>").search(html, pos)
+        if close is None:
+            unclosed.add(name)          # nor is any later one
+            continue
+        yield m.start(), close.end(), html[pos:close.start()]
+        pos = close.end()
+
+
+def replace_tags(pattern: str, new: str, s: str) -> str:
+    last = s.rfind(">") + 1
+    return re.sub(pattern, new, s[:last]) + s[last:]
+
+
 def html_to_text(fragment: str) -> str:
     """Crude but dependency-free HTML to text. bs4 is not installed here."""
-    s = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", fragment)
+    seen, at = [], 0
+    for start, end, _ in closed_elements(fragment, "script|style|noscript|svg|head"):
+        seen.append(fragment[at:start])
+        at = end
+    s = " ".join([*seen, fragment[at:]])
     s = re.sub(r"(?i)<br\s*/?>", "\n", s)
-    s = re.sub(r"(?i)<li[^>]*>", "\n- ", s)
+    s = replace_tags(r"(?i)<li[^>]*>", "\n- ", s)
     s = re.sub(r"(?i)</(p|div|li|tr|h[1-6]|section|article|ul|ol)>", "\n", s)
-    s = re.sub(r"<[^>]+>", " ", s)
+    s = replace_tags(r"<[^>]+>", " ", s)
     s = unescape(s)
     s = s.replace("\xa0", " ")
     s = re.sub(r"[ \t]+", " ", s)
@@ -113,25 +156,27 @@ def html_to_text(fragment: str) -> str:
 
 
 def walk_json(node):
-    """Yield every dict in a JSON-LD blob, which may be a @graph or a list."""
-    if isinstance(node, dict):
-        yield node
-        for v in node.values():
-            yield from walk_json(v)
-    elif isinstance(node, list):
-        for v in node:
-            yield from walk_json(v)
+    """Yield every dict in a JSON-LD blob, which may be a @graph or a list.
+    With a list of what is left, not by calling itself: a page may nest without end."""
+    left = [node]
+    while left:
+        node = left.pop()
+        if isinstance(node, dict):
+            yield node
+            left.extend(reversed(node.values()))
+        elif isinstance(node, list):
+            left.extend(reversed(node))
 
 
 def from_json_ld(html: str) -> tuple[str, dict]:
     """Pull the schema.org JobPosting description, plus whatever metadata it carries."""
     best, meta = "", {}
-    for m in re.finditer(
-            r'(?is)<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-            html):
+    for _, _, block in closed_elements(html, "script",
+                                       r"""[^>]type=["']?application/ld\+json["']?"""):
         try:
-            data = json.loads(m.group(1).strip())
-        except json.JSONDecodeError:
+            # strict=False: some boards leave real line breaks inside a string.
+            data = json.loads(block.strip(), strict=False)
+        except (ValueError, RecursionError):    # broken, or nested too deep to read
             continue
         for node in walk_json(data):
             types = node.get("@type")
@@ -158,8 +203,11 @@ def from_json_ld(html: str) -> tuple[str, dict]:
 
 def from_page(html: str) -> str:
     """Fallback: the whole rendered page as text, minus the obvious chrome."""
-    body = re.search(r"(?is)<body[^>]*>(.*)</body>", html)
-    return html_to_text(body.group(1) if body else html)
+    body = re.compile(r"(?i)<body[^>]*>").search(html, 0, html.rfind(">") + 1)
+    ends = [m.start() for m in re.finditer(r"(?i)</body>", html)]
+    if body and ends and ends[-1] >= body.end():
+        html = html[body.end():ends[-1]]
+    return html_to_text(html)
 
 
 # The heading over a list of other jobs.
@@ -318,8 +366,12 @@ def closed_notice(lines: list[str], description: str) -> bool:
     return False
 
 
-# LinkedIn's div around the description.
-LINKEDIN_MARKUP = re.compile(r'(?is)<div[^>]*class="[^"]*show-more-less-html__markup[^"]*"[^>]*>')
+def linkedin_markup(html: str) -> re.Match | None:
+    """The start tag of LinkedIn's div around the description."""
+    for tag in re.compile(r"(?i)<div[^>]*>").finditer(html, 0, html.rfind(">") + 1):
+        if re.search(r'(?i)class="[^"]*show-more-less-html__markup', tag.group()):
+            return tag
+    return None
 
 
 def from_linkedin(html: str) -> str:
@@ -331,7 +383,7 @@ def from_linkedin(html: str) -> str:
     whose description was only the company's blurb came back as 12,661 usable
     characters.
     """
-    m = LINKEDIN_MARKUP.search(html)
+    m = linkedin_markup(html)
     if not m:
         return ""
     depth = 1
@@ -490,15 +542,24 @@ def get_page(url: str, timeout: int, deadline: float):
 
     # One session for the whole fetch, so a cookie set by one hop reaches the next
     # (as it did when requests followed redirects itself). It never follows a
-    # redirect: each hop is checked below. Its headers are only these two, so
+    # redirect: each hop is checked below. Its headers are only these two, and its
+    # auth adds nothing (with none set, requests sends a login from ~/.netrc), so
     # nothing like Authorization can travel to another host; a cookie is sent
     # only to the host that set it.
     session = public_session()
+    session.auth = lambda request: request
     session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en"})
     session.hooks["response"].append(drop_redirect_body)
     try:
         hop = normalize_url(url)
         for _ in range(MAX_REDIRECTS + 1):
+            # The address as requests will send it: it can read another host in a
+            # strange one ("http://a\\@b/") than the check below would.
+            try:
+                hop = requests.Request("GET", hop).prepare().url
+            except (requests.RequestException, ValueError):      # no address at all
+                return "", {"final_url": hop, "refused": True,
+                            "why": "not a public web address"}, "error"
             # The posting chose this address, and a listing may send us anywhere:
             # only a public web address is asked for, the first one included.
             if not public_web_address(hop):
@@ -507,7 +568,7 @@ def get_page(url: str, timeout: int, deadline: float):
             r = session.get(hop, timeout=timeout, allow_redirects=False, stream=True)
             if not r.is_redirect:
                 break
-            hop = urljoin(hop, r.headers["location"])
+            hop = urljoin(hop, session.get_redirect_target(r))
         else:
             return "", {"final_url": hop}, "error"      # too many redirects
         if r.status_code in (404, 410):
@@ -531,7 +592,8 @@ def fetch_description(url: str, timeout: int = 30,
         dead   closed, expired, or gone
         error  network or HTTP failure, or a fetch given up on: meta["why"] says
                why (not a public web address, which also sets meta["refused"],
-               or a page over MAX_BYTES or slower than MAX_SECONDS)
+               a page over MAX_BYTES or slower than MAX_SECONDS, or a PDF or
+               another file that is not a web page)
 
     Shared by the CLI below and by fetch_jobs.py, so the scan and the tailor
     step agree on what a posting says and on when one is dead. Two copies would
@@ -560,6 +622,10 @@ def fetch_description(url: str, timeout: int = 30,
 
     if not r.ok:
         return "", {"final_url": r.url}, "error"
+    kind = r.headers.get("content-type", "").split(";")[0].strip().lower()
+    if ((kind and not kind.startswith("text/") and kind != "application/xhtml+xml")
+            or r.content.lstrip()[:4] == b"%PDF"):
+        return "", {"final_url": r.url, "why": "not a web page"}, "error"
     return describe(page_text(r), r.url, min_chars)
 
 
@@ -568,7 +634,8 @@ def describe(html: str, url: str, min_chars: int = 1200) -> tuple[str, dict, str
     extraction and the verdict of fetch_description(), without the network."""
     text, meta = from_json_ld(html)
     meta["source"] = "json-ld"
-    linkedin = "linkedin.com/jobs" in url
+    # By the host: a sign-in page there is at /authwall or /login.
+    linkedin = f".{urlsplit(url).hostname}".endswith(".linkedin.com")
     if len(text) < min_chars and linkedin:
         # Never the whole page here: its chrome would pass for a description.
         posting = from_linkedin(html)
@@ -582,7 +649,7 @@ def describe(html: str, url: str, min_chars: int = 1200) -> tuple[str, dict, str
 
     # A closed notice usually stands outside the description. On LinkedIn it is
     # above it, and what follows is other people's jobs.
-    markup = LINKEDIN_MARKUP.search(html) if linkedin else None
+    markup = linkedin_markup(html) if linkedin else None
     whole_page = meta["source"] == "page-text"
     lines = page_lines(html[:markup.start()] if markup else html, not (markup or whole_page))
     if closed_notice(lines, "" if whole_page else text):
@@ -613,11 +680,14 @@ def classify(text: str, meta: dict, min_chars: int = 1200, about: str | None = N
 META_KEYS = ("title", "company", "date_posted", "valid_through", "employment_type")
 
 
-def save_posting(path: str, where: str, meta: dict, text: str) -> None:
+def save_posting(path: str, where: str, meta: dict, text: str, asked: str = "") -> None:
     """Write a posting beside its application: a short header, then the text.
-    Shared with digest_applies.py --fetch, so every saved posting reads alike."""
+    Shared with digest_applies.py --fetch, so every saved posting reads alike. `asked` is
+    the link it was looked for under, kept when the posting was found elsewhere:
+    digest_applies.py knows the entry a posting belongs to by it."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    header = [f"# source: {where}"] + [f"# {k}: {meta[k]}" for k in META_KEYS if meta.get(k)]
+    header = [f"# source: {where}"] + ([f"# link: {asked}"] if asked and asked != where else [])
+    header += [f"# {k}: {meta[k]}" for k in META_KEYS if meta.get(k)]
     Path(path).write_text("\n".join(header) + "\n\n" + text + "\n", encoding="utf-8", newline="\n")
 
 
@@ -627,11 +697,23 @@ def main() -> int:
     sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
-    ap.add_argument("--out", help="file to write the posting text to")
+    ap.add_argument("--company", help="with --title: save the posting where the builders "
+                                      "look for it, under Applications/")
+    ap.add_argument("--title", help="the job title, with --company")
+    ap.add_argument("--out", help="file to write the posting text to, instead")
     ap.add_argument("--min-chars", type=int, default=1200,
                     help="below this the description is treated as unusable")
     ap.add_argument("--timeout", type=int, default=30)
     args = ap.parse_args()
+    if args.company is not None or args.title is not None:
+        if args.out is not None:
+            raise SystemExit("--out cannot be used with --company and --title")
+        from build_resume import safe_name      # here, as other scripts import this one
+
+        company, title = safe_name(args.company or ""), safe_name(args.title or "")
+        if not (company and title):
+            raise SystemExit("--company and --title must both be given, each with a name in it")
+        args.out = os.path.join(ROOT, "Applications", company, f"{title} - posting.txt")
     if args.out and not out_allowed(args.out):
         raise SystemExit(f"--out must be a file under {' or '.join(OUT_FOLDERS)}/, "
                          f"not {args.out}")
@@ -662,7 +744,7 @@ def main() -> int:
         return 2
 
     if args.out:
-        save_posting(args.out, where, meta, text)
+        save_posting(args.out, where, meta, text, args.url)
         print(f"saved     : {args.out}")
     return 0
 

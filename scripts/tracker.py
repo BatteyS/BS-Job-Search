@@ -46,6 +46,13 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from export_template import EMAIL, PHONE  # noqa: E402  -- the export's own check
 
+# Ten digits as a phone number, with or without anything between them. Notes only:
+# in code, which the export checks, ten digits in a row are ordinary, and so they
+# are in a link to a job, or as its number ("#4012345678", "R-0012345678", "job id 4012345678").
+DIGITS = re.compile(r"(?<![\dA-Za-z#=])(?<![A-Za-z]-)(?:1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}(?!\d)")
+LINK = re.compile(r"(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+/\S+|"
+                  r"\b(?:(?:req(?:uisition)?|job|posting)(?:\s+(?:id|number))?|id)[\s:#]*\d{10}(?!\d)", re.I)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRACKER = "profile/applications.yaml"
 
@@ -201,6 +208,23 @@ def _entry(item, seen: set) -> Entry:
     return e
 
 
+class _Loader(yaml.SafeLoader):
+    """A SafeLoader that refuses a key written twice. YAML keeps only the last,
+    so the next write would delete what the first held."""
+
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            if (key.tag, key.value) in seen:
+                raise yaml.YAMLError(f"`{key.value}` is there twice in one place, the second "
+                                     f"time on line {key.start_mark.line + 1}")
+            seen.add((key.tag, key.value))
+        return node
+
+
 def load(path: str | None = None) -> Tracker:
     """Every entry in the file (this copy's, unless `path` names another). A
     missing file is an empty tracker; one that does not load comes back with
@@ -210,7 +234,7 @@ def load(path: str | None = None) -> Tracker:
         return Tracker()
     try:
         with open(path, encoding="utf-8") as fh:
-            data = yaml.safe_load(fh)
+            data = yaml.load(fh, Loader=_Loader)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         first = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
         return Tracker(problem=f"{TRACKER} does not load ({first}). Fix it by hand: "
@@ -286,7 +310,7 @@ def clean_note(text: str) -> str:
         raise ValueError(f"a note holds up to {NOTE_MAX} characters")
     if any(ord(c) < 32 or ord(c) == 127 for c in note):
         raise ValueError("a note cannot hold control characters")
-    if EMAIL.search(note) or PHONE.search(note):
+    if EMAIL.search(note) or PHONE.search(note) or DIGITS.search(LINK.sub(" ", note)):
         raise ValueError(f"{TRACKER} is tracked in git, so a note cannot hold an email "
                          "address or a phone number")
     return note

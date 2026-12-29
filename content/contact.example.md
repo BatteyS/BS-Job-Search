@@ -17,7 +17,8 @@ as `linkedin.com/in/you` or `https://you.example.com`. Write everything as plain
 the builder escapes it.
 
 `contact.local.md` is gitignored on purpose — it is the only file holding personal
-contact information, so the repository can be shared or made public without a scrub.
+contact information, so your phone number and email stay out of the repository. Keep the
+repository private all the same: your profile and resume facts are tracked in it.
 
 **Do this once on each new machine, and save the API keys again there too.** Since this file never
 syncs, `build_resume.py` will stop with an explicit message if it is missing rather than

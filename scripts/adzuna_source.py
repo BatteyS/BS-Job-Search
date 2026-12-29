@@ -8,10 +8,10 @@ regardless of the employer's ATS, so it reaches exactly that gap.
 
 Two things to understand before trusting its output:
 
-  * DESCRIPTIONS ARE SNIPPETS. Adzuna returns roughly 200 characters, not the
+  * DESCRIPTIONS ARE SNIPPETS. Adzuna returns about 540 characters, not the
     full posting ("we currently only provide a snippet of the job description").
     Scoring on a snippet is materially weaker than scoring on a real JD, so
-    these candidates carry source="adzuna" and the digest must say so.
+    these candidates carry ats="adzuna" and the digest must say so.
   * It is an aggregator, so the same requisition often appears here AND on the
     company's own board. fetch_jobs collapses duplicates on
     (company, title, metro) and prefers the ATS copy, which has the full text.
@@ -60,16 +60,28 @@ UA = "Mozilla/5.0 (compatible; job-scanner/1.0)"
 #
 # A snippet counts only when it states the arrangement. The bare word is not
 # enough: energy postings say "remote monitoring", and some say "not remote".
-REMOTE_TITLE = re.compile(r"\bremote\b", re.I)
 _NOT = r"(?<!non-)(?<!not a )(?<!not )(?<!no )"
+_FIELD = r"(?![\s-]+(?:sensing|monitoring|diagnostics|terminals?)\b)"
+REMOTE_TITLE = re.compile(
+    rf"\bremote\b{_FIELD}|{_NOT}\bwork\s+from\s+home\b|{_NOT}\bwfh\b", re.I)
 REMOTE_STATED = re.compile(
     rf"\blocation:?\s*remote\b|{_NOT}\b(100%|fully|entirely)\s+remote\b|"
+    rf"\bthis\s+(position|role|job|opportunity)\s+is\s+remote\b{_FIELD}|"
     rf"\bremote\s*\((us|u\.s\.|usa|united states)\)|{_NOT}\bwork\s+from\s+home\b|"
     rf"{_NOT}\bremote[\s-](first|role|position|job|opportunity|eligible)\b", re.I)
 
 
 def says_remote(j: Job) -> bool:
     return bool(REMOTE_TITLE.search(j.title) or REMOTE_STATED.search(j.description))
+
+
+def add_posting(seen: dict[str, Job], j: Job) -> None:
+    """Keep a posting's first copy, with the remote mark that any copy carries:
+    only the nationwide search gives one, and a metro's may have found it first."""
+    old = seen.setdefault(j.uid, j)
+    if "remote" in j.location_raw.lower() and "remote" not in old.location_raw.lower():
+        old.location_raw += ", Remote"
+        old.is_remote = True
 
 
 def load_creds() -> tuple[str, str]:
@@ -160,7 +172,8 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
             params["what"] = f"{term} remote"
             hint = ""
         else:
-            params.update({"what": term, "where": place, "distance": 40})
+            # Adzuna counts in kilometres: 64 is the 40 miles of the other sources.
+            params.update({"what": term, "where": place, "distance": 64})
             hint = place
         d = api_json(BASE + "?" + urllib.parse.urlencode(params), {"User-Agent": UA}, "Adzuna")
         if d is None:
@@ -183,7 +196,7 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for batch in pool.map(run, tasks):
             for j in batch:
-                seen.setdefault(j.uid, j)     # same req across queries/metros
+                add_posting(seen, j)     # same req across queries/metros
     if failed:
         print(f"adzuna: {len(failed)} of {len(tasks)} queries failed", file=sys.stderr, flush=True)
     return list(seen.values())

@@ -28,6 +28,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -189,6 +190,7 @@ def _files_in(folder: str) -> list[dict]:
             "viewable": os.path.splitext(fn)[1].lower() in VIEWABLE,
             "size": os.path.getsize(fp),
             "modified": time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(fp))),
+            "mtime": os.path.getmtime(fp),
         })
     return files
 
@@ -208,7 +210,7 @@ def _roles(company: str, on_disk: list[str], entries: list, index: dict,
         r["filed"] = r["role"] in on_disk
         r["tracked"] = r["role"] in held
         found = index.get((digest_applies.norm_company(company),
-                           digest_applies.norm_company(r["role"]))) if r["role"] else None
+                           digest_applies.norm_role(r["role"]))) if r["role"] else None
         r["digest"] = ({k: found[k] for k in ("date", "n", "score")} if found else None)
     return sorted(rows, key=lambda r: (r["role"] != "", r["role"].casefold()))
 
@@ -348,7 +350,8 @@ def list_profile_files() -> list[dict]:
 def read_profile_file(rel: str) -> str:
     if rel not in {p for p, _ in PROFILE_FILES}:
         raise ValueError(f"{rel} is not one of the profile files")
-    return open(os.path.join(ROOT, rel), encoding="utf-8").read()
+    with open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace") as fh:
+        return fh.read()
 
 
 # ------------------------------------------------------------ the phone's copy
@@ -451,9 +454,10 @@ def _filters() -> dict | None:
     import yaml
     try:
         with open(path, encoding="utf-8") as fh:
-            return yaml.safe_load(fh) or {}
-    except (OSError, yaml.YAMLError):
+            loaded = yaml.safe_load(fh) or {}
+    except (OSError, ValueError, yaml.YAMLError):   # ValueError: not UTF-8
         return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def key_status() -> list[dict]:
@@ -528,6 +532,13 @@ def save_keys(name: str, values: dict) -> str:
 
 # ------------------------------------------------------------------ the port
 
+def local_open(req, timeout: float):
+    """urlopen for a question to this computer itself, past any proxy that is
+    set: a proxy would look for 127.0.0.1 on its own machine."""
+    import urllib.request
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+
+
 def probe_port(port: int, host: str = "127.0.0.1") -> tuple[str, str]:
     """What holds the page's port, before the server tries to take it:
     ("free", ""), ("this", root) when this folder's page already runs there,
@@ -535,13 +546,12 @@ def probe_port(port: int, host: str = "127.0.0.1") -> tuple[str, str]:
     any other program. A second start then opens the running page instead of
     failing on the port."""
     import socket
-    import urllib.request
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
         if s.connect_ex((host, port)) != 0:
             return "free", ""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=2) as r:
+        with local_open(f"http://{host}:{port}/api/health", timeout=2) as r:
             info = json.loads(r.read().decode("utf-8"))
     except (OSError, ValueError):
         return "other", ""
@@ -832,6 +842,16 @@ class Runs:
             self.add(run)
         return run
 
+    def say(self, run_id: str, text: str):
+        """Send a reply to a skill that waits for one. It works again from then
+        on, so not while an update or a backup has the files, as in start_skill()."""
+        with _start_lock:
+            if _changing:
+                raise Stop(CHANGING)
+            run = self.get(run_id)
+            run.say(text)
+        return run
+
     def commands(self) -> list[dict]:
         return [{"name": k, "label": v[0], "about": v[1],
                  "needs_date": k in ("applies", "fetch")} for k, v in COMMANDS.items()]
@@ -896,6 +916,8 @@ def restart(port: int, runs: Runs, popen=subprocess.Popen) -> None:
     if runs.working():
         raise Stop("A run is still working in the Runs tab. Let it finish, or stop it, then "
                    "restart: a skill's conversation can be picked up again from Past runs.")
+    if git_busy():
+        raise Stop(CHANGING)
     if by_launchd():
         return
     popen(["/bin/sh", path, "--restart", str(port)], cwd=ROOT, stdin=subprocess.DEVNULL,
@@ -962,8 +984,10 @@ class Idle:
 #
 # Nothing here forces, rebases, resets, cleans, or stashes. An update that would
 # write over work not committed here, or that conflicts with a change made here,
-# stops before anything changes (a merge that conflicts is aborted). Nothing is
-# pushed to a repository anyone can read.
+# stops there (a merge that conflicts is aborted), and nothing of the template's
+# comes in. What another machine backed up may be merged by then: that comes
+# first. Nothing is pushed to a repository anyone can read. The one file put
+# back is uv.lock, when uv itself changed it: see _blocking().
 #
 # One exception, for a template that rewrote its history (same releases, new
 # commit ids): see _rewritten() and _follow_rewrite().
@@ -980,7 +1004,8 @@ BACKUP_FOLDERS = ("profile", "content", "digests", "sources")
 
 # Files whose change the running page cannot pick up: its packages and its
 # Python. A change to one of these, or to Python the page loads, needs a restart.
-RESTART_FILES = {"pyproject.toml", "uv.lock", ".python-version"}
+LOCK = "uv.lock"
+RESTART_FILES = {"pyproject.toml", LOCK, ".python-version"}
 
 # How the template labels each export, as its commit's subject.
 RE_LABEL = re.compile(r"BS-Job-Search-(v\d+(?:\.\d+)*)")
@@ -1027,7 +1052,7 @@ _fetch_lock = threading.Lock()
 WRITE_WAIT = 5.0                                # seconds a page write waits for an update
 ALREADY = "An update or a backup is already running. Wait for it to finish."
 CHANGING = "An update or a backup is changing this copy's files. Try again once it has finished."
-# One skill start at a time, and none while an update or a backup has the files
+# One skill start or reply at a time, and none while an update or a backup has the files
 # (_changing). The page's own quiet fetch changes none, so it holds up no start.
 _start_lock = threading.Lock()
 _changing = False
@@ -1219,9 +1244,27 @@ def _ssh_host(host: str) -> str:
     return SSH_NAMES.get(host.lower(), host.lower())
 
 
+def _reach_settings(address: str) -> str:
+    """A git config with only how the user's own reaches `address`: proxy,
+    certificates and HTTP version, without a header, a cookie or a rewrite."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    lines = ["[http]"]
+    for item in _git("config", "-z", "--get-urlmatch", "http", address).stdout.split("\0"):
+        key, given, value = item.partition("\n")
+        key = key.removeprefix("http.")
+        if key.startswith(("proxy", "ssl", "schannel", "version")):
+            value = value if given else "true"
+            if value.startswith("~/"):
+                value = home + value[1:]
+            value = value.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'{key} = "{value}"')
+    return "\n".join(lines) + "\n"
+
+
 def _readable_by_anyone(url: str) -> bool:
     """Whether anyone can read the repository at `url` without signing in. It
-    asks as a stranger would, over https with git's credential helpers off, so
+    asks as a stranger would, over https with every login git could find turned
+    off (credential helpers, ~/.netrc, a header, a rewrite of the address to ssh), so
     only an address on a network is asked about, and one found private is not
     asked about again. Raises Stop when there was no clear answer."""
     split = _split_url(url)
@@ -1236,14 +1279,33 @@ def _readable_by_anyone(url: str) -> bool:
         return False                    # an ssh host of its own: no stranger's way in
     if address in _private:
         return False
-    r = _git("-c", "credential.helper=", "-c", "core.askPass=", "ls-remote", "--quiet",
-             address, "HEAD", timeout=30, env={"GIT_ASKPASS": "", "SSH_ASKPASS": ""})
+    # A home of its own holds no .netrc, and of the user's config only the way there.
+    settings = _reach_settings(address)
+    with tempfile.TemporaryDirectory() as home:
+        config = os.path.join(home, ".gitconfig")
+        with open(config, "w", encoding="utf-8") as fh:
+            fh.write(settings)
+        env = {"GIT_ASKPASS": "", "SSH_ASKPASS": "", "HOME": home, "XDG_CONFIG_HOME": home,
+               "GIT_CONFIG_GLOBAL": config}
+        # The longest match wins, so this address stays as it is.
+        r = _git("-c", "credential.helper=", "-c", "core.askPass=",
+                 "-c", f"url.{address}.insteadOf={address}", "-c", f"http.{address}.extraHeader=",
+                 "ls-remote", "--quiet", address, "HEAD", timeout=30, env=env)
     if r.returncode == 0:
         return True
     if not REFUSED.search(r.stderr):
         raise Stop(_network_problem(r, "your backup"))
     _private.add(address)
     return False
+
+
+def _push_urls(remote: str) -> list[str]:
+    """Every address `git push` sends to: a remote can have several."""
+    return _git("remote", "get-url", "--push", "--all", remote).stdout.splitlines()
+
+
+def _public_url(urls: list[str]) -> str | None:
+    return next((u for u in urls if _readable_by_anyone(u)), None)
 
 
 def _tref(remote: str) -> str:
@@ -1433,16 +1495,16 @@ def _template_status(remotes: dict, lay: dict, busy: set) -> dict:
         plan = _file_plan(ref)
         n = len(plan["take"]) + len(plan["remove"]) + len(plan["conflicts"])
         t.update(behind=n, unit="files", conflicts=plan["conflicts"],
-                 blocked=_plan_clash(plan, busy), notes=_notes(ref, n=1) if n else [])
+                 blocked=_blocking(_plan_clash(plan, busy)), notes=_notes(ref, n=1) if n else [])
     elif (again := _rewritten(ref)):
         # The template's commits were renamed, not changed: count and show only what is new.
         t.update(behind=again["new"], rewritten=True, mine=again["mine"],
                  stops=bool(again["mine"] or again["joined"] or lay["own"]),
                  notes=_notes("--right-only", "--cherry-pick", "--no-merges", f"HEAD...{ref}"),
-                 blocked=_clash_tree(ref, busy) if not (again["mine"] or again["joined"] or lay["own"]) else [])
+                 blocked=_blocking(_clash_tree(ref, busy)) if not (again["mine"] or again["joined"] or lay["own"]) else [])
     else:
         t.update(behind=_count(f"HEAD..{ref}"), notes=_notes(f"HEAD..{ref}"),
-                 blocked=_clash(ref, busy))
+                 blocked=_blocking(_clash(ref, busy)))
     return t
 
 
@@ -1469,7 +1531,7 @@ def _backup_status(remotes: dict, lay: dict, branch: str | None,
     if oref and _rev(oref):
         b["behind"] = _count(f"HEAD..{oref}")
         if b["behind"]:
-            b["blocked"] = _clash(oref, busy)
+            b["blocked"] = _blocking(_clash(oref, busy))
     return b
 
 
@@ -1483,6 +1545,36 @@ def _clash(ref: str, busy: set) -> list[str]:
     if there:
         there -= _tree("HEAD").keys()
     return sorted((set(_names(f"HEAD...{ref}")) & busy) | there)
+
+
+def _packages(lock: str) -> str:
+    """uv.lock without what a package index says about itself: where it and each
+    file are (a file's name stays), and a file's size and upload time, which many
+    mirrors leave out. Names, versions and hashes stay."""
+    lock = re.sub(r'\bregistry = "[^"]*"', "registry", lock)
+    lock = re.sub(r'\burl = "(?:[^"]*/)?([^"/]*)"', r'url = "\1"', lock)
+    return re.sub(r', (?:size = \d+|upload-time = "[^"]*")', "", lock)
+
+
+def _blocking(clash: list[str], put_back: bool = False) -> list[str]:
+    """The files of `clash` that hold work of the user's. uv.lock does not when
+    it still names the same packages and files: where uv is set to use a mirror,
+    as in many companies, `uv sync` and `uv run` write the mirror's addresses
+    into it. `put_back` puts it back once nothing else is in the way; uv writes
+    those addresses again by itself."""
+    if LOCK not in clash or (" M", LOCK) not in _changes():
+        return clash
+    try:
+        with open(os.path.join(ROOT, LOCK), encoding="utf-8") as fh:
+            here = fh.read()
+    except (OSError, ValueError):
+        return clash
+    if _packages(here) != _packages(_ok("show", f"HEAD:{LOCK}")):
+        return clash
+    rest = [p for p in clash if p != LOCK]
+    if put_back and not rest:
+        _ok("checkout", "-q", "--", LOCK)
+    return rest
 
 
 # ------------------------------------------ a template that rewrote its history
@@ -1550,7 +1642,7 @@ def _follow_rewrite(ref: str, info: dict, lay: dict, branch: str) -> tuple[int, 
                    "puts everything back." + (" Any other machine with this copy needs the same "
                    f"commands once this one is done (git fetch {lay['own']} && git rebase {lay['own']}/{branch}, "
                    "run there)." if lay["own"] else ""))
-    clash = _clash_tree(ref, {p for _, p in _changes()})
+    clash = _blocking(_clash_tree(ref, {p for _, p in _changes()}), put_back=True)
     if clash:
         raise Stop(f"Moving to the template's rewritten history would write over {_files(clash)}, "
                    f"which {'has' if len(clash) == 1 else 'have'} changes on this machine that are "
@@ -1736,10 +1828,9 @@ def _push(remote: str, branch: str) -> str | None:
     """Push this branch to the user's own repository: None once pushed, else
     why not, in plain words. Never forced, and never to a repository anyone can
     read."""
-    url = _git("remote", "get-url", "--push", remote).stdout.strip()
     try:
-        if _readable_by_anyone(url):
-            return PUBLIC.format(url=_shown(url))
+        if public := _public_url(_push_urls(remote)):
+            return PUBLIC.format(url=_shown(public))
     except Stop as exc:
         return str(exc)
     r = _git("push", "--quiet", "--porcelain", remote, f"HEAD:refs/heads/{branch}", timeout=120)
@@ -1754,7 +1845,7 @@ def _integrate(ref: str, message: str, where: str) -> int:
     behind = _count(f"HEAD..{ref}")
     if not behind:
         return 0
-    clash = _clash(ref, {p for _, p in _changes()})
+    clash = _blocking(_clash(ref, {p for _, p in _changes()}), put_back=True)
     if clash:
         fix = ("Back up first, then try again." if where == "your backup" else
                "Commit those changes or undo them first (Claude Code, in this folder, can do "
@@ -1800,7 +1891,7 @@ def _take_template(ref: str, label: str) -> int:
     paths = plan["take"] + plan["remove"]
     if not paths:
         return 0
-    clash = _plan_clash(plan, {p for _, p in _changes()})
+    clash = _blocking(_plan_clash(plan, {p for _, p in _changes()}), put_back=True)
     if clash:
         raise Stop(f"The update would write over {_files(clash)}, which "
                    f"{'has' if len(clash) == 1 else 'have'} changes on this machine that are "
@@ -1857,7 +1948,9 @@ def update_copy(runs=None) -> dict:
     what another machine backed up there, then the template's updates; then
     push them, so the backup has them too. Returns what happened, in words,
     the files that changed, whether the page should be reloaded, and the status
-    after it. Stops with nothing changed (see _integrate)."""
+    after it. When it stops, nothing of the template's has come in (see
+    _integrate). A backup from another machine may be merged by then: the message
+    says so, and "ok" is false."""
     with _exclusive(runs):
         remotes, lay, branch = _ready()
         if not lay["template"]:
@@ -1940,13 +2033,13 @@ def back_up(message: str | None, runs=None) -> dict:
         paths = sorted({p for _, p in changes})
         if paths:
             message = _commit_message(message)
-        url = _git("remote", "get-url", "--push", own).stdout.strip()
+        urls = _push_urls(own)
         try:
-            public = _readable_by_anyone(url)
+            public = _public_url(urls)
         except Stop:        # no clear answer: commit here, and _push asks again before it pushes
-            public = False
+            public = None
         if public:
-            raise Stop(PUBLIC.format(url=_shown(url)))
+            raise Stop(PUBLIC.format(url=_shown(public)))
         if paths:
             _need_identity()
             listed = "".join(f"{p}\0" for p in paths)
@@ -1970,7 +2063,7 @@ def back_up(message: str | None, runs=None) -> dict:
             why = _push(own, branch) if _count("HEAD", "--not", f"--remotes={own}") else None
             if why is None:
                 ok, message = True, got + (f"Backed up {_plural(len(paths), 'file')} to "
-                                           f"{_shown(url)}." if paths else "Nothing new to back up.")
+                                           f"{' and '.join(map(_shown, urls))}." if paths else "Nothing new to back up.")
             elif paths:
                 ok, message = False, f"{got}{saved}, but could not back them up. {why}"
             elif brought:

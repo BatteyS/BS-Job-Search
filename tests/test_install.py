@@ -187,6 +187,24 @@ def test_the_first_option_after_the_readme_line_counts(mac):
         assert not any(c.startswith("open ") for c in r.calls)
 
 
+@pytest.mark.parametrize("how", ["bash -c", "sh -s", "/bin/bash -s", "file"])
+def test_help_says_something_however_it_is_run(mac, how):
+    """From the web there is no file to read the help from: $0 is the option,
+    or the shell."""
+    if how == "/bin/bash -s":
+        with open(os.path.join(ROOT, "install.sh"), encoding="utf-8") as fh:
+            r = subprocess.run(["/bin/bash", "-s", "--", "--help"], stdin=fh, env=mac.env,
+                               cwd=str(mac.tmp), capture_output=True, text=True, timeout=60)
+    else:
+        r = mac.run("--help", how=str(mac.template / "install.sh") if how == "file" else how)
+    assert r.returncode == 0 and r.stderr == ""
+    if how == "file":
+        assert r.stdout.startswith("BS Job Search, set up on a Mac") and "--no-latex" in r.stdout
+    else:
+        assert "https://github.com/BatteyS/BS-Job-Search#get-started" in r.stdout
+        assert len(r.stdout.splitlines()) == 1
+
+
 # A uv that knows the certificates' new name, and one from before it, which
 # refuses the name as an option or in uv.toml.
 CERTS = {"system-certs": ("UV_SYSTEM_CERTS", ""),
@@ -273,6 +291,65 @@ def test_a_copy_with_work_in_it_is_never_updated_by_force(mac):
     r = mac.run("--no-latex", "--no-open")
     assert r.returncode == 1
     assert "Update" in r.stderr and (copy / "ui/server.py").read_text() == "# my change\n"
+
+
+# uv.lock as the template has it, and as uv rewrites it where a mirror is set.
+LOCK = """version = 1
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/demo-1.0-py3-none-any.whl", hash = "sha256:aa", size = 10, upload-time = "2026-01-02T03:04:05.678Z" },
+]
+"""
+MIRRORED = """version = 1
+
+[[package]]
+name = "demo"
+version = "1.0"
+source = { registry = "https://mirror.example.com/simple" }
+wheels = [
+    { url = "https://mirror.example.com/files/demo-1.0-py3-none-any.whl", hash = "sha256:aa" },
+]
+"""
+
+
+@pytest.mark.parametrize("lock, updated", [
+    (MIRRORED, True),
+    (MIRRORED.replace("sha256:aa", "sha256:bb"), False),
+    (MIRRORED.replace('"1.0"', '"1.1"'), False),
+])
+def test_a_mirrors_addresses_in_uv_lock_do_not_hold_up_the_update(mac, lock, updated):
+    """A uv set to a company's mirror writes its addresses into uv.lock, which is
+    no work of the user's; a change of the packages themselves may be."""
+    (mac.template / "uv.lock").write_text(LOCK)
+    commit(mac.template, "a lockfile")
+    copy = mac.home / "job-search"
+    (mac.state / "clt").touch()
+    subprocess.run(["git", "clone", "-q", str(mac.template), str(copy)], check=True)
+    (mac.template / "uv.lock").write_text(LOCK.replace("demo", "newer"))
+    commit(mac.template, "a newer lockfile")
+    (copy / "uv.lock").write_text(lock)
+    # The packages install only once the template's fix is in.
+    script(mac.state / "uv", UV.replace("sync)", "sync) grep -q newer uv.lock || exit 1;"))
+    r = mac.run("--no-latex", "--no-open")
+    assert r.returncode == (0 if updated else 1), r.all
+    assert ("brought in the template's last 1 update(s)" in r.stdout) == updated
+    assert (copy / "uv.lock").read_text() == (LOCK.replace("demo", "newer") if updated else lock)
+
+
+def test_a_uv_older_than_the_lockfile_updates_itself(mac):
+    script(mac.state / "uv", UV.replace(
+        "sync)", 'self) touch "$STUB_STATE/updated" ;;\n  sync) [ -f "$STUB_STATE/updated" ] || '
+                 '{ echo "error: Failed to parse uv.lock: unsupported version" >&2; exit 2; };'))
+    r = mac.run("--no-latex", "--no-open")
+    assert r.returncode == 0, r.all
+    assert [c for c in r.calls if c.startswith(("uv self", "uv sync"))] == [
+        "uv sync --inexact", "uv self update", "uv sync --inexact"]
+    assert "so it updated itself" in r.stdout
+    assert (mac.home / "job-search/.venv").is_dir()
 
 
 def test_someone_elses_job_search_app_is_left_alone(mac):
@@ -398,17 +475,23 @@ def test_phone_access_set_up_before_is_checked_again(mac):
     copy = mac.home / "job-search"
     (copy / "data").mkdir(exist_ok=True)
     (copy / "data/ui-remote.json").write_text("{}")
+    move = "    mv '/Users/pat/Documents/A Folder/Job Search' ~/job-search && cd ~/job-search && sh install.sh --phone"
     (copy / "ui/phone.py").write_text(
         "import sys\n"
         "if sys.argv[1:] == ['check']:\n"
-        "    print('Phone access: switched off. Turn it on in Login Items.')\n"
-        "    print('    cd ~/job-search && sh install.sh --phone')\n"
+        "    print('Phone access: switched off. Turn it on in Login Items.' + ' More words.' * 9)\n"
+        f"    print({move!r})\n"
         "    sys.exit(1)\n")
     r = mac.run("--no-latex", "--no-open")
     assert r.returncode == 0, r.all
     assert "uv run --no-sync python ui/phone.py check" in "\n".join(r.calls)
     assert "switched off" in r.stdout and "set up;" not in r.stdout
-    assert "cd ~/job-search && sh install.sh --phone" in r.stdout
+    assert move + "\n" in r.stdout                  # on one line, to paste
+    assert max(len(ln) for ln in r.stdout.splitlines() if "More words" in ln) <= 90
+
+    (copy / "ui/phone.py").write_text("raise SystemExit(1)\n")
+    r = mac.run("--no-latex", "--no-open")
+    assert "could not be checked" in r.stdout and "\n            cd ~/job-search && sh install.sh --phone\n" in r.stdout
 
     (copy / "ui/phone.py").write_text("print('set up: https://mac.example.ts.net/ opens the page on your phone')\n")
     r = mac.run("--no-latex", "--no-open")
@@ -454,13 +537,8 @@ sleep 2""",
 }
 
 
-@pytest.mark.parametrize("agent, port", [("none", 18765), ("another", 18766), ("free", 18765)])
-def test_the_desktop_app_opens_the_page_whatever_the_agent_does(tmp_path, agent, port):
-    """ui/launch.sh, as Job Search on the Desktop runs it. With phone access set
-    up, launchd's agent holds the port; when it does not answer as this copy,
-    the page starts on the next free port all the same, for this Mac alone, and
-    says how to set phone access up again. A first start says nothing in
-    Terminal about a log that is not there yet."""
+def launch(tmp_path, agent) -> tuple[str, str, str]:
+    """Run ui/launch.sh among the fakes: what it called, its log, its stderr."""
     home, state = tmp_path / "home", tmp_path / "state"
     stubs = home / ".local" / "bin"       # first on the PATH the launcher builds
     stubs.mkdir(parents=True)
@@ -473,10 +551,20 @@ def test_the_desktop_app_opens_the_page_whatever_the_agent_does(tmp_path, agent,
     r = subprocess.run(["sh", os.path.join(ROOT, "ui", "launch.sh")], env=env, capture_output=True,
                        text=True, timeout=60, start_new_session=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stderr == ""
-    calls = (state / "calls").read_text()
+    return ((state / "calls").read_text(),
+            (home / "Library/Logs/BS Job Search.log").read_text(), r.stderr)
+
+
+@pytest.mark.parametrize("agent, port", [("none", 18765), ("another", 18766), ("free", 18765)])
+def test_the_desktop_app_opens_the_page_whatever_the_agent_does(tmp_path, agent, port):
+    """ui/launch.sh, as Job Search on the Desktop runs it. With phone access set
+    up, launchd's agent holds the port; when it does not answer as this copy,
+    the page starts on the next free port all the same, for this Mac alone, and
+    says how to set phone access up again. A first start says nothing in
+    Terminal about a log that is not there yet."""
+    calls, log, said = launch(tmp_path, agent)
+    assert said == ""
     assert f"open http://127.0.0.1:{port}/" in calls
-    log = (home / "Library/Logs/BS Job Search.log").read_text()
     if agent == "none":
         assert "Phone access" not in calls and "did not answer" not in log
     else:
@@ -491,20 +579,7 @@ def test_a_page_launchd_started_that_stopped_serving_is_ended_not_waited_on(tmp_
     next request, rather than waiting two minutes and opening a page elsewhere.
     A page that holds its socket is never ended, however slow (it may be
     working), and neither is one still starting."""
-    home, state = tmp_path / "home", tmp_path / "state"
-    stubs = home / ".local" / "bin"
-    stubs.mkdir(parents=True)
-    state.mkdir()
-    for name, body in LAUNCH_STUBS.items():
-        script(stubs / name, body)
-    env = {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C",
-           "STUB_STATE": str(state), "STUB_ROOT": os.path.realpath(ROOT), "STUB_AGENT": agent,
-           "BS_PORT": "18765", "BS_AGENT": "test.agent"}
-    r = subprocess.run(["sh", os.path.join(ROOT, "ui", "launch.sh")], env=env, capture_output=True,
-                       text=True, timeout=60, start_new_session=True)
-    assert r.returncode == 0, r.stdout + r.stderr
-    calls = (state / "calls").read_text()
-    log = (home / "Library/Logs/BS Job Search.log").read_text()
+    calls, log, _ = launch(tmp_path, agent)
     if agent == "stuck":
         assert f"launchctl kill SIGKILL gui/{os.getuid()}/test.agent" in calls
         assert "open http://127.0.0.1:18765/" in calls

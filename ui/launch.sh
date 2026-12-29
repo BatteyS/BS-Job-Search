@@ -86,9 +86,10 @@ if [ "${1:-}" = --launchd ]; then
 fi
 
 # What answers on a port: this folder's page ("this"), something else
-# ("busy"), or nothing ("free"). A second argument waits that many seconds.
+# ("busy"), or nothing ("free"). A second argument waits that many seconds. Never
+# through a proxy that is set: it would not find this computer's own page.
 probe() {
-  body=$(curl -s -m "${2:-3}" "http://127.0.0.1:$1/api/health" 2>/dev/null)
+  body=$(curl -s --noproxy '*' -m "${2:-3}" "http://127.0.0.1:$1/api/health" 2>/dev/null)
   [ $? -eq 7 ] && { echo free; return; }
   case $body in
     *'"app":"BS Job Search"'*) ;;

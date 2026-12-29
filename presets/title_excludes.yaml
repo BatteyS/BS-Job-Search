@@ -29,7 +29,7 @@ early_career:
   description: About 0-4 years. Drops senior, lead, staff and principal, director and above.
   patterns:
     # `chief` must not swallow "Chief of Staff", which early-stage roles use.
-    - '\b(senior\s+)?(director|vp|vice\s+president|head\s+of|c[tedfoi]o|president)\b'
+    - '\b(senior\s+)?(director|[aes]?vp|vice\s+president|head\s+of|c[tedfoi]o|president)\b'
     - '\bchief\b(?!\s+of\s+staff\b)'
     # On its own only: in "CMO Operations Engineer" it is a contract manufacturer.
     - '^(?:(interim|fractional|deputy|global|regional)\s+)?cmo\b(?!\s+\w)'
@@ -46,12 +46,13 @@ early_career:
     # No trailing \s -- utilities write it last ("Project Engineer, Senior").
     - '\b(senior|sr\.?)\b'
     - '\blead,?\s+([\w&,-]+\s+){0,3}(engineer|scientist|architect|manager|analyst|technician)\b'
+    - '\b(engineer|scientist|architect|manager|analyst|technician),\s*lead\b(?!\s+\w|\s*&|[-/]\w)'
     - '\b(\d{2}\+?\s*years)\b'
 
 mid_career:
   description: About 4-10 years. Keeps senior, staff, and lead. Drops principal, director and above, and entry-level titles.
   patterns:
-    - '\b(senior\s+)?(director|vp|vice\s+president|head\s+of|c[tedfoi]o|president)\b'
+    - '\b(senior\s+)?(director|[aes]?vp|vice\s+president|head\s+of|c[tedfoi]o|president)\b'
     - '\bchief\b(?!\s+of\s+staff\b)'
     # On its own only: in "CMO Operations Engineer" it is a contract manufacturer.
     - '^(?:(interim|fractional|deputy|global|regional)\s+)?cmo\b(?!\s+\w)'
@@ -62,7 +63,7 @@ mid_career:
 senior:
   description: About 10+ years. Keeps senior, staff, principal, lead, manager, director, and head of. Drops VP and above and entry-level titles.
   patterns:
-    - '\b(vp|vice\s+president|c[tedfoi]o|president)\b'
+    - '\b([aes]?vp|vice\s+president|c[tedfoi]o|president)\b'
     - '\bchief\b(?!\s+of\s+staff\b)'
     # On its own only: in "CMO Operations Engineer" it is a contract manufacturer.
     - '^(?:(interim|fractional|deputy|global|regional)\s+)?cmo\b(?!\s+\w)'

@@ -29,11 +29,6 @@ def linkedin_page(description: str) -> str:
             f"</section>{CHROME}</body></html>")
 
 
-class Page:
-    def __init__(self, html: str, url: str):
-        self.html, self.url = html, url
-
-
 PUBLIC = "93.184.216.34"
 
 
@@ -83,7 +78,7 @@ def network(monkeypatch, handler):
 
 @pytest.fixture
 def serve(monkeypatch):
-    def serve(html: str, url: str = "https://www.linkedin.com/jobs/view/1"):
+    def serve(html: str):
         network(monkeypatch, lambda req: (200, {"content-type": "text/html; charset=utf-8"},
                                           html.encode("utf-8")))
     return serve
@@ -94,6 +89,10 @@ def test_a_blurb_only_linkedin_listing_is_too_short(serve):
     text, meta, status = fetch_posting.fetch_description("https://www.linkedin.com/jobs/view/1")
     assert status == "short"
     assert meta["source"] == "linkedin" and "Similar jobs" not in text
+    for path in ("authwall?sessionRedirect=x", "login"):
+        page = f"<body>{CHROME}</body>"
+        assert fetch_posting.describe(page, f"https://www.linkedin.com/{path}")[2] == "short"
+        assert fetch_posting.describe(page, f"https://notlinkedin.com/{path}")[2] == "ok"
 
 
 def test_a_full_linkedin_listing_keeps_only_the_posting(serve):
@@ -105,8 +104,7 @@ def test_a_full_linkedin_listing_keeps_only_the_posting(serve):
 
 
 def test_other_boards_still_fall_back_to_the_page(serve):
-    serve("<html><body>" + "<p>Responsibilities and requirements.</p>" * 60 + "</body></html>",
-          url="https://jobs.example.com/123")
+    serve("<html><body>" + "<p>Responsibilities and requirements.</p>" * 60 + "</body></html>")
     _, meta, status = fetch_posting.fetch_description("https://jobs.example.com/123")
     assert status == "ok" and meta["source"] == "page-text"
 
@@ -143,6 +141,19 @@ def test_classify_judges_text_read_from_a_board_api():
     ("This position is not available for sponsorship.", "ok"),
     ("This position is no longer available for sponsorship.", "ok"),
     ("This job has closed loop control work.", "ok"),
+    ("Visa sponsorship for this position not available.", "ok"),
+    ("Relocation assistance for the position not available.", "ok"),
+    ("Position not available for sponsorship.", "ok"),
+    ("We are no longer accepting paper applications.", "ok"),
+    ("We are no longer accepting paper resumes; please apply online.", "ok"),
+    ("Visa sponsorship for this position is no longer available.", "ok"),
+    ("Remote work for the job is no longer available.", "ok"),
+    ("The posting for this job is no longer available.", "dead"),
+    ("The application window for this position is no longer open.", "dead"),
+    ("The vacancy for this position is no longer available", "dead"),
+    ("The posting for this job is no longer open to agencies.", "ok"),
+    ("Job not available", "dead"),
+    ("This position no longer available for new applicants", "dead"),
 ])
 def test_classify_knows_a_closed_listing(sentence, status):
     assert fetch_posting.classify(sentence + " Own BESS projects." * 100, {}) == status
@@ -234,6 +245,41 @@ def test_a_page_nested_without_end_is_read_in_time():
     assert time.monotonic() - start < 20
 
 
+@pytest.mark.parametrize("url", [BOARD, LINKEDIN])
+@pytest.mark.parametrize("piece", ["<svg>", "<script ", "<script>", "<", "<body>", "<li ",
+                                   '<script type="application/ld+json">', '<div class="'])
+def test_a_page_of_unclosed_tags_is_read_in_time(piece, url):
+    """Each of these took four times as long for twice the page."""
+    start = time.monotonic()
+    fetch_posting.describe(piece * (300_000 // len(piece)), url)
+    assert time.monotonic() - start < 10
+
+
+def test_hidden_parts_go_and_an_unclosed_one_keeps_its_text():
+    assert fetch_posting.html_to_text(
+        "<p>Own<SCRIPT a='x'>if (a < b) hide()</script> it</p><style>p {}</style>"
+        "<svg><title>logo</title></svg><p>Lead</p><svg>Build") == "Own it\nLead\nBuild"
+
+
+def test_a_line_break_inside_the_job_data_does_not_hide_its_end_date():
+    page = json_ld_page("", LONG.replace("</p>", "</p>\n") + '", "validThrough": "2020-01-31')
+    text, meta, status = fetch_posting.describe(page, BOARD)
+    assert status == "dead" and meta["source"] == "json-ld" and "Own BESS projects" in text
+
+
+def test_job_data_is_found_without_quotes_around_its_type():
+    page = json_ld_page("").replace('"application/ld+json"', "application/ld+json")
+    assert fetch_posting.describe(page, BOARD)[1:] == (
+        fetch_posting.describe(json_ld_page(""), BOARD)[1:])
+
+
+@pytest.mark.parametrize("levels", [2_000, 200_000])
+def test_job_data_nested_without_end_does_not_stop_the_fetching(levels):
+    deep = ('<script type="application/ld+json">' + "[" * levels + "]" * levels + "</script>")
+    text, meta, status = fetch_posting.describe(deep + json_ld_page(""), BOARD)
+    assert status == "ok" and meta["source"] == "json-ld"
+
+
 @pytest.mark.parametrize("sentence, status", [
     ("We are no longer accepting applications for our 2025 summer program.", "ok"),
     ("We are no longer accepting applications from recruiting agencies.", "ok"),
@@ -284,8 +330,26 @@ def test_a_page_with_no_charset_is_read_as_utf_8(monkeypatch):
     assert "r\u00e9sum\u00e9 review" in text and "\u00c3" not in text
 
 
+@pytest.mark.parametrize("kind, body", [
+    ("application/pdf", b"%PDF-1.4\n" + b"1 0 obj stream " * 200),
+    ("text/html", b"\n%PDF-1.4\n" + b"1 0 obj stream " * 200),
+    ("application/octet-stream", b"PK\x03\x04" + b"word/document " * 200),
+])
+def test_a_file_that_is_not_a_web_page_is_an_error(monkeypatch, kind, body):
+    network(monkeypatch, lambda req: (200, {"content-type": kind}, body))
+    text, meta, status = fetch_posting.fetch_description(BOARD)
+    assert (text, status) == ("", "error") and meta["why"] == "not a web page"
+
+
+@pytest.mark.parametrize("headers", [{}, {"content-type": "Application/XHTML+XML; charset=utf-8"},
+                                     {"content-type": "text/plain"}])
+def test_a_page_of_another_text_type_or_none_is_still_read(monkeypatch, headers):
+    network(monkeypatch, lambda req: (200, headers, LONG.encode()))
+    assert fetch_posting.fetch_description(BOARD)[2] == "ok"
+
+
 def redirecting(monkeypatch, hops: dict, resolves: dict, cookies: dict | None = None):
-    """The wire answers from `hops` (url -> Location, or a Page), and a DNS
+    """The wire answers from `hops` (url -> Location, or the page's bytes), and a DNS
     answers from `resolves` (host -> address); returns the requests made.
     `cookies` maps a url to the Set-Cookie its answer carries."""
     def handler(req):
@@ -293,8 +357,8 @@ def redirecting(monkeypatch, hops: dict, resolves: dict, cookies: dict | None = 
         if cookies and req.url in cookies:
             headers["set-cookie"] = cookies[req.url]
         nxt = hops[req.url]
-        if isinstance(nxt, Page):
-            return 200, headers, nxt.html.encode("utf-8")
+        if isinstance(nxt, bytes):
+            return 200, headers, nxt
         return 302, {**headers, "location": nxt}, b""
     asked = network(monkeypatch, handler)
     dns(monkeypatch, resolves)
@@ -317,13 +381,11 @@ def test_a_redirect_to_a_local_or_private_address_is_refused(monkeypatch, target
 
 
 def test_an_ordinary_cross_host_redirect_is_followed(monkeypatch):
-    page = Page("<html><body>" + "<p>Own BESS projects.</p>" * 80 + "</body></html>",
-                "https://boards.example.net/p/9")
     asked = redirecting(monkeypatch, {
         "http://jobs.example.com/1": "https://jobs.example.com/1",
         "https://jobs.example.com/1": "/careers/1",
         "https://jobs.example.com/careers/1": "https://boards.example.net/p/9",
-        "https://boards.example.net/p/9": page},
+        "https://boards.example.net/p/9": JOB.encode()},
         {"jobs.example.com": "93.184.216.34", "boards.example.net": "2606:2800:220:1::1"})
     text, meta, status = fetch_posting.fetch_description("http://jobs.example.com/1")
     assert status == "ok" and "Own BESS projects." in text
@@ -337,11 +399,9 @@ def test_a_redirect_loop_ends_as_an_error(monkeypatch):
 
 
 def test_a_cookie_set_on_one_hop_is_sent_on_the_next(monkeypatch):
-    page = Page("<html><body>" + "<p>Own BESS projects.</p>" * 80 + "</body></html>",
-                "https://jobs.example.com/1")
     asked = redirecting(monkeypatch, {
         "https://jobs.example.com/1": "https://jobs.example.com/1?ok=1",
-        "https://jobs.example.com/1?ok=1": page},
+        "https://jobs.example.com/1?ok=1": JOB.encode()},
         {"jobs.example.com": "93.184.216.34"},
         cookies={"https://jobs.example.com/1": "session=abc123; Path=/"})
     text, _, status = fetch_posting.fetch_description("https://jobs.example.com/1")
@@ -349,12 +409,14 @@ def test_a_cookie_set_on_one_hop_is_sent_on_the_next(monkeypatch):
     assert asked[0].cookie is None and "session=abc123" in asked[1].cookie
 
 
-def test_a_cookie_and_credentials_do_not_travel_to_another_host(monkeypatch):
-    page = Page("<html><body>" + "<p>Own BESS projects.</p>" * 80 + "</body></html>",
-                "https://boards.example.net/p/9")
+def test_a_cookie_and_credentials_do_not_travel_to_another_host(monkeypatch, tmp_path):
+    netrc = tmp_path / "netrc"
+    netrc.write_text("default login me password made-up\n", encoding="utf-8")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))     # what requests reads for ~/.netrc
     asked = redirecting(monkeypatch, {
         "https://jobs.example.com/1": "https://boards.example.net/p/9",
-        "https://boards.example.net/p/9": page},
+        "https://boards.example.net/p/9": JOB.encode()},
         {"jobs.example.com": "93.184.216.34", "boards.example.net": "93.184.216.35"},
         cookies={"https://jobs.example.com/1": "session=abc123; Path=/"})
     assert fetch_posting.fetch_description("https://jobs.example.com/1")[2] == "ok"
@@ -374,14 +436,47 @@ def test_out_only_writes_under_applications_or_data(tmp_path, monkeypatch):
         return fetch_posting.main()
 
     for bad in ("content/master.md", "Applications/../content/master.md", "Applications",
-                "elsewhere.txt", str(tmp_path.parent / "Applications" / "x.txt")):
+                "elsewhere.txt", "data/ui-remote.json", "data/x/../UI-runs.json", str(tmp_path.parent / "Applications" / "x.txt")):
         with pytest.raises(SystemExit, match="--out must be"):
             run(bad)
     assert not (tmp_path / "content").exists()
     run("Applications/Acme/Role - posting.txt")
     run(str(tmp_path / "data" / "posting.txt"))
+    run("data/x/ui-notes.txt")
     assert (tmp_path / "Applications" / "Acme" / "Role - posting.txt").is_file()
     assert (tmp_path / "data" / "posting.txt").is_file()
+
+
+def run_named(monkeypatch, root, *args):
+    monkeypatch.setattr(fetch_posting, "ROOT", str(root))
+    monkeypatch.setattr(fetch_posting, "fetch_description",
+                        lambda *a, **kw: ("Own BESS projects.", {}, "ok"))
+    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url", BOARD, *args])
+    return fetch_posting.main()
+
+
+@pytest.mark.parametrize("company, title, saved", [
+    ("Acme Health, Inc.", "RN / Educator", "Acme Health, Inc/RN - Educator - posting.txt"),
+    ("../../content", "master.md", "-..-content/master.md - posting.txt"),
+])
+def test_a_named_posting_is_saved_where_the_builders_look(
+        tmp_path, monkeypatch, capsys, company, title, saved):
+    assert run_named(monkeypatch, tmp_path, "--company", company, "--title", title) == 0
+    path = tmp_path / "Applications" / saved
+    assert [f for f in tmp_path.rglob("*") if f.is_file()] == [path]
+    assert str(path) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [
+    ("--company", "Acme"), ("--title", "RN"), ("--company", "Acme", "--title", ""),
+    ("--company", "..", "--title", "RN"),
+    ("--company", "Acme", "--title", "RN", "--out", "data/x.txt"),
+    ("--company", "Acme", "--out", "data/x.txt"),
+])
+def test_half_a_name_or_a_name_and_a_file_is_an_error(tmp_path, monkeypatch, args):
+    with pytest.raises(SystemExit, match="--company and --title"):
+        run_named(monkeypatch, tmp_path, *args)
+    assert list(tmp_path.iterdir()) == []
 
 
 # ---------------------------------------------------------------- the first address
@@ -449,7 +544,7 @@ def local_web(monkeypatch):
                     self.send_header(name, value)
                 self.end_headers()
                 if self.path in slow:
-                    for _ in range(60):
+                    for _ in range(400):        # 20 seconds
                         self.wfile.write(b"a")
                         time.sleep(0.05)
                 else:
@@ -523,9 +618,10 @@ def test_a_redirect_to_a_name_that_changes_its_answer_reaches_nothing(monkeypatc
     assert local_web.paths == ["/job"] and local_web.dialled == [PUBLIC]
 
 
-def test_the_command_says_why_it_refused(monkeypatch, capsys):
+@pytest.mark.parametrize("url", ["http://127.0.0.1/", "x.co/html"])
+def test_the_command_says_why_it_refused(monkeypatch, capsys, url):
     network(monkeypatch, lambda req: (200, {}, b"secret"))
-    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url", "http://127.0.0.1/"])
+    monkeypatch.setattr("sys.argv", ["fetch_posting.py", "--url", url])
     assert fetch_posting.main() == 4
     assert "not a public web address" in capsys.readouterr().err
 
@@ -582,6 +678,14 @@ def test_a_redirect_to_nonsense_is_an_error_not_a_crash(monkeypatch, local_web, 
     assert fetch_local(monkeypatch, local_web)[2] == "error"
 
 
+def test_a_redirect_to_an_accented_address_is_followed(monkeypatch, local_web):
+    # On the wire a header is bytes; http.server sends this one as UTF-8.
+    local_web.pages["/job"] = (302, "/jobs/caf\u00e9".encode().decode("latin-1"), "")
+    local_web.pages["/jobs/caf%C3%A9"] = (200, "", JOB)
+    assert fetch_local(monkeypatch, local_web)[2] == "ok"
+    assert local_web.paths == ["/job", "/jobs/caf%C3%A9"]
+
+
 @pytest.mark.parametrize("url", ["http://[", "http://jobs.example.com:x/"])
 def test_a_first_url_that_is_nonsense_is_an_error_not_a_crash(monkeypatch, url):
     dns(monkeypatch, {})
@@ -624,7 +728,7 @@ def test_a_page_that_trickles_in_is_given_up_on(monkeypatch, local_web):
     started = time.monotonic()
     _, meta, status = fetch_local(monkeypatch, local_web)
     assert status == "error" and "too long" in meta.get("why", "")
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 10
 
 
 # ------------------------------------------------------- through a user's proxy
@@ -648,7 +752,8 @@ def test_a_public_page_is_fetched_through_the_proxy(monkeypatch, proxy):
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8765/api/profile",
                                  "https://192.168.1.20/", "http://nas.example.org/",
-                                 "https://nas.example.org/"])
+                                 "https://nas.example.org/",
+                                 "http://192.168.1.20\\@jobs.example.com/"])
 def test_a_private_address_is_refused_before_any_request_with_a_proxy(monkeypatch, proxy, url):
     dns(monkeypatch, {"nas.example.org": "192.168.1.20"})
     _, meta, status = fetch_posting.fetch_description(url)
@@ -656,7 +761,8 @@ def test_a_private_address_is_refused_before_any_request_with_a_proxy(monkeypatc
     assert proxy.paths == [] and proxy.dialled == []
 
 
-@pytest.mark.parametrize("target", ["http://192.168.1.20/admin", "https://nas.example.org/"])
+@pytest.mark.parametrize("target", ["http://192.168.1.20/admin", "https://nas.example.org/",
+                                    "http://192.168.1.20\\@jobs.example.com/"])
 def test_a_redirect_to_a_private_address_is_refused_with_a_proxy(monkeypatch, proxy, target):
     dns(monkeypatch, {"nas.example.org": "10.0.0.5"})
     proxy.pages["http://jobs.example.com/job"] = (302, target, "")

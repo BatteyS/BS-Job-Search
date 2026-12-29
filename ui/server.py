@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -32,12 +33,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import uvicorn
     from fastapi import FastAPI, HTTPException, Request
+    from fastapi.exception_handlers import http_exception_handler
     from fastapi.responses import (FileResponse, JSONResponse, PlainTextResponse, Response,
                                    StreamingResponse)
 except ImportError:
     raise SystemExit("The page's packages are not installed. Start it with uv run ui/server.py, "
                      "which installs them, or: pip install fastapi uvicorn claude-agent-sdk")
 
+import claude_run  # noqa: E402
 import core  # noqa: E402
 import gate  # noqa: E402
 
@@ -180,14 +183,56 @@ def index(request: Request):
     return Response(body, media_type="text/html; charset=utf-8", headers=headers)
 
 
+# How much of a wrong address the page for it shows.
+PATH_SHOWN = 120
+
+
+def not_found_html(path: str) -> str:
+    """not_found.html, the SB design system's dead end, for `path`: shown
+    without its query, and with a mark in place of what cannot be seen. "All
+    apps" leads to BS_APPS_PAGE, an https:// address, and is left out without one."""
+    import html
+    import icon as drawn
+    with open(os.path.join(HERE, "not_found.html"), encoding="utf-8") as fh:
+        page = drawn.stamp(fh.read())
+    apps = os.environ.get("BS_APPS_PAGE", "").strip()
+    link = (f'<a class="action" href="{html.escape(apps)}" rel="noreferrer">All apps</a>'
+            if re.fullmatch(r"https://[^\s/]\S*", apps) else "")
+    shown = "".join(c if c.isprintable() else "\N{REPLACEMENT CHARACTER}" for c in path[:PATH_SHOWN])
+    shown += "…" if len(path) > PATH_SHOWN else ""
+    return page.replace("{apps}", link, 1).replace("{path}", html.escape(shown), 1)
+
+
+@app.exception_handler(404)
+async def not_found(request: Request, exc):
+    """A page for a person at a wrong address: a browser that asks for one. A
+    script, a file's request and everything under /api keep the plain answer."""
+    path = request.scope["path"]
+    if (request.method not in ("GET", "HEAD") or re.match(r"/api(/|$)", path)
+            or "text/html" not in request.headers.get("accept", "").lower()
+            or "hx-request" in request.headers):
+        return await http_exception_handler(request, exc)
+    body = not_found_html(path).encode("utf-8")
+    return Response(b"" if request.method == "HEAD" else body, status_code=404,
+                    media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-store", "Content-Security-Policy": CSP,
+                             "Content-Length": str(len(body))})
+
+
 @app.get("/app.js")
 def app_js():
     return FileResponse(os.path.join(HERE, "app.js"), media_type="text/javascript", headers=FRESH)
 
 
+@app.get("/sb-motion.js")
+def sb_motion_js():
+    """The SB design system's page changes, a copy of its sb-motion.js as it is."""
+    return FileResponse(os.path.join(HERE, "sb-motion.js"), media_type="text/javascript", headers=FRESH)
+
+
 @app.get("/tokens.css")
 def tokens_css():
-    """The SB design system's tokens (Dev-Tools/design-system), which style.css uses."""
+    """The SB design system's tokens, which style.css uses."""
     return FileResponse(os.path.join(HERE, "tokens.css"), media_type="text/css", headers=FRESH)
 
 
@@ -284,10 +329,12 @@ def restart():
 
 @app.post("/api/quit")
 def quit_page():
-    """Stop the page, when no run is working: ui/phone.py asks, to hand the
-    page's port to launchd."""
+    """Stop the page, when no run, update or backup is working: ui/phone.py
+    asks, to hand the page's port to launchd."""
     if runs.working():
         raise HTTPException(409, "A run is still working. Let it finish, then try again.")
+    if core.git_busy():
+        raise HTTPException(409, core.CHANGING)
     if SERVER is not None:
         threading.Timer(0.3, lambda: setattr(SERVER, "should_exit", True)).start()
     return {"quitting": True}
@@ -531,25 +578,14 @@ def stream_run(run_id: str, start: int = 0):
 # The page runs a skill through the user's own Claude Code. Everything Claude
 # Code would ask a person comes back as a card on the run; see ui/claude_run.py.
 
-def _claude():
-    try:
-        import claude_run
-    except ImportError as exc:   # the ui extra without the SDK
-        raise HTTPException(503, f"the Agent SDK is not installed: {exc}")
-    return claude_run
-
-
 @app.get("/api/claude/status")
 def claude_status():
-    try:
-        return _claude().claude_status()
-    except HTTPException as exc:
-        return {"available": False, "cli": None, "version": None, "reason": exc.detail}
+    return claude_run.claude_status()
 
 
 @app.get("/api/skills")
 def skills():
-    return _claude().skills()
+    return claude_run.skills()
 
 
 def _start(name: str, params: dict, resume: str | None = None, prompt: str | None = None):
@@ -565,39 +601,35 @@ def _start(name: str, params: dict, resume: str | None = None, prompt: str | Non
 
 @app.post("/api/skills/{name}")
 def start_skill(name: str, params: dict | None = None):
-    _claude()
     return _start(name, params or {})
 
 
 @app.get("/api/claude/runs")
 def past_runs():
-    return list(reversed(_claude().load_index()))
+    return list(reversed(claude_run.load_index()))
 
 
 @app.get("/api/usage")
 def usage_now():
     """The plan's usage windows as last reported, and the page's runs' totals."""
-    cr = _claude()
-    return cr.usage.summary(cr.load_index())
+    return claude_run.usage.summary(claude_run.load_index())
 
 
 @app.post("/api/usage/check")
 def usage_check():
     """Ask Claude Code's /usage now. It calls no model, so it uses none of the plan."""
-    cr = _claude()
     try:
-        cr.check_usage()
+        claude_run.check_usage()
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(503, str(exc))
-    return cr.usage.summary(cr.load_index())
+    return claude_run.usage.summary(claude_run.load_index())
 
 
 @app.post("/api/claude/resume")
 def resume_run(body: dict):
-    cr = _claude()
     session_id = str(body.get("session_id") or "")
     text = str(body.get("text") or "").strip()
-    entry = next((e for e in cr.load_index() if e.get("session_id") == session_id), None)
+    entry = next((e for e in claude_run.load_index() if e.get("session_id") == session_id), None)
     if entry is None:
         raise HTTPException(404, "no past run with that session")
     if not text:
@@ -626,9 +658,8 @@ def answer_card(run_id: str, body: dict):
 
 @app.post("/api/claude/{run_id}/say")
 def say(run_id: str, body: dict):
-    run = _claude_run(run_id)
-    _or_404(run.say, str(body.get("text") or ""))
-    return run.summary()
+    _claude_run(run_id)
+    return _or_404(runs.say, run_id, str(body.get("text") or "")).summary()
 
 
 @app.post("/api/claude/{run_id}/stop")
@@ -652,7 +683,7 @@ def main() -> None:
                     help="serve on the socket launchd holds for the page (ui/phone.py sets that "
                          "up; ui/launch.sh --launchd passes this)")
     args = ap.parse_args()
-    for name in _claude().PARENT_SESSION:
+    for name in claude_run.PARENT_SESSION:
         os.environ.pop(name, None)
     if args.launchd:
         serve_for_launchd(args.idle_exit)

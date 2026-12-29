@@ -152,10 +152,21 @@ def test_a_note_is_one_line_with_no_contact_details(root):
     assert change(note="  asked about\n  storage   ").note == "asked about storage"
     # Assembled here, so this file does not trip the export's own check.
     email, phone = "pat" + "@" + "acme-energy.com", "(415) 867" + "-5309"
-    for bad in (f"write to {email}", f"call {phone}", f"Call {phone}.", "x" * 501, "a\x00b"):
+    run_on = "415867" + "5309"
+    for bad in (f"write to {email}", f"call {phone}", f"Call {phone}.", "x" * 501, "a\x00b",
+                f"call {run_on}", f"call +1{run_on}.", "call (415)867" + "5309"):
         with pytest.raises(ValueError):
             change(note=bad)
     assert tracker.load().entries[0].note == "asked about storage"
+    assert change(note="job 20261002123, req 415867").note == "job 20261002123, req 415867"
+    # A job's number is no phone number, in its link or behind its letters.
+    link = "https://www.linkedin.com/jobs/view/40123" + "45678/"
+    for fine in (f"see {link}", "req R-00123" + "45678", "job #40123" + "45678",
+                 link.removeprefix("https://www."), "Req R00123" + "45678", "req-00123" + "45678",
+                 "Req 40123" + "45678 sent", "job id 12345" + "67890", "ID: 10020" + "03004"):
+        assert change(note=fine).note == fine
+    with pytest.raises(ValueError):
+        change(note=f"{link} call {run_on}")
     assert change(note="").note == ""
     assert "note" not in text(root)
 
@@ -194,6 +205,20 @@ def test_a_file_that_does_not_load_is_never_written(root):
     write(root, "applications:\n- company: Acme\n  history:\n"
                 "  - {date: 2026-11-31, status: applied}\n")
     assert "does not load" in tracker.load().problem
+
+
+@pytest.mark.parametrize("body, key", [
+    ("applications:\n- company: Acme\n\napplications:\n- company: Birch Grid\n", "applications"),
+    ("applications:\n- company: Acme\n  note: first\n  note: second\n", "note")])
+def test_a_key_written_twice_stops_every_write(root, body, key):
+    """YAML keeps the last alone, so a write would delete what the first held."""
+    path = write(root, body)
+    problem = tracker.load().problem
+    assert "does not load" in problem and f"`{key}` is there twice" in problem
+    assert "on line 4" in problem
+    with pytest.raises(ValueError, match="does not load"):
+        change("Birch Grid", "", status="applied", allow_new=True)
+    assert path.read_text(encoding="utf-8") == body
 
 
 def test_an_entry_that_does_not_read_is_kept_and_locked(root):

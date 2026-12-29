@@ -123,8 +123,16 @@ PHRASES = [
 
 def read_text(path: str) -> str:
     if path == "-":
-        return sys.stdin.read()
+        # As bytes: on Windows, piped text would be read in the old code page.
+        return sys.stdin.buffer.read().decode("utf-8", "ignore")
     return open(path, encoding="utf-8", errors="ignore").read()
+
+
+def join_scripts(s: str) -> str:
+    """CO₂, CO\\textsubscript{2} and CO$_2$ as the CO2 a posting writes."""
+    s = re.sub(r"\\text(?:sub|super)script\{(\w+)\}|\$[_^]\{?(\w+)\}?\$",
+               lambda m: m[1] or m[2], s)
+    return s.translate({0x2080 + i: str(i) for i in range(10)})
 
 
 def resume_text(path: str) -> str:
@@ -142,6 +150,9 @@ def resume_text(path: str) -> str:
         return text
     raw = open(path, encoding="utf-8", errors="ignore").read()
     raw = re.sub(r"^\s*%.*$", " ", raw, flags=re.M)          # comments
+    raw = raw.split(r"\begin{document}", 1)[-1]              # packages are no text
+    raw = join_scripts(raw)
+    raw = raw.replace(r"\&", " and ")                        # as normalize() reads "&"
     raw = re.sub(r"\\(begin|end)\{[^}]*\}", " ", raw)
     raw = re.sub(r"\\[a-zA-Z]+\s*(\[[^\]]*\])?", " ", raw)   # commands
     raw = re.sub(r"[{}$\\&~^_]", " ", raw)
@@ -149,7 +160,7 @@ def resume_text(path: str) -> str:
 
 
 def normalize(s: str) -> str:
-    s = s.lower()
+    s = join_scripts(s).lower()
     s = re.sub(r"&", " and ", s)
     s = re.sub(r"[^a-z0-9+#/. ]", " ", s)
     # Keep dots inside tokens (node.js, u.s.) but drop trailing ones, which
@@ -160,11 +171,15 @@ def normalize(s: str) -> str:
 
 
 def stem(w: str) -> str:
-    """Crude suffix folding so 'engineering' matches 'engineer'."""
-    for suf in ("ingly", "ing", "ers", "er", "ies", "ied", "es", "ed", "s"):
-        if len(w) > len(suf) + 3 and w.endswith(suf):
-            return w[: -len(suf)]
-    return w
+    """Crude suffix folding so 'engineering' matches 'engineer'. Repeated until
+    nothing comes off, because 'engineer' itself folds to 'engine'. A last y
+    counts as i, so 'battery' matches 'batteries', and 'party' is not 'part'."""
+    if w in ("officer", "officers"):      # not an "office"
+        return "officer"
+    for suf in ("ingly", "ing", "ers", "er", "es", "ed", "s", "e"):
+        if len(w) > len(suf) + 3 and w.endswith(suf) and not w.endswith("ss"):
+            return stem(w[: -len(suf)])
+    return w[:-1] + "i" if w.endswith("y") else w
 
 
 def content_words(text: str) -> list[str]:
@@ -218,7 +233,7 @@ def keyword_candidates(jd: str, company: str = "") -> Counter:
     counts: Counter = Counter()
 
     for p in PHRASES:
-        n = text.count(p)
+        n = len(re.findall(rf"(?<!\w){re.escape(p)}(?:s|ly)?(?!\w)", text))
         if n:
             counts[p] += n * 3          # multi-word matches are high-signal
 
@@ -245,7 +260,10 @@ def bg_not_phrase(k: str) -> bool:
 def present(term: str, hay_stems: set[str], hay_text: str) -> bool:
     if " " in term:
         # A bigram was made from the content words, so it is looked for in those.
-        return term in (hay_text if term in PHRASES else " ".join(content_words(hay_text)))
+        hay = hay_text if term in PHRASES else " ".join(content_words(hay_text))
+        term, hay = (re.sub(r"[a-z0-9]+", lambda m: stem(m[0]), s) for s in (term, hay))
+        # "li" is what stem() makes of "ly": "worked cross-functionally".
+        return re.search(rf"(?<!\w){re.escape(term)}(?:li)?(?!\w)", hay) is not None
     return stem(term) in hay_stems
 
 
@@ -262,13 +280,15 @@ def main() -> int:
     if args.company:
         COMPANY_TOKENS.update(w for w in normalize(args.company).split() if len(w) > 2)
 
-    jd = strip_boilerplate(read_text(args.jd))
+    # The addresses at the top of a posting saved by fetch_posting.py are no text of it.
+    jd = strip_boilerplate(re.sub(r"(?m)^# (?:source|link): .*$", "", read_text(args.jd)))
     if not jd.strip():
         print("empty job description", file=sys.stderr)
         return 2
 
     res_raw = resume_text(args.resume) if args.resume else ""
-    mas_raw = open(args.master, encoding="utf-8", errors="ignore").read()
+    # Comments are notes, not evidence: build_resume.py leaves them out too.
+    mas_raw = re.sub(r"<!--.*?-->", " ", read_text(args.master), flags=re.S)
 
     res_text = normalize(res_raw)
     mas_text = normalize(mas_raw)
@@ -277,7 +297,7 @@ def main() -> int:
 
     cands = keyword_candidates(jd, args.company)
     cands = Counter({k: v for k, v in cands.items() if not only_the_name(k)})
-    # Drop single words that are subsumed by a matched phrase.
+    # A word inside a phrase still counts by itself: "energy storage", "energy", "storage".
     ranked = [(t, c) for t, c in cands.most_common() if c >= 2][: args.top]
 
     matched, selectable, gaps = [], [], []

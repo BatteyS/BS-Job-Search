@@ -8,7 +8,19 @@ only tokens that return a real board.
 Usage:
     python scripts/resolve_ats.py sources/seed_companies.txt -o sources/companies.yaml
 
-Re-run monthly; companies migrate between ATS vendors and tokens go stale.
+Both input files are your own, to make before the first run:
+
+    sources/seed_companies.txt   one company per line, optionally with its web
+                                 domain: "Company Name | example.com"
+    sources/known_bad.txt        optional: one "ats token" pair per line, such as
+                                 "ashby acme", for a board that turned out to be
+                                 another company's
+
+In both, a line that starts with # is a comment.
+
+Re-run monthly; companies migrate between ATS vendors and tokens go stale. A
+company whose board could not be asked keeps the entry it had. What stands under
+`manual:` is not listed a second time.
 """
 
 from __future__ import annotations
@@ -25,8 +37,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fetch_posting import out_allowed  # noqa: E402
+from fetch_posting import ROOT, out_allowed  # noqa: E402
 
 TIMEOUT = 8
 WORKERS = 8
@@ -47,7 +61,7 @@ DROPPABLE = (
 
 
 # (ats, token) pairs confirmed to belong to a different company. Loaded from
-# sources/known_bad.txt so a re-run never reintroduces a rejected match.
+# the user's own sources/known_bad.txt, if there is one, so a re-run never reintroduces a rejected match.
 DENY: set[tuple[str, str]] = set()
 
 
@@ -60,6 +74,12 @@ class Result:
     sample: str = ""
     confidence: str = "high"
     tried: list[str] = field(default_factory=list)
+    failed: set[tuple[str, str]] = field(default_factory=set)   # asked, but no answer
+    kept: bool = False         # the entry of an earlier run
+
+
+class NoAnswer(Exception):
+    """A board could not be asked, which does not mean that there is none."""
 
 
 def load_denylist(path: str) -> set[tuple[str, str]]:
@@ -180,7 +200,8 @@ def count_jobs(ats: str, payload: bytes) -> int | None:
 
 
 def probe(ats: str, token: str, retries: int = 3) -> int | None:
-    """Probe one board. Retries transient failures.
+    """Probe one board: its job count, or None when there is no such board.
+    Retries transient failures, and raises NoAnswer when they last.
 
     Without this, a bulk run silently mis-reports: one employer resolved to its
     board when probed alone but came back "unresolved" during a
@@ -203,11 +224,11 @@ def probe(ats: str, token: str, retries: int = 3) -> int | None:
             if e.code in (404, 410):
                 return None
             if attempt == retries - 1:
-                return None
+                raise NoAnswer(url) from e
             time.sleep(delay * (3 if e.code == 429 else 1))
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
             if attempt == retries - 1:
-                return None
+                raise NoAnswer(url) from e
             time.sleep(delay)
         delay *= 2
     return None
@@ -227,7 +248,11 @@ def resolve(entry: str) -> Result:
         for ats in ENDPOINTS:
             if (ats, token) in DENY:
                 continue
-            n = probe(ats, token)
+            try:
+                n = probe(ats, token)
+            except NoAnswer:
+                res.failed.add((ats, token))
+                continue
             # A board with zero jobs is usually a wrong-but-existing token or a
             # company not currently hiring; accept it only if nothing better turns up.
             if n is not None and n > 0:
@@ -243,16 +268,41 @@ def resolve(entry: str) -> Result:
     return res
 
 
+def keep_known(results: list[Result], prev: str) -> list[Result]:
+    """Put the entry from `prev`, the file as it was, in place of each result
+    that a failed request may have made wrong."""
+    old = (yaml.load(prev, Loader=yaml.BaseLoader) or {}).get("companies") or []
+    known = {c["name"]: c for c in old if c.get("ats") in ENDPOINTS and c.get("token")}
+    out = []
+    for r in results:
+        c = known.get(r.name)
+        pair = (c["ats"], c["token"]) if c else None
+        # A board found is right, unless the known one is among those not reached.
+        if c and pair not in DENY and (pair in r.failed or (r.failed and not r.token)):
+            r = Result(r.name, *pair, c.get("jobs_at_scan", 0), c.get("sample", ""),
+                       c.get("confidence", "high"), r.tried, r.failed, kept=True)
+        out.append(r)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("seedfile", help="one company name per line; # comments ok")
+    ap.add_argument("seedfile", help="your own list: one company per line, "
+                    "optionally \"Name | example.com\"; # comments ok")
     ap.add_argument("-o", "--out", default="sources/companies.yaml")
-    ap.add_argument("--denylist", default="sources/known_bad.txt")
+    ap.add_argument("--denylist", default="sources/known_bad.txt",
+                    help="your own list of wrong matches, optional: one \"ats token\" per line")
     args = ap.parse_args()
     # The command runs without asking (.claude/settings.json), so it must not be
-    # able to write over code or settings.
-    if not out_allowed(args.out, ("sources", "data")):
-        raise SystemExit(f"--out must be a file under sources/ or data/, not {args.out}")
+    # able to write over code, settings or the saved API keys, or to copy a file
+    # from outside the project into its result.
+    out = os.path.realpath(args.out)
+    if (out != os.path.realpath(os.path.join(ROOT, "sources", "companies.yaml"))
+            and not (out.endswith(".yaml") and out_allowed(out, ("data",)))):
+        raise SystemExit("--out must be sources/companies.yaml or a .yaml file under data/, "
+                         f"not {args.out}")
+    if not out_allowed(args.seedfile, ("sources", "data")):
+        raise SystemExit(f"seedfile must be a file under sources/ or data/, not {args.seedfile}")
 
     global DENY
     DENY = load_denylist(args.denylist)
@@ -270,8 +320,27 @@ def main() -> int:
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         results = list(pool.map(resolve, names))
 
-    found = [r for r in results if r.token]
-    missing = [r for r in results if not r.token]
+    if results and all(r.failed and not r.token for r in results):
+        print(f"No company could be checked, so {args.out} was not changed. "
+              "Is the network up?", file=sys.stderr)
+        return 1
+    try:
+        prev = Path(args.out).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        prev = ""
+    try:
+        manual = (yaml.load(prev, Loader=yaml.BaseLoader) or {}).get("manual") or []
+        by_hand = {(c.get("ats"), c.get("token")) for c in manual}
+        named = {c.get("name") for c in manual}
+        if any(r.failed for r in results):
+            results = keep_known(results, prev)
+    except (yaml.YAMLError, AttributeError, KeyError, TypeError):
+        print(f"The entries to keep could not be read from {args.out}, so it was not changed.",
+              file=sys.stderr)
+        return 1
+
+    found = [r for r in results if r.token and (r.ats, r.token) not in by_hand]
+    missing = [r for r in results if not r.token and r.name not in named]
     found.sort(key=lambda r: r.name.lower())
 
     # Second pass: one sample posting per board. Makes a wrong token visible on
@@ -279,11 +348,12 @@ def main() -> int:
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         samples = pool.map(lambda r: fetch_sample(r.ats, r.token), found)
     for r, s in zip(found, samples):
-        r.sample = s
+        r.sample = s or r.sample
 
     lines = [
         "# Company -> ATS board token map. GENERATED by scripts/resolve_ats.py.",
-        "# Every token below returned a live board with >=1 open posting at generation time.",
+        "# Every token below returned a live board with >=1 open posting at generation time,",
+        "# except where a comment says that it could not be checked.",
         "# Re-run monthly. Hand-edits survive only until the next regeneration --",
         "# add durable entries to the `manual:` block at the bottom instead.",
         "",
@@ -291,6 +361,8 @@ def main() -> int:
         "companies:",
     ]
     for r in found:
+        if r.kept:
+            lines.append("  # Could not be checked: kept from an earlier run.")
         lines.append(f"  - name: {json.dumps(r.name)}")
         lines.append(f"    ats: {r.ats}")
         lines.append(f"    token: {r.token}")
@@ -312,18 +384,14 @@ def main() -> int:
     # destroyed it twice -- taking with it every Workday/SuccessFactors employer,
     # which are exactly the ones this resolver cannot find and which took manual work to verify.
     manual_block = ""
-    try:
-        prev = Path(args.out).read_text(encoding="utf-8")
-        # Anchor to a line that STARTS with "manual:". Searching for the bare
-        # substring matched the words "manual:` block" inside the header comment
-        # and spliced the whole file onto itself.
-        m = re.search(r"^manual:", prev, re.M)
-        if m:
-            tail = prev[m.start():].rstrip()
-            if tail and tail != "manual: []":
-                manual_block = tail
-    except FileNotFoundError:
-        pass
+    # Anchor to a line that STARTS with "manual:". Searching for the bare
+    # substring matched the words "manual:` block" inside the header comment
+    # and spliced the whole file onto itself.
+    m = re.search(r"^manual:", prev, re.M)
+    if m:
+        tail = prev[m.start():].rstrip()
+        if tail and tail != "manual: []":
+            manual_block = tail
 
     lines += ["", manual_block or "manual: []", ""]
 
@@ -333,6 +401,11 @@ def main() -> int:
         f"resolved {len(found)}/{len(names)}  ->  {args.out}",
         file=sys.stderr,
     )
+    for said, names in (
+            ("kept as they were", [r.name for r in found if r.kept]),
+            ("left unresolved", [r.name for r in missing if r.failed])):
+        if names:
+            print(f"could not be checked, {said}: {', '.join(names)}", file=sys.stderr)
     for r in found:
         print(f"  {r.name:<32} {r.ats:<11} {r.token:<28} {r.job_count:>4} jobs")
     return 0

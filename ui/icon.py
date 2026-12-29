@@ -32,7 +32,7 @@ import sys
 import zlib
 from pathlib import Path
 
-TOP = (0x2C, 0x24, 0x1C)      # the page's background (style.css), a little lighter at the top
+TOP = (0x2C, 0x24, 0x1C)      # the page's background (tokens.css), a little lighter at the top
 BOTTOM = (0x17, 0x12, 0x0D)
 GOLD = (0xF2, 0xC1, 0x4E)     # the page's accent
 
@@ -70,7 +70,8 @@ def stamp(page: str) -> str:
     """The page with ?v=<fingerprint> on each icon it names and on its manifest,
     whose icons change with them."""
     for name in (*FILES, "manifest.webmanifest"):
-        page = page.replace(f'href="{name}"', f'href="{name}?v={fingerprint()}"')
+        for href in (name, "/" + name):
+            page = page.replace(f'href="{href}"', f'href="{href}?v={fingerprint()}"')
     return page
 
 

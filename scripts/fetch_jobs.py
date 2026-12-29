@@ -72,6 +72,9 @@ PLACES = os.path.join(ROOT, "presets/metros.yaml")
 # A posting open in several places lists them between these. Each place is
 # judged on its own, so "London, UK; San Francisco, CA" is a San Francisco job.
 PLACE_SEPARATOR = re.compile(r"\s*[|;\n]\s*")
+# These separate places only where the whole reads as foreign and one part names its
+# US state: "San Francisco, CA / London, UK", not "Worcester / Birmingham, UK".
+LOOSE_SEPARATOR = re.compile(r"\s+(?:/|or)\s+")
 
 # Words that put a place in the US: "Remote (US or Canada)", "New England".
 US_RE = re.compile(r"(?<![a-z])(us|usa|u\.s\.(a\.)?|united states|new england)(?![a-z])",
@@ -86,6 +89,40 @@ SHARED_CODES = {"CA", "DE", "IN", "IL", "NH"}
 
 # What can sit between a city and its state: "Concord, Middlesex County, MA".
 COUNTY_RE = re.compile(r"\b(county|parish|borough)$", re.I)
+
+# Counties named like a metro's city that lie elsewhere: Bellville, in Austin
+# County, is near Houston. Most such counties do hold their city (Los Angeles,
+# Dallas), so only these are left out.
+COUNTY_AFTER = re.compile(r"\s+county\b", re.I)
+COUNTIES_ELSEWHERE = {
+    ("austin", "TX"), ("houston", "TX"), ("decatur", "GA"), ("fairfield", "OH"),
+    ("franklin", "IN"), ("franklin", "TN"), ("hamilton", "IN"), ("mason", "KY"),
+    ("shawnee", "KS"), ("frederick", "VA"),
+}
+
+PART_SEPARATOR = re.compile(r"\s*[,\-\u2013\u2014]\s*")
+# "Portland ME", "Portland ME 04101 (hybrid)": a code with no comma counts only
+# where the part ends, so "Boston OR Remote" names no state.
+CODE_AFTER = re.compile(r"\s+(" + "|".join(STATES) + r")(?:\s+\d{5})?\s*(?:$|[(/)])")
+# A part that names no town: "Hybrid - New York", "US, GA, Columbus".
+NOT_A_TOWN = re.compile(
+    REMOTE_RE.pattern + "|" + US_RE.pattern + r"|\d|\b(hybrid|on-?site|in-?person|site|office|"
+    r"hq|headquarters|virtual|flexible|field|multiple|various|locations?|region|area|"
+    r"corporate|store|full|part|time|"
+    r"america|americas|amer|east coast|northeast)\b", re.I)
+# New York is a city and a state. Beside one of these towns it is the state. Any
+# other name before it ("Hudson Yards", "SF", "Contract") leaves it the city:
+# a job kept by mistake costs a look, one dropped by mistake is never seen.
+UPSTATE = {
+    "albany", "amherst", "amsterdam", "auburn", "batavia", "binghamton", "buffalo", "canandaigua",
+    "carmel", "cheektowaga", "cohoes", "corning", "cortland", "dunkirk", "elmira", "endicott",
+    "fort drum", "geneva", "glens falls", "hornell", "ithaca", "jamestown", "johnson city",
+    "kingston", "lackawanna", "latham", "lockport", "malta", "massena", "niagara falls",
+    "ogdensburg", "olean", "oneida", "oneonta", "oswego", "painted post", "plattsburgh", "potsdam",
+    "poughkeepsie", "rensselaer", "rochester", "saranac lake", "saratoga springs",
+    "schenectady", "syracuse", "tonawanda", "troy", "utica", "watertown", "watervliet", "webster",
+    "west point",
+}
 
 
 def load_places(path: str = PLACES) -> dict:
@@ -118,16 +155,45 @@ def names_us(place: str) -> bool:
 
 def own_state(place: str, end: int) -> str | None:
     """The state written right after the city that ends at `end`, past any
-    county: "Carson City, NV", "Concord, Middlesex County, MA",
-    "Dublin-Ohio-United States of America". None when nothing says."""
-    for part in re.split(r"\s*[,\-–—]\s*", place[end:])[1:]:
+    county: "Carson City, NV", "Concord, Middlesex County, MA", "Portland ME",
+    "Portland, Maine 04101", "Dublin-Ohio-United States of America". None when
+    nothing says."""
+    parts = PART_SEPARATOR.split(place[end:])
+    if code := CODE_AFTER.match(parts[0]):
+        return code.group(1)
+    for part in parts[1:]:
         if COUNTY_RE.search(part):
             continue
         words = part.split()
         if words and words[0] in STATES:
             return words[0]
-        return scan_config.STATE_CODES.get(part.lower())
+        name = STATE_NAME_RE.match(part.lower())
+        if not name:
+            return None
+        # "Boston, New York (Hybrid)" may list two cities.
+        end = r"\s*(?:$|\d)" if name[1] in ("new york", "washington") else r"\s*(?:$|[\d(/])"
+        return scan_config.STATE_CODES[name[1]] if re.match(end, part[name.end():]) else None
     return None
+
+
+def state_before(place: str, start: int, city: str) -> str | None:
+    """The state written right before the `city` that starts at `start`: "US, GA,
+    Columbus", "ME - Portland". Not one that ends another place ("Albany, NY,
+    Chicago"). A name spelled out counts only behind the country, as "Texas,
+    Chicago" is a list, and so does a code that also stands for a city ("NY,
+    Boston"). The name of such a city never counts, except before a town of
+    New York State."""
+    *_, ahead, part, gap = ["", "", *PART_SEPARATOR.split(place[:start])]
+    if gap or (ahead and not NOT_A_TOWN.search(ahead)):
+        return None
+    if part in STATES:
+        listed = part in ("NY", "DC", "LA") and not US_RE.fullmatch(ahead)
+        return None if listed and not (part == "NY" and city in UPSTATE) else part
+    if not US_RE.search(ahead):
+        return None
+    if part.lower() in ("new york", "washington"):
+        return "NY" if part.lower() == "new york" and city in UPSTATE else None
+    return scan_config.STATE_CODES.get(part.lower())
 
 
 class LocationResolver:
@@ -140,9 +206,10 @@ class LocationResolver:
     Each place a posting lists is judged on its own. Non-US places go first,
     because "Cambridge" and "Boston" both exist in England. A city in what is
     left counts only if nothing contradicts it: a name that needs a state must
-    have one its metro covers, a state written after any city must be one its
-    metro covers ("Lexington, KY" is not the one near Boston), and a city
-    inside a longer known name does not count ("Mesa" in "Costa Mesa").
+    have one its metro covers, a state written beside any city must be one its
+    metro covers ("Lexington, KY" is not the one near Boston), a city inside a
+    longer known name does not count ("Mesa" in "Costa Mesa"), and neither does
+    a state's name beside its town ("Buffalo, New York").
 
     `only_metros` narrows the allowlist for one run (--metros). `mode` is
     remote.mode: `include` keeps remote postings beside metro ones, `exclude`
@@ -170,10 +237,11 @@ class LocationResolver:
                     self.where.setdefault(c.lower(), []).append(key)
         # Every name the library knows, too, so "Costa Mesa" reads as itself in
         # a profile whose metros list only "mesa".
-        known = set(self.where)
-        for m in (lib.get("metros") or {}).values():
-            known.update(c.lower() for c in (m.get("cities") or []) + (m.get("regions") or []))
-        self.names = any_of(known) if self.where else None
+        self.known: dict[str, set[str]] = {}        # every name -> its metros' states
+        for m in [*self.metros.values(), *(lib.get("metros") or {}).values()]:
+            for c in (m.get("cities") or []) + (m.get("regions") or []):
+                self.known.setdefault(c.lower(), set()).update(m.get("states") or [])
+        self.names = any_of(self.known) if self.where else None
 
     def foreign(self, place: str) -> bool:
         """Does this one place name a non-US marker, with nothing to say it is
@@ -182,10 +250,46 @@ class LocationResolver:
             return False
         return not names_us(place)
 
+    def split_loose(self, whole: str) -> list[str]:
+        parts = LOOSE_SEPARATOR.split(whole)
+        if self.foreign(whole) and any(stated_states(p) and not self.foreign(p) for p in parts):
+            return parts
+        return [whole]
+
+    def is_the_state(self, place: str, start: int, end: int) -> bool:
+        """Is the "New York" at start:end the state here? It is in "Buffalo, New
+        York" and "US, New York, Buffalo", not in "Buffalo, New York, Boston" or
+        "London, Amsterdam, New York", lists of cities."""
+        if place[start:end].lower() != "new york":
+            return False
+        *_, town, gap = ["", *PART_SEPARATOR.split(place[:start])]
+        rest, *after = PART_SEPARATOR.split(place[end:])
+        if gap or (self.non_us and self.non_us.search(place[:start])):
+            return False
+        if US_RE.fullmatch(town):         # the state first
+            return not rest and bool(after) and after[0].strip().lower() in UPSTATE
+        if town.split("(")[-1].strip().lower() not in UPSTATE:
+            return False
+        if rest.strip(" )") and not re.match(r"\s*\(", rest) and not NOT_A_TOWN.search(rest):
+            return False                  # "New York Metro"
+        # A town behind it makes a list, unless that has a state of its own.
+        return (not after or not after[0] or bool(NOT_A_TOWN.search(after[0]))
+                or bool(after[1:] and stated_states(after[1])))
+
+    def begins_a_list(self, place: str, own: str, start: int, end: int) -> bool:
+        """Is `own`, the state behind the "New York" at start:end, a second place?
+        It is in "New York, California (Hybrid)", not in "1100 New York Ave,
+        Washington", "Buffalo, New York, Pennsylvania" or with a code ("New York, CA")."""
+        ahead = PART_SEPARATOR.split(place[:start])
+        return (own not in STATE_RE.findall(place)
+                and not PART_SEPARATOR.split(place[end:])[0].strip()
+                and not any((part or "").strip().lower() in UPSTATE for part in ahead))
+
     def resolve(self, raw: str) -> tuple[str | None, bool, int] | None:
         if not raw:
             return None
-        places = [p for p in PLACE_SEPARATOR.split(raw) if p.strip()]
+        places = [p for whole in PLACE_SEPARATOR.split(raw) if whole.strip()
+                  for p in self.split_loose(whole)]
         us = [p for p in places if not self.foreign(p)]
         if not us:
             return None
@@ -204,13 +308,24 @@ class LocationResolver:
             stated = stated_states(place)
             for m in self.names.finditer(place) if self.names else ():
                 city = m.group(1).lower()
+                own = own_state(place, m.end())
+                if own and city == "new york" and self.begins_a_list(place, own, *m.span(1)):
+                    own = None
+                if not own and self.is_the_state(place, *m.span(1)):
+                    continue
+                # "Georgia, New York" lists two states.
+                if not own and city not in scan_config.STATE_CODES:
+                    own = state_before(place, m.start(), city)
+                county = COUNTY_AFTER.match(place, m.end())
                 for metro in self.where.get(city, ()):
                     allowed = set(self.metros[metro].get("states") or [])
                     if city in self.ambiguous and not stated & allowed:
                         continue      # cannot disambiguate -> ignore this match
-                    own = own_state(place, m.end())
                     if own and own not in allowed:
                         continue      # its own state is outside this metro
+                    if county and ({(city, s) for s in ([own] if own else allowed)}
+                                   <= COUNTIES_ELSEWHERE):
+                        continue
                     pen = int(self.metros[metro].get("penalty", 0))
                     if best is None or pen > best[1]:
                         best = (metro, pen)
@@ -237,12 +352,20 @@ MONEY_RE = re.compile(
 HOURLY_AFTER = re.compile(
     r"[\s(]*(?:USD\s*)?(?:(?:/|per\b|an?\b)\s*(?:hour|hr|h)\b|hourly\b)", re.I)
 HOURLY_BEFORE = re.compile(r"\bhourly\b[^.$\n]{0,40}$", re.I)
+# Not the "Budget Analyst" whose pay it is, nor a "salary budget".
+_BUDGET = (r"(?<!salary\s)(?<!pay\s)(?<!compensation\s)(?<!director\sof\s)(?<!hiring\s)"
+           r"(?<!within\s)(?<!within\sour\s)(?<!management\sand\s)budgets?\b"
+           r"(?!\s+for\s+(?:this|the)\s+(?:role|position|job|hire)\b)"
+           r"(?![\s/]+(?:(?:[\w/]+,?|&)\s+){0,3}?(?:analyst|manager|officer|director|specialist|"
+           r"coordinator|administrator|supervisor|accountant|examiner|technician|assistant|"
+           r"lead|associate|consultant|clerk|planner)\b)")
 # Money that is not the pay: a "$20,000 sign-on bonus" read as a salary dropped
 # good jobs. Also a rate by the day, week or month, which nothing here converts.
 _EXTRA = (r"(?:bonus(?:es)?|sign(?:ing)?[\s-]?on|signing|relocation|stipend|allowance|"
           r"reimbursement|differential|premium|overtime|on[\s-]call|additional|extra|"
           r"commissions?|incentives?|equity|rsus?|stock|retention|referral|tuition|"
-          r"insurance|401\s?\(?k\)?|match(?:ing)?)")
+          r"insurance|401\s?\(?k\)?|match(?:ing)?|loan\s+(?:repayment|forgiveness)|"
+          r"adoption|fertility|assistance(?!\s+program)|" + _BUDGET + r")")
 # On the same line only, and not "Bonus: 10%" or "bonus eligible" after a salary.
 EXTRA_AFTER = re.compile(
     _UNIT + r"(?:[^\S\n]+(?!(?:plus|and|or|with|base|salary|annual(?:ly)?\s+salary|depending)\b)"
@@ -265,9 +388,10 @@ SALARY_CTX = re.compile(
 PAY_WORD = re.compile(
     SALARY_CTX.pattern + r"|\b(?:pay|pays|paying|wages?|hourly|rate|earn(?:s|ings)?|"
     r"paid(?!\s+(?:time|holidays?|vacations?|leave|parental|sick|family|training)))\b", re.I)
-# Money that is a cost paid back, a legal minimum or a price, in the figure's sentence.
+# Money that is a cost paid back, a legal minimum, a price or a budget, in the figure's sentence.
 NOT_PAY_BEFORE = re.compile(
-    r"\b(?:minimum\s+wage(?:\s+rate)?|reimburs\w*|bill(?:ed|ing)(?:\s+rate)?|charge[sd]?)\b", re.I)
+    r"\b(?:" + _BUDGET + r"|minimum\s+wage(?:\s+rate)?|reimburs\w*|bill(?:ed|ing)(?:\s+rate)?|"
+    r"charge[sd]?)\b", re.I)
 NOT_PAY_AFTER = re.compile(
     _UNIT + r"\s+(?:(?:is|are|will\s+be)\s+reimbursed|(?:for|towards?)\s+(?:\w+\s+){0,2}?"
     r"(?:child\s?care|day\s?care|parking|mileage|travel|tutoring|lessons|classes|courses))\b",
@@ -378,12 +502,11 @@ def too_old(posted_at: str | None, cutoff) -> bool:
 
 # The single biggest reason a surfaced role gets skipped. On the first digest
 # this was tuned against, 10 of 16 skips were "the first qualification demands
-# N years I don't have" -- minimums of 3, 4, 4, 5, 5, 5, 6, 8 and 10 against
-# about two years of experience. Stage 1 never read the requirements section,
-# so each of those roles cost the user a read.
+# more years than I have". Stage 1 never read the requirements section, so each
+# of those roles cost the user a read.
 YOE_PATTERNS = [
     # "5+ years of experience", "3-5 years' relevant experience"
-    re.compile(r"(?<![\d.,])(\d{1,2})\s*\+?\s*(?:to|-|\u2013)?\s*\d{0,2}\s*years?['\u2019]?\s+"
+    re.compile(r"(?<![\d.,])(\d{1,2})(?!\d)\s*\+?\s*(?:to|-|\u2013)?\s*\d{0,2}\s*years?['\u2019]?\s+"
                r"(?:of\s+)?(?:\w+[\s,]+){0,3}?experience", re.I),
     # "8+ years of mechanical commissioning" -- the requirement is often stated
     # against a discipline, not the word "experience". This is the form that
@@ -394,6 +517,14 @@ YOE_PATTERNS = [
     re.compile(r"(?<![\d.,])(\d{1,2})\s*\+?\s*years?\s+(?:of\s+)?(?:relevant|professional|"
                r"industry|related|progressive)\b", re.I),
 ]
+# "5+ yrs.", "8 or more yrs". Not the full stop of "Must be 18 yrs. Experience ...".
+YRS = re.compile(r"((?:\d\)?\s*\+?|\bor\s+more)\s*)yrs?\b(?:\.(?!\s+(?-i:[A-Z])))?", re.I)
+# "Eight (8) years" and "8 or more years", which the patterns read as "8 years"
+# and "8+ years".
+NUMBER_TWICE = re.compile(
+    r"\b(?:(?:twenty[\s-]?)?(?:one|two|three|four|five|six|seven|eight|nine)|ten|eleven|twelve|"
+    r"(?:thir|four|fif|six|seven|eigh|nine)teen|twenty)\s*\(\s*(\d{1,2})\s*\)", re.I)
+OR_MORE = re.compile(r"(?<![\d.,])(\d{1,2})\s+or\s+more\s+(?=years?\b)", re.I)
 # "3-5+ years" asks for 3, so a range is read as its lower end.
 YEARS_RANGE = re.compile(r"(?<![\d.,])(\d{1,2})\s*\+?\s*(?:-|\u2013|\u2014|\bto\b)\s*\d{1,2}"
                          r"(?=\s*\+?\s*years?\b)", re.I)
@@ -405,11 +536,27 @@ AGE = re.compile(r"\bmust\s+be\s+(?:at\s+least\s+|over\s+|a\s+minimum\s+of\s+)?\
 # A company's own history: "Acme has 20 years of experience", "backed by 20
 # years of experience", "With 20 years of experience, we ...". Not "the ideal
 # candidate has 8 years" or a bullet "Have 8 years", which are requirements.
+_YEARS_LEAD = (r"\s+(?:(?:a|an|the|our|over|more\s+than|nearly|almost|some|about|combined|"
+               r"collective|total|of)\s+)*$")
 HISTORY_BEFORE = re.compile(
-    r"(?:\w\s+(?:has|have|had|brings?|boasts?|offers?)|\b(?:we\u2019ve|we've)|"
-    r"\b(?:backed\s+by|built\s+on|drawing\s+on|founded\s+on|combined|collective))\s+"
-    r"(?:(?:a|an|the|our|over|more\s+than|nearly|almost|some|about|combined|collective|total|of)"
-    r"\s+)*$", re.I)
+    r"(?:\w\s+(?:has|have|had|brings?|boasts?|offers?|combines)|\b(?:we\u2019ve|we've)|"
+    r"\b(?:backed\s+by|built\s+on|drawing\s+on|founded\s+on|combined|collective))"
+    + _YEARS_LEAD, re.I)
+# "Acme is a leader with 20 years", "we are a team with". Not "Leader with 10
+# years" or "seeking a leader with", nor where the sentence goes on "required",
+# nor "join our team with 5 years", which is asked of the one who joins.
+HISTORY_FIRM = re.compile(
+    r"(?:(?:\b(?:is|are)|^\W*as|\bwe['\u2019]re|,)\s+(?:a|an|the|our)|"
+    r"\bjoin\s+an?(?!.*\b(?:leader|team)\s+with))\s+"
+    r"(?:[\w'\u2019-]+\s+){0,4}?(leader|firm|company|team|provider)\s+with" + _YEARS_LEAD, re.I)
+# A leader, team or provider in such a sentence is the one to be hired.
+HIRING = re.compile(
+    r"\b(?:looking|seeking|seeks|searching|hiring|needs|role|position|director|vp|president|"
+    r"controller|supervisor|coordinator|specialist|officer|accountant|technician|architect|"
+    r"lead|head|chief|principal|c[efot]o|our\s+next|experience|background|track\s+record|"
+    r"served|worked|employed|licensed|"
+    r"(?:join|serve|work|act)\b[^,]*\bas)\b", re.I)
+DEMAND_AFTER = re.compile(r"[^.;\n]*\b(?:required|preferred|needed|a\s+must)\b", re.I)
 # "Bachelor's degree and have 10+ years": a list of demands, unless "we" is in it.
 DEMAND_BEFORE = re.compile(r"\b(?:and|or|to)\s+(?:have|bring|offer)\s+(?:\w+\s+)*$", re.I)
 APPLICANT = re.compile(r"\b(?:you|candidates?|applicants?|who|someone|person|individuals?|"
@@ -444,8 +591,13 @@ def _company_history(text: str, start: int, end: int) -> bool:
     demand = (APPLICANT.search(before)
               or re.match(r"\s*\+?\s*years?\s+of\s+education\b", after, re.I)
               or (DEMAND_BEFORE.search(before) and not re.search(r"\bwe\b", before, re.I)))
+    firm = HISTORY_FIRM.search(before)
+    if firm and firm.group(1).lower() not in ("firm", "company") and (
+            HIRING.search(before) or re.match(r"[^.;\n]*,\s*you\b", after, re.I)):
+        firm = None
     return bool((HISTORY_AFTER.match(after) and not DEMANDED.search(before))
                 or (HISTORY_BEFORE.search(before) and not demand)
+                or (firm and not demand and not DEMAND_AFTER.match(after))
                 or (HISTORY_WITH.search(before) and HISTORY_WITH_AFTER.match(after)))
 
 
@@ -455,13 +607,15 @@ def parse_years_required(text: str) -> tuple[int | None, int | None]:
     Deliberately lenient: postings often list a hard minimum and a softer
     "preferred" one, and the LOWEST is the number worth gating on. Reading the
     highest would drop roles whose real bar the user clears. Unknown is never a
-    drop -- Adzuna returns ~200-char snippets that rarely contain the
+    drop -- Adzuna returns ~540-char snippets that rarely contain the
     requirements at all. A legal age and a company's own history are no
     requirement.
     """
     if not text:
         return (None, None)
-    text = AGE.sub(" ", YEARS_RANGE.sub(r"\1", one_space(text)))
+    text = YRS.sub(r"\1years", one_space(text))
+    text = OR_MORE.sub(r"\1+ ", NUMBER_TWICE.sub(r"\1", text))
+    text = AGE.sub(" ", YEARS_RANGE.sub(r"\1", text))
     vals: list[int] = []
     for pat in YOE_PATTERNS:
         for m in pat.finditer(text):
@@ -469,17 +623,17 @@ def parse_years_required(text: str) -> tuple[int | None, int | None]:
                 n = int(m.group(1))
             except (TypeError, ValueError):
                 continue
-            # 0 is noise; >25 is company boilerplate ("40 years in business").
-            if 1 <= n <= 25 and not _company_history(text, *m.span(1)):
+            # >25 is company boilerplate ("40 years in business").
+            if n <= 25 and not _company_history(text, *m.span(1)):
                 vals.append(n)
     return (min(vals), max(vals)) if vals else (None, None)
 
 
 # A recruiter posting for an employer it does not name. blocklist_staffing
-# matches company names, and a specialist recruiter is not on it: on 2026-11-02
-# Climate People reached the digest as if it were the employer, with "We're
-# partnering with a well-funded direct air capture (DAC) and flow battery
-# startup". Flagged, not dropped -- the role behind it can be real and worth it.
+# matches company names, and a specialist recruiter is not on it: one like
+# "Harborline Talent" reaches the digest as if it were the employer, with "We're
+# partnering with a well-funded startup". Flagged, not dropped -- the role behind
+# it can be real and worth it.
 # Recruiters say so in their opening lines; an employer's own "we're working
 # with a utility" usually comes later, so only the opening is read.
 RECRUITER = re.compile(
@@ -626,11 +780,11 @@ class DomainGate:
     """Extra precision check for clusters that lean on the curated board list.
 
     A cluster can cast a wide title net on purpose -- "Manufacturing Engineer"
-    is a climate role when the board it came from belongs to a climate
-    company. An aggregator voids that assumption entirely: the 2026-08-19 Indeed
-    probe matched a chip maker's "Server Postsilicon Project Engineer" and a device
-    maker's "User Interaction Test Engineer" through exactly those patterns,
-    34 of 104 survivors in all.
+    is a solar role when the board it came from belongs to a solar company. An
+    aggregator voids that assumption entirely: the 2026-08-19 Indeed probe matched
+    a chip maker's "Server Postsilicon Project Engineer" and a device maker's
+    "User Interaction Test Engineer" through exactly those patterns, 34 of 104
+    survivors in all.
 
     Gating on the title alone would overcorrect -- a mining company's "Manufacturing
     Engineer" and a car maker's "Mechanical Engineer, Infrastructure" can both be
@@ -639,7 +793,7 @@ class DomainGate:
     and phase C has already enriched the thin ones by the time this runs.
 
     A single match is enough, deliberately. Requiring several was measured and
-    is worse: legitimate climate roles named their domain exactly once as often
+    is worse: legitimate roles named their domain exactly once as often
     as noise did, so a higher bar cost recall and bought no precision. The
     vocabulary in `aggregator_gate` carries the discrimination instead; the
     README, under the table of profile files, shows how to write one.
@@ -770,8 +924,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE TABLE IF NOT EXISTS boards (
   ats TEXT, token TEXT, company TEXT, last_run TEXT, last_ok TEXT,
-  consecutive_failures INT DEFAULT 0, last_count INT, list_hash TEXT,
-  consecutive_empty INT DEFAULT 0,
+  consecutive_failures INT DEFAULT 0, consecutive_empty INT DEFAULT 0,
   PRIMARY KEY (ats, token)
 );
 """
@@ -783,7 +936,9 @@ EMPTY_RUNS_BEFORE_WARNING = 3
 
 def title_key(company: str, title: str, metro: str | None) -> tuple:
     """What makes two postings the same job to a reader of the digest."""
-    return (company.lower(), re.sub(r"\W+", " ", title.lower()).strip(), metro)
+    # "C++ Engineer" and "C# Engineer" are two jobs.
+    title = title.lower().replace("+", " plus ").replace("#", " sharp ")
+    return (company.lower(), re.sub(r"\W+", " ", title).strip(), metro)
 
 
 def mark_old_copies(con: sqlite3.Connection) -> None:
@@ -827,7 +982,6 @@ class Stats:
     boards_ok: int = 0
     boards_failed: int = 0
     boards_empty: int = 0
-    boards_unchanged: int = 0
     raw: int = 0
     seen_before: int = 0
     cut_title: int = 0
@@ -863,6 +1017,8 @@ def load_companies(path: str) -> list[dict]:
 
 
 def board_key(c: dict) -> str:
+    if c["ats"] == "workday" and c.get("site"):      # one tenant can have several
+        return f"{c.get('tenant')}/{c['site']}"
     return c.get("token") or c.get("tenant") or c.get("base") or c["name"]
 
 
@@ -988,17 +1144,20 @@ def main() -> int:
 
     con = open_db(args.db)
     known: set[str] = set()
+    offered: dict[tuple, set[str]] = {}      # title_key -> sources that offered it
     # A preview looks at everything currently posted, seen before or not.
     if not (args.ignore_seen or preview):
         # Only what was offered. A job cut by the cap, pay, years or a cluster's
         # gate is judged again: the next scan may have room, or other clusters.
         known = {r[0] for r in con.execute(
             "SELECT uid FROM jobs WHERE status IS NOT 'filtered'")}
+        for ats, *key in con.execute(
+                "SELECT ats, company, title, metro FROM jobs "
+                "WHERE status = 'candidate' AND last_seen >= ?", (iso(cutoff),)):
+            offered.setdefault(title_key(*key), set()).add(ats)
     # The cities of Workday postings already looked up: their listing says only
     # "2 Locations", and one request for each is enough.
     places = dict(con.execute("SELECT uid, location_raw FROM jobs WHERE ats = 'workday'"))
-    board_hashes = {(r[0], r[1]): r[2]
-                    for r in con.execute("SELECT ats, token, list_hash FROM boards")}
 
     st = Stats()
     t0 = time.time()
@@ -1084,23 +1243,21 @@ def main() -> int:
         done = 0
         for fut in as_completed(futs):
             c = futs[fut]
-            jobs, ok, h = fut.result()
+            jobs, ok = fut.result()
             done += 1
             if done % 25 == 0:
                 log(f"  ...{done}/{len(companies)} boards", v=args.verbose)
             key = board_key(c)
             if not ok:
                 st.boards_failed += 1
-                board_rows.append((c["ats"], key, c["name"], now, None, 1, 0, None, 0))
+                board_rows.append((c["ats"], key, c["name"], now, None, 1, 0))
                 log(f"  ! unreadable: {c['name']} ({c['ats']})", v=args.verbose)
                 continue
             st.boards_ok += 1
             if not jobs:
                 st.boards_empty += 1
-            if h and board_hashes.get((c["ats"], key)) == h:
-                st.boards_unchanged += 1
             st.raw += len(jobs)
-            board_rows.append((c["ats"], key, c["name"], now, now, 0, len(jobs), h,
+            board_rows.append((c["ats"], key, c["name"], now, now, 0,
                                0 if jobs else 1))
 
             for j in jobs:
@@ -1149,7 +1306,7 @@ def main() -> int:
             f"[{time.time() - started:.1f}s]")
 
     log(f"phase A: {st.boards_ok} ok / {st.boards_failed} unreadable "
-        f"({st.boards_empty} empty, {st.boards_unchanged} unchanged) | "
+        f"({st.boards_empty} empty) | "
         f"{st.raw} raw -> {len(survivors)} survivors [{time.time()-t0:.1f}s]")
 
     # ---- supplementary sources -------------------------------------------
@@ -1167,9 +1324,8 @@ def main() -> int:
                 st.cut_staffing += 1
                 continue
             # blocklist_companies was only ever applied to the board list, so
-            # an aggregator could surface a blocked employer freely -- while
-            # that list held sixteen oil and gas majors, Adzuna was returning
-            # them. Applied to every source now.
+            # an aggregator could surface a blocked employer freely. Applied to
+            # every source now.
             if any(b in j.company.lower() for b in blocked):
                 st.cut_blocked += 1
                 continue
@@ -1194,8 +1350,7 @@ def main() -> int:
         return kept
 
     # Adzuna reaches employers whose ATS we cannot read (iCIMS, Oracle HCM,
-    # Taleo, Phenom, Avature) -- where most entry-to-mid energy project
-    # engineering actually lives.
+    # Taleo, Phenom, Avature), which many large employers use.
     #
     # The scraped boards reach the same unreadable-ATS half, and return the
     # whole posting rather than a snippet, so the experience gate -- the filter
@@ -1321,9 +1476,17 @@ def main() -> int:
     # Engineer" twice each in one run. They are genuinely separate reqs, but
     # they read as duplicates in a digest and cost scoring tokens twice, so
     # collapse them and record the count.
+    #
+    # A job an earlier scan offered from another source is a copy too. From the
+    # same source, a new id is a new opening.
     groups: dict[tuple, list[Job]] = {}
+    old_copies: set[str] = set()
     for j in candidates:
-        groups.setdefault(title_key(j.company, j.title, j.metro), []).append(j)
+        key = title_key(j.company, j.title, j.metro)
+        if key in offered and j.ats not in offered[key]:
+            old_copies.add(j.uid)
+        else:
+            groups.setdefault(key, []).append(j)
     st.duplicates = len(candidates) - len(groups)
     candidates = []
     copies: dict[str, set[str]] = {}      # uid kept -> uids of its copies
@@ -1340,14 +1503,14 @@ def main() -> int:
         candidates.append(best)
 
     # Trimming to the cap is a sampling problem, not a sort. Sorting by any
-    # single key lets one group monopolize: `-loc_penalty` reversed put the
-    # WORST metros first and returned only Boston and LA; fixing the sign
-    # flipped it to 100% Bay Area. Both throw away whole metros.
+    # single key lets one group monopolize: by `loc_penalty`, one way round
+    # returned only the metros wanted least, the other way only the first one.
+    # Both throw away whole metros.
     #
     # So allocate round-robin across metros in preference order, newest first
-    # within each. Bay Area still wins most slots because it has the most
-    # candidates and goes first each pass, but New York, Chicago, Seattle, LA
-    # and Boston are all represented instead of being cut wholesale.
+    # within each. The first metro still wins the most slots when it has the
+    # most candidates, but the others are represented instead of being cut
+    # wholesale.
     if len(candidates) > cap:
         buckets: dict[tuple[int, str], list[Job]] = {}
         for j in candidates:
@@ -1370,7 +1533,7 @@ def main() -> int:
 
     if not args.dry_run:
         cand_uids = {j.uid for j in candidates}
-        copy_uids = {uid for j in candidates for uid in copies[j.uid]}
+        copy_uids = old_copies.union(*(copies[j.uid] for j in candidates))
         rows = [(
             j.uid, j.ats, j.company, j.token, j.job_id, j.title, j.location_raw,
             j.metro, int(j.is_remote), j.loc_penalty, j.url, j.posted_at, now, now,
@@ -1387,16 +1550,16 @@ def main() -> int:
             "  THEN jobs.status ELSE excluded.status END", rows)
         con.executemany(
             "INSERT INTO boards (ats, token, company, last_run, last_ok, "
-            "consecutive_failures, last_count, list_hash, consecutive_empty) "
-            "VALUES (?,?,?,?,?,?,?,?,?) "
+            "consecutive_failures, consecutive_empty) "
+            "VALUES (?,?,?,?,?,?,?) "
             "ON CONFLICT(ats,token) DO UPDATE SET last_run=excluded.last_run, "
             "last_ok=COALESCE(excluded.last_ok, boards.last_ok), "
             "consecutive_failures=CASE WHEN excluded.last_ok IS NULL "
             "  THEN boards.consecutive_failures+1 ELSE 0 END, "
             "consecutive_empty=CASE WHEN excluded.last_ok IS NULL "
             "  THEN boards.consecutive_empty "
-            "  WHEN excluded.consecutive_empty = 1 THEN boards.consecutive_empty+1 ELSE 0 END, "
-            "last_count=excluded.last_count, list_hash=excluded.list_hash", board_rows)
+            "  WHEN excluded.consecutive_empty = 1 THEN boards.consecutive_empty+1 ELSE 0 END",
+            board_rows)
         # Committed below, once the list is on disk: a job counts as seen only
         # when it can be read.
 

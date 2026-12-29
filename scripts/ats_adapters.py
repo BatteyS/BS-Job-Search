@@ -1,6 +1,6 @@
 """ATS adapters: one board -> a list of normalized Job records.
 
-Six platforms, split into two reliability tiers. Know which you're relying on:
+Five platforms, split into two reliability tiers. Know which you're relying on:
 
   JSON APIs (stable, documented shapes)
     greenhouse, lever, ashby   -- free, unauthenticated, no per-company setup
@@ -220,20 +220,34 @@ def say(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+# A "<" before anything else, such as a digit, is a less-than sign.
+_TAG = re.compile(r"<[a-zA-Z/!?][^>]*>")
+_ESCAPED_MARKUP = re.compile(r"</[a-zA-Z]|<br\b", re.I)
+
+
+def _drop_tags(s: str) -> str:
+    s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", s, flags=re.S | re.I)
+    s = re.sub(r"<br\s*/?>|</p>|</li>|</div>|</tr>", "\n", s, flags=re.I)
+    return _TAG.sub(" ", s)
+
+
 def strip_html(s: str) -> str:
     """HTML -> plain text.
 
-    Unescaping MUST happen before tag stripping. Greenhouse returns its
+    Escaped tags MUST be unescaped before they are stripped. Greenhouse returns its
     `content` field HTML-escaped (`&lt;div&gt;`), so stripping first matched
     nothing and the later unescape handed back raw markup -- descriptions were
     reaching the scorer full of `<div class=...>` and inline CSS ("font",
     "style", "arial", "helvetica" ranked as top keywords for one role).
-    Unescape twice: some boards double-encode.
+    Three rounds: some boards double-encode, and the text has escapes of its own.
+    Once tags are gone, an escaped "<" is text ("&lt;five years"), unless what
+    comes out has closing tags or line breaks too.
     """
-    s = htmllib.unescape(htmllib.unescape(s or ""))
-    s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", s, flags=re.S | re.I)
-    s = re.sub(r"<br\s*/?>|</p>|</li>|</div>|</tr>", "\n", s, flags=re.I)
-    s = re.sub(r"<[^>]+>", " ", s)
+    s, markup = s or "", _TAG
+    for _ in range(3):
+        if markup.search(s):
+            s, markup = _drop_tags(s), _ESCAPED_MARKUP
+        s = htmllib.unescape(s)
     s = re.sub(r"[ \t]{2,}", " ", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
@@ -472,7 +486,7 @@ def _list_workday(c: dict) -> list[Job]:
             path = j.get("externalPath") or ""
             jid = (j.get("bulletFields") or [path])[0]
             where = j.get("locationsText") or ""
-            if _PLACE_COUNT.search(where):
+            if not where or _PLACE_COUNT.search(where):
                 where = join_places(where, workday_place(path))
             out.append(Job(
                 uid=mk_uid("workday", tenant, str(jid)), ats="workday",
@@ -523,17 +537,23 @@ def _list_successfactors(c: dict) -> list[Job]:
         # alignment does not work here: these sites emit two jobLocation spans
         # per row (mobile and desktop layouts), which silently gave every
         # posting of an employer the same city, wrong ones included.
+        # The search ends at the next job, so one without a location does not
+        # get that job's. Not at the next link: a job's own may appear twice.
         locs = [(m.start(), m.group("loc").strip()) for m in _SF_LOC.finditer(page)]
-        new = 0
+        ids = []
         for m in rows:
+            jid_m = re.search(r"/(\d{5,})/?$", m.group("href"))
+            ids.append(jid_m.group(1) if jid_m else m.group("href"))
+        new = 0
+        for i, (m, jid) in enumerate(zip(rows, ids)):
             href = m.group("href")
-            jid_m = re.search(r"/(\d{5,})/?$", href)
-            jid = jid_m.group(1) if jid_m else href
             if jid in seen:
                 continue
             seen.add(jid)
             new += 1
-            loc = next((t for pos, t in locs if pos > m.end() and t), "")
+            end = next((r.start() for r, other in zip(rows[i + 1:], ids[i + 1:])
+                        if other != jid), len(page))
+            loc = next((t for pos, t in locs if m.end() < pos < end and t), "")
             if not loc:
                 loc = htmllib.unescape(href.split("/")[2]).replace("-", " ")
             out.append(Job(
@@ -563,25 +583,18 @@ LISTERS = {
 }
 SUPPORTED = sorted(LISTERS)
 
-# Adapters whose listing already carries the description -- no detail fetch.
-_LISTING_HAS_DESCRIPTION = {"lever", "ashby"}
 
-
-def list_board(c: dict) -> tuple[list[Job], bool, str]:
-    """-> (jobs, ok, content_hash). ok=False means the board could not be read."""
+def list_board(c: dict) -> tuple[list[Job], bool]:
+    """-> (jobs, ok). ok=False means the board could not be read."""
     ats = c.get("ats")
     fn = LISTERS.get(ats)
     if fn is None:
-        return ([], False, "")
+        return ([], False)
     try:
-        jobs = fn(c)
+        # Read, and perhaps empty: a board that could not be read raises.
+        return (fn(c) or [], True)
     except Exception:
-        return ([], False, "")
-    if not jobs:
-        # Read, and empty. A board that could not be read raised above.
-        return ([], True, "")
-    sig = "|".join(sorted(f"{j.job_id}:{j.title}" for j in jobs))
-    return (jobs, True, hashlib.sha1(sig.encode()).hexdigest())
+        return ([], False)
 
 
 def fetch_detail(job: Job) -> None:

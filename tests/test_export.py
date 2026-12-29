@@ -58,16 +58,30 @@ def test_it_finds_a_phone_however_it_is_written(tmp_path, monkeypatch):
     assert len(check(tmp_path, "a.md", "Call 415-867" + "-5309.\n(415)867" + "-5309\n(+1 415) 867" + "-5309\n")) == 3
     copy_with_contact(tmp_path, monkeypatch,
                       f"---\n{HEADER}phone: (415) 867".encode() + b"-5309\n---\n")
-    (tmp_path / "README.md").write_text("4158675309\n+1 415/867/5309\n94158675309\n",
+    (tmp_path / "README.md").write_text("Call:\n4158675309\n+1 415/867/5309\n94158675309\n",
                                         encoding="utf-8")
     hits = x.scan(str(tmp_path), ["README.md"], x.personal_terms())
-    assert hits == ["README.md:1: your phone", "README.md:2: your phone"]
+    assert hits == ["README.md:2: your phone", "README.md:3: your phone"]
 
 
 def test_it_lets_the_placeholders_through(tmp_path):
     assert check(tmp_path, "contact.example.md",
                  "email: you@example.com\nphone: (555) 555-5555\n"
                  "git clone git@github.com:owner/repo.git\n") == []
+
+
+def test_an_accented_name_and_text_in_an_old_encoding_are_checked(tmp_path, monkeypatch):
+    (tmp_path / "examples").mkdir()
+    email = "pat.lee" + "@" + "gmail.com"
+    names = ["examples/latin.md", "examples/r\u00e9sum\u00e9.md"]
+    for name, encoding in zip(names, ("cp1252", "utf-8")):
+        (tmp_path / name).write_text(f"Caf\u00e9\n{email}\n", encoding=encoding)
+    (tmp_path / "examples/pic.png").write_bytes(b"\x89\0" + email.encode())    # binary
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(x, "ROOT", str(tmp_path))
+    files = sorted(x.git_files("--others"))
+    assert files == sorted([*names, "examples/pic.png"])
+    assert [h.split(": ")[0] for h in x.scan(str(tmp_path), files, [])] == [f"{n}:2" for n in names]
 
 
 def test_only_the_license_may_name_its_holder(tmp_path):
@@ -124,6 +138,45 @@ def test_an_employer_in_a_shared_file_stops_the_export(tmp_path, monkeypatch, ca
         assert x.main() == 1
         assert "README.md:1" in capsys.readouterr().err
     assert not dest.exists()
+
+
+@pytest.mark.parametrize("kept", ["linkedin.com/in/patleezb", "linkedin.com/in/patleezb/",
+                                  "www.linkedin.com/in/patleezb",
+                                  "https://www.linkedin.com/in/patleezb/",
+                                  "http://linkedin.com/in/patleezb"])
+@pytest.mark.parametrize("key", ["linkedin", "github", "website", "portfolio"])
+def test_a_link_is_found_however_the_contact_file_writes_it(tmp_path, monkeypatch, key, kept):
+    copy_with_contact(tmp_path, monkeypatch, f"---\n{HEADER}{key}: {kept}\n---\n".encode())
+    (tmp_path / "README.md").write_text("See linkedin.com/in/patleezb\n"
+                                        "or https://www.linkedin.com/in/patleezb/.\n",
+                                        encoding="utf-8")
+    hits = x.scan(str(tmp_path), ["README.md"], x.personal_terms())
+    assert hits == [f"README.md:1: your {key}", f"README.md:2: your {key}"]
+
+
+def test_a_surname_before_a_comma_is_found_alone(tmp_path, monkeypatch):
+    copy_with_contact(tmp_path, monkeypatch,
+                      f"---\nname: Maria (Mia) Santosrn, RN\n{EMAIL_LINE}---\n".encode())
+    (tmp_path / "README.md").write_text("Written by Santosrn\nand Mia\n", encoding="utf-8")
+    hits = x.scan(str(tmp_path), ["README.md"], x.personal_terms())
+    assert hits == ["README.md:1: a part of your name", "README.md:2: a part of your name"]
+
+
+@pytest.mark.parametrize("wrapped", ["I was at Zorblatt\nLabs.", "> at Zorblatt\n> Labs.",
+                                     "# at Zorblatt \n    # Labs", "  // Zorblatt\n  // Labs",
+                                     "/* Zorblatt\n * Labs */", "at Zorblatt\r\nLabs"])
+def test_an_employer_that_wraps_over_a_line_end_is_found(tmp_path, monkeypatch, wrapped):
+    copy_with_contact(tmp_path, monkeypatch, f"---\n{HEADER}---\n".encode())
+    (tmp_path / "content/master.md").write_text(
+        "# Experience\n\n## Zorblatt Labs | Analyst | Jan 2022 - Dec 2023\n- Did work\n",
+        encoding="utf-8")
+    (tmp_path / "README.md").write_bytes(f"First line.\n{wrapped}\n".encode())
+    hits = x.scan(str(tmp_path), ["README.md"], x.personal_terms())
+    assert hits == ["README.md:2: an experience entry in master.md"]
+    # Two paragraphs are not one name, and a long rule of signs is no trouble.
+    (tmp_path / "README.md").write_text("Zorblatt\n\nLabs\nZorblatt\n" + "#" * 5000 + "\n",
+                                        encoding="utf-8")
+    assert x.scan(str(tmp_path), ["README.md"], x.personal_terms()) == []
 
 
 def make_source(tmp_path) -> None:
@@ -213,7 +266,6 @@ HEADER = "name: Pat Lee\n" + EMAIL_LINE
 UNREADABLE = {
     "no closing line": f"---\n{HEADER}",
     "no dashes": HEADER,
-    "a byte-order mark": f"\ufeff---\n{HEADER}---\n",
     "a blank line first": f"\n---\n{HEADER}---\n",
     "empty": "",
     "no name": f"---\n{EMAIL_LINE}---\n",
@@ -227,6 +279,15 @@ def copy_with_contact(tmp_path, monkeypatch, data: bytes) -> None:
     (tmp_path / "README.md").write_text("Thanks, Pat Lee\n", encoding="utf-8")
     monkeypatch.setattr(x, "ROOT", str(tmp_path))
     monkeypatch.setattr(x, "git_files", lambda *a: ["README.md"])
+
+
+def test_a_contact_header_behind_a_byte_order_mark_is_read(tmp_path, monkeypatch, capsys):
+    """Notepad writes one. The values behind it are looked for like any others."""
+    copy_with_contact(tmp_path, monkeypatch, f"\ufeff---\n{HEADER}---\n".encode("utf-8"))
+    dest = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", ["export_template.py", str(dest)])
+    assert x.main() == 1
+    assert "your name" in capsys.readouterr().err and not dest.exists()
 
 
 @pytest.mark.parametrize("data", [*(t.encode("utf-8") for t in UNREADABLE.values()),

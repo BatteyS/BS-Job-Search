@@ -110,7 +110,7 @@ def agency_scope(filters: dict) -> tuple[list[str], str]:
 
 def annual_pay(remuneration: list) -> tuple[int | None, int | None]:
     """Federal pay is banded and always disclosed. Hourly rates are annualized
-    so the $80k floor in filters.yaml compares like with like."""
+    so the pay floor in filters.yaml compares like with like."""
     lo = hi = None
     for r in remuneration or []:
         try:

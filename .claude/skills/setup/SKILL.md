@@ -40,8 +40,8 @@ show what finished files look like.
   (CLAUDE.md). Write each as a draft with this line right after any front matter:
   `<!-- /setup draft: not yet reviewed -->`. Have the user read all of it, correct it with
   them, and remove the line only when they approve. Once setup is done, no skill edits
-  these files on its own; the cover-letter interview adds to story.md and master.md only
-  what the user approves.
+  these files on its own; the interviews in /cover-letter, /tailor-digest and
+  /interview-prep add to story.md and master.md only what the user approves.
 - **Save as you go.** In the interviews of Steps 3 and 4, write the draft after each role
   or heading, not only at the end, so stopping halfway keeps what the user said. Leave
   `<!-- /setup: still to ask -->` under each role or heading not yet covered. A later
@@ -135,8 +135,9 @@ max_pages: 2                                      <- only if they want two pages
 - One `## Employer | Title | Dates` entry per title held. A promotion is two entries, so
   it shows.
 - Dates as month and year. A missing month is a question for the user, not a guess.
-- Education entries take a `location:` line under the heading. Skills are bare bullets
-  with a bold label: `- [P1] **Tools:** ...`.
+- Education entries take a `location:` line under the heading. No other `name: value` line
+  is read, so a GPA or honors goes in a bullet. Skills are bare
+  bullets with a bold label: `- [P1] **Tools:** ...`.
 - Any other `# Section` works: Licenses & Certifications, Projects, Publications, Awards,
   Volunteer, Speaking.
 - Plain text throughout. Write "R&D", "40%", and "$1.2M" as they are; the builder escapes
@@ -362,7 +363,8 @@ and these sources scrape them. Before asking, explain that, and what limits the 
 - Each board runs at a fixed, polite pace, and stops for the rest of the run if it
   starts refusing requests.
 - There are no proxies.
-- LinkedIn fetches each posting's page, and is capped at 40 queries a run.
+- LinkedIn, Glassdoor and ZipRecruiter also fetch each posting's page, at most 25 a
+  query; LinkedIn is capped at 40 queries a run, the other two at 60.
 
 The README's section on scraped boards has the full account. Then ask about each board
 separately: one AskUserQuestion call with a question per board, "Leave it off" as the

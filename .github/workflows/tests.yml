@@ -1,7 +1,7 @@
 # The tests, on every push to any branch, so a branch is tested before it is
 # merged (tags are left out), and on every pull request opened on GitHub. TeX is
-# not installed here -- it would add minutes to every run -- so the two tests
-# that build a resume PDF are skipped; they run wherever pdflatex is.
+# not installed here -- it would add minutes to every run -- so the tests that
+# need LaTeX are skipped; they run wherever pdflatex is.
 #
 # The last step checks that no file meant to be shared carries personal data. In
 # a copy made from the template it looks only for email addresses and phone

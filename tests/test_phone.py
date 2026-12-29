@@ -6,10 +6,14 @@ each is a stand-in."""
 
 from __future__ import annotations
 
+import http.server
+import json
 import os
 import plistlib
 import struct
+import subprocess
 import sys
+import threading
 import zlib
 
 import pytest
@@ -69,7 +73,6 @@ def test_the_phones_page_may_post_and_no_other_site_may(remote):
 def test_a_setup_from_before_the_port_of_its_own_keeps_its_address(remote):
     """data/ui-remote.json written before phone access had a port of its own
     has none: its address is the root, until it is set up again."""
-    import json
     with open(core.REMOTE, "w", encoding="utf-8") as fh:
         json.dump({"host": HOST, "login": LOGIN, "port": 8765}, fh)
     old = core.remote_access()
@@ -221,12 +224,7 @@ def test_tailscale_status_names_this_mac_and_its_account():
 
 
 def test_enable_records_the_address_and_account_the_page_answers(monkeypatch, remote, capsys):
-    monkeypatch.setattr(phone.sys, "platform", "darwin")
-    monkeypatch.setattr(phone, "protected_folder", lambda root, home=None: None)
-    monkeypatch.setattr(phone, "install_agent", lambda: None)
-    monkeypatch.setattr(phone, "find_tailscale", lambda: "/fake/tailscale")
-    monkeypatch.setattr(phone, "tailscale_status", lambda cli=None: {
-        "found": True, "running": True, "host": HOST, "login": LOGIN})
+    _enable_ready(monkeypatch)
     monkeypatch.setattr(phone, "serving", lambda cli: {443: "http://127.0.0.1:5103"})
     served = []
     monkeypatch.setattr(phone, "serve", lambda cli, port=phone.PORT, https_port=phone.HTTPS_PORT:
@@ -297,7 +295,6 @@ def test_moving_from_the_root_says_what_to_do_on_the_phone_and_leaves_the_root(m
     """Set up before at the root: the record moves to the port, the phone is
     told to drop what it saved at the old address, and the root is only
     named, never turned off, since another app may have it by now."""
-    import json
     with open(core.REMOTE, "w", encoding="utf-8") as fh:
         json.dump({"host": HOST, "login": LOGIN, "port": 8765}, fh)
     core._remote.update(mtime=None, value=None)
@@ -313,8 +310,6 @@ def test_moving_from_the_root_says_what_to_do_on_the_phone_and_leaves_the_root(m
 
 
 def test_turning_phone_access_off_turns_off_its_own_port_and_never_the_root(monkeypatch, remote, capsys):
-    import json
-    import subprocess
     core.save_remote_access(HOST, LOGIN)
     monkeypatch.setattr(phone, "agent_loaded", lambda label=phone.LABEL: False)
     monkeypatch.setattr(phone, "remove_agent", lambda: None)
@@ -332,9 +327,7 @@ def test_turning_phone_access_off_turns_off_its_own_port_and_never_the_root(monk
 
 
 def test_without_tailscale_the_mac_still_starts_the_page_on_demand(monkeypatch, remote, capsys):
-    monkeypatch.setattr(phone.sys, "platform", "darwin")
-    monkeypatch.setattr(phone, "protected_folder", lambda root, home=None: None)
-    monkeypatch.setattr(phone, "install_agent", lambda: None)
+    _enable_ready(monkeypatch)
     monkeypatch.setattr(phone, "find_tailscale", lambda: None)
     assert phone.enable() == 2
     out = capsys.readouterr().out
@@ -358,6 +351,79 @@ def test_why_names_the_first_thing_that_stops_phone_access(remote):
     assert switched["code"] == "switched-off" and "Login Items" in switched["text"]
 
 
+def test_a_copy_moved_since_is_not_set_up(remote, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    old, new = tmp_path / "old-place", tmp_path / "new-place"
+    new.mkdir()
+    monkeypatch.setattr(core, "ROOT", str(new))
+    _enable_ready(monkeypatch)
+    plist = tmp_path / "agent.plist"
+    monkeypatch.setattr(phone, "plist_path", lambda label=phone.LABEL: str(plist))
+    monkeypatch.setattr(phone, "agent_loaded", lambda label=phone.LABEL: True)
+    monkeypatch.setattr(phone, "serving", lambda cli: {8443: "http://127.0.0.1:8765"})
+    core.save_remote_access(HOST, LOGIN)
+    plist.write_bytes(phone.agent_plist(str(old)))
+    for there in (False, True):                       # the old folder is gone, or still there
+        if there:
+            old.mkdir()
+        s = phone.status()
+        assert not s["ready"] and s["why"]["code"] == "moved-copy"
+        assert phone.check() == 1
+        out = capsys.readouterr().out
+        assert str(old) in out and "install.sh --phone" in out
+    for told in (phone.agent_plist(str(new)), b"", b"<plist><dict>"):   # unreadable: blames nothing
+        plist.write_bytes(told)
+        assert phone.status()["ready"] and phone.status()["why"] is None
+
+
+def test_a_port_tailscale_no_longer_sends_to_the_page_is_not_set_up(remote, monkeypatch, tmp_path,
+                                                                   capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(core, "ROOT", str(tmp_path / "job-search"))
+    _enable_ready(monkeypatch)
+    monkeypatch.setattr(phone, "agent_loaded", lambda label=phone.LABEL: True)
+    monkeypatch.setattr(phone, "plist_path", lambda label=phone.LABEL: str(tmp_path / "agent.plist"))
+    (tmp_path / "agent.plist").write_bytes(b"")
+    core.save_remote_access(HOST, LOGIN)
+    for roots, says in (({8443: "http://127.0.0.1:5103"}, "something else (http://127.0.0.1:5103)"),
+                        ({443: "http://127.0.0.1:8765"}, "no longer forwards")):
+        monkeypatch.setattr(phone, "serving", lambda cli, roots=roots: roots)
+        s = phone.status()
+        assert not s["ready"] and s["why"]["code"] == "not-forwarded"
+        assert phone.check() == 1
+        out = capsys.readouterr().out
+        assert says in out and f"https://{HOST}:8443/" in out and "install.sh --phone" in out
+    for roots in ({8443: "http://127.0.0.1:8765"}, None):          # None: it cannot say
+        monkeypatch.setattr(phone, "serving", lambda cli, roots=roots: roots)
+        assert phone.status()["ready"] and phone.status()["why"] is None
+        assert phone.check() == 0
+
+
+def test_the_page_is_asked_past_a_proxy(monkeypatch):
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"working": false}')
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.do_GET()
+
+        def log_message(self, *args):
+            pass
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")       # nothing answers there
+    with http.server.HTTPServer(("127.0.0.1", 0), Page) as page:
+        threading.Thread(target=page.serve_forever, daemon=True).start()
+        try:
+            assert phone._health(page.server_port, 5) == {"working": False}
+            assert phone._post(page.server_port, "/api/quit")[0] == 200
+        finally:
+            page.shutdown()
+
+
 def test_a_setup_at_the_root_is_asked_to_move_to_its_own_port(remote):
     ok = {"running": True, "host": HOST, "login": LOGIN}
     on = {"installed": True, "loaded": True}
@@ -377,6 +443,7 @@ def test_status_gives_each_command_with_its_cd(remote, monkeypatch, tmp_path):
     monkeypatch.setattr(core, "ROOT", str(tmp_path / "job-search"))
     monkeypatch.setattr(phone, "tailscale_status", lambda cli=None: {
         "found": True, "running": True, "host": HOST, "login": LOGIN})
+    monkeypatch.setattr(phone, "find_tailscale", lambda: None)
     monkeypatch.setattr(phone, "agent_loaded", lambda label=phone.LABEL: False)
     monkeypatch.setattr(phone, "plist_path", lambda label=phone.LABEL: str(tmp_path / "agent.plist"))
     core.save_remote_access(HOST, LOGIN)
@@ -405,6 +472,10 @@ def test_check_says_why_and_what_to_do(remote, monkeypatch, capsys):
     assert phone.check() == 1
     out = capsys.readouterr().out
     assert "switched off. Turn it on." in out and "cd ~/job-search && sh install.sh --phone" in out
+    monkeypatch.setattr(phone, "status", lambda: {
+        "ready": False, "protected": None, "why": None, "setup": "cd ~/x && sh install.sh --phone"})
+    assert phone.check() == 1       # on a line of its own, which install.sh does not fold
+    assert "\n    cd ~/x && sh install.sh --phone\n" in capsys.readouterr().out
     monkeypatch.setattr(phone, "status", lambda: {"ready": True, "url": f"https://{HOST}:8443/"})
     assert phone.check() == 0
     assert f"set up: https://{HOST}:8443/" in capsys.readouterr().out
@@ -445,13 +516,7 @@ def test_disable_says_when_tailscale_may_still_forward(remote, monkeypatch, caps
 
 
 def test_enable_says_how_to_keep_the_mac_reachable(monkeypatch, remote, capsys):
-    monkeypatch.setattr(phone.sys, "platform", "darwin")
-    monkeypatch.setattr(phone, "protected_folder", lambda root, home=None: None)
-    monkeypatch.setattr(phone, "install_agent", lambda: None)
-    monkeypatch.setattr(phone, "find_tailscale", lambda: "/fake/tailscale")
-    monkeypatch.setattr(phone, "tailscale_status", lambda cli=None: {
-        "found": True, "running": True, "host": HOST, "login": LOGIN})
-    import subprocess
+    _enable_ready(monkeypatch)
     ran = []
     monkeypatch.setattr(phone.subprocess, "run",
                         lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0))

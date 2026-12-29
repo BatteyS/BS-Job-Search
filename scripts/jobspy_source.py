@@ -44,8 +44,8 @@ Because queries are issued per metro, the metro allowlist only cuts ~14% of
 title matches here versus 47% on the boards.
 
 LinkedIn, Glassdoor and ZipRecruiter reach the same unreadable-ATS half with
-different coverage. LinkedIn's search results carry no description, so it
-fetches each posting's page, at one extra request per row.
+different coverage. For its full description all three fetch each posting's
+page, at one extra request per row.
 
 Google
 ------
@@ -55,11 +55,13 @@ unavailable. Not wired up; it belongs in SITES if that changes.
 
 Install
 -------
-JobSpy needs Python 3.10 or newer. Its published pins (`regex<2025`,
-`NUMPY==1.26.3`, `tls-client<2.0`, `markdownify<0.14`) also do not resolve on
-Python 3.14 -- see README.md for the working install.
+JobSpy needs Python 3.10 or newer; see README.md for the install.
 
     python scripts/jobspy_source.py --clusters <id> --sites indeed --limit 5
+
+--limit is only how many postings are printed: every search of the clusters is
+still run, in every metro unless --metros names some, and nationwide too where
+filters.yaml sets remote.search_nationwide.
 """
 
 from __future__ import annotations
@@ -77,8 +79,8 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import scan_config  # noqa: E402
-from adzuna_source import says_remote  # noqa: E402
-from ats_adapters import Job  # noqa: E402
+from adzuna_source import REMOTE_STATED, REMOTE_TITLE, add_posting, says_remote  # noqa: E402
+from ats_adapters import LEAST_YEARLY, Job  # noqa: E402
 
 # Per-board settings, the same for every user. Keys are the names used in
 # filters.yaml `sources`; `jobspy` is the name JobSpy uses, which is also the
@@ -87,9 +89,9 @@ from ats_adapters import Job  # noqa: E402
 #   results      rows asked for per query
 #   serial       one query at a time, `pause` seconds apart; False runs them
 #                concurrently, for a board that does not rate-limit
-#   max_queries  a cap per run. Queries are ordered so a capped board still
-#                covers every cluster and metro: each cluster's first search
-#                term everywhere, then its second, and so on.
+#   max_queries  a cap per run. Each cluster's first search term goes first,
+#                then its second, and so on. Within one of these every metro
+#                gets a share, each starting at another cluster (_ranked).
 SITES = {
     # Indeed has no rate limit (JobSpy README). It stops returning new rows well
     # before 400; the broadest probe query ("project engineer energy", Bay Area)
@@ -98,8 +100,8 @@ SITES = {
                "serial": False},
     # LinkedIn answers bursts with a 429 that clears within about a minute, and
     # every row costs one more request for its description. 25 rows keeps a
-    # query to ~26 requests; 40 queries covers the first search term of six
-    # clusters in seven metros.
+    # query to ~26 requests; 40 queries is less than one term per cluster
+    # for six clusters in seven metros, so every metro gets a share.
     "linkedin": {"jobspy": "linkedin", "label": "LinkedIn", "results": 25,
                  "serial": True, "pause": 5.0, "max_queries": 40,
                  "fetch_description": True},
@@ -129,13 +131,14 @@ COOL_OFF_SECONDS = 65
 # asked six times. Two failed queries in a row now drop a board for the run.
 ERRORS_BEFORE_STOP = 2
 
-# Miles. Matches adzuna_source's `distance: 40`.
+# Miles. adzuna_source asks for the same radius in kilometres.
 RADIUS_MILES = 40
 
 HOURLY_HOURS_PER_YEAR = 2080
 
 # Where an employer gives no pay these boards put their own estimate, and
-# JobSpy hands both on alike.
+# JobSpy hands both on alike. LinkedIn and ZipRecruiter show only the employer's
+# pay, but where LinkedIn shows none JobSpy guesses it from the text: see to_job.
 MAY_ESTIMATE_PAY = {"indeed", "glassdoor"}
 
 _DOLLARS = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)\s?(k\b)?", re.I)
@@ -143,11 +146,12 @@ _RANGE_END = re.compile(r"(?:[-–—]|\bto\b)\s*\$?\s?(\d[\d,]*(?:\.\d+)?)\s?(k
 
 
 class _Errors(logging.Handler):
-    """Counts the errors JobSpy logs for one board, and which of them say the
-    board refused a request.
+    """Counts the errors JobSpy logs for one board, and the refused requests
+    among them and among its warnings.
 
     JobSpy does not raise when a board blocks it or rejects a query; it logs an
-    error and returns what it has, so a failure shows only in its log. Best
+    error and returns what it has, so a failure shows only in its log. A refused
+    job page is only a warning there: the posting comes back without its text. Best
     effort: JobSpy names its loggers after the scraper's module, "jobspy.<board>".
     If that changes this sees nothing, and only raised errors count.
     """
@@ -155,9 +159,9 @@ class _Errors(logging.Handler):
     REFUSAL = re.compile(r"\b(429|403|blocked|rate.?limit\w*|too many requests)\b", re.I)
 
     def __init__(self) -> None:
-        super().__init__(level=logging.ERROR)
+        super().__init__(level=logging.WARNING)
         self.count = 0          # every error
-        self.refusals = 0       # the errors that say the board refused
+        self.refusals = 0       # the errors and warnings that say the board refused
         self.last = ""
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -165,8 +169,11 @@ class _Errors(logging.Handler):
             msg = record.getMessage()
         except Exception:                               # noqa: BLE001
             return
-        self.count += 1
-        self.last = msg
+        if record.levelno >= logging.ERROR:
+            self.count += 1
+            self.last = msg
+        elif msg.startswith("skipping job"):
+            return      # an unreadable posting, quoted: its words are not the board's
         if self.REFUSAL.search(msg):
             self.refusals += 1
 
@@ -187,6 +194,8 @@ def _annual(amount, interval: str) -> int | None:
         return None
     if v <= 0 or math.isnan(v):
         return None
+    if not interval and v < LEAST_YEARLY:
+        return None     # LinkedIn's "/wk" comes without its period
     if interval == "hourly":
         v *= HOURLY_HOURS_PER_YEAR
     elif interval == "monthly":
@@ -219,9 +228,13 @@ def to_job(row, site: str, metro_hint: str) -> Job | None:
     if not (jid and title and company):
         return None
 
-    city, state = _s(row.get("city")), _s(row.get("state"))
-    loc = ", ".join(p for p in (city, state) if p) or _s(row.get("location"))
+    loc = _s(row.get("location"))
     is_remote = bool(row.get("is_remote"))
+    # JobSpy goes by the word alone on LinkedIn: "Remote Sensing Engineer".
+    if (site == "linkedin" and "remote" in title.lower() and "remote" not in loc.lower()
+            and not REMOTE_TITLE.search(title)
+            and not REMOTE_STATED.search(_s(row.get("description")))):
+        is_remote = False
     if is_remote and "remote" not in loc.lower():
         loc = f"{loc}, Remote" if loc else "Remote"
 
@@ -240,19 +253,31 @@ def to_job(row, site: str, metro_hint: str) -> Job | None:
     j.is_remote = is_remote
 
     amounts = row.get("min_amount"), row.get("max_amount")
-    if site not in MAY_ESTIMATE_PAY or _states_pay(j.description, amounts):
+    # "description" marks JobSpy's guess: the first "$x - $y" in the text, which may
+    # be a sign-on bonus. Without it fetch_jobs reads the pay from the text itself.
+    if _s(row.get("salary_source")) != "description" and (
+            site not in MAY_ESTIMATE_PAY or _states_pay(j.description, amounts)):
         interval = _s(row.get("interval")).lower()
         j.comp_min, j.comp_max = (_annual(a, interval) for a in amounts)
     return j
 
 
 def _ranked(tasks, clusters, terms: dict[str, list[str]]):
-    """Each cluster's first term in every metro, then its second, and so on."""
+    """Each cluster's first term, then its second, and so on. The metros take turns,
+    each starting at another term, so a cap leaves out no metro and no cluster."""
     rank: dict[str, int] = {}
     for c in clusters:
         for i, t in enumerate(terms.get(c, [])):
             rank[t] = min(rank.get(t, i), i)
-    return sorted(tasks, key=lambda t: (rank.get(t[0], 0), t[1], t[0]))
+    metros = sorted({t[1] for t in tasks})
+    groups: dict[tuple[int, str], list] = {}
+    for t in sorted(tasks, key=lambda t: t[0]):
+        groups.setdefault((rank.get(t[0], 0), t[1]), []).append(t)
+    placed = []
+    for (r, metro), group in groups.items():
+        start = metros.index(metro) * len(group) // len(metros)
+        placed += [((r, i, metro), t) for i, t in enumerate(group[start:] + group[:start])]
+    return [t for _, t in sorted(placed, key=lambda p: p[0])]
 
 
 def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
@@ -269,7 +294,16 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
     errors = _Errors()
     # JobSpy logs under its scraper's module, "jobspy.linkedin".
     logger = logging.getLogger(f"jobspy.{site.replace('_', '')}")
-    logger.addHandler(errors)
+    level = logger.level
+
+    def listen(record: logging.LogRecord) -> bool:
+        """Count the record, and let only errors through to the terminal."""
+        errors.handle(record)
+        return record.levelno >= logging.ERROR
+
+    # verbose=0 has JobSpy drop its warnings, unless the board's own logger asks for them.
+    logger.setLevel(logging.WARNING)
+    logger.addFilter(listen)
 
     def attempt(task) -> tuple[list[Job], bool, bool]:
         """(postings, whether the board refused, whether it logged any error)."""
@@ -296,7 +330,7 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
             errors.last = " ".join(f"{type(e).__name__}: {e}".split())
             if errors.REFUSAL.search(str(e)):
                 errors.refusals += 1
-            return [], True, True
+            return [], errors.refusals > refused_before, True
         rows = [] if df is None or df.empty else [
             j for j in (to_job(r, site, hint) for _, r in df.iterrows()) if j]
         if key == "linkedin" and mkey == scan_config.NATIONWIDE:
@@ -332,12 +366,14 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
                 if i:
                     time.sleep(cfg["pause"])
                 rows, refused, errored = attempt(task)
-                out += rows
+                found = rows
                 if refused and not cooled:
                     cooled = True
                     time.sleep(COOL_OFF_SECONDS)
                     rows, refused, errored = attempt(task)
-                    out += rows
+                    # search() keeps a posting's first copy: put those with text first.
+                    found = sorted(found + rows, key=lambda j: not j.description)
+                out += found
                 if refused:
                     stopped = "refused"
                     break
@@ -348,7 +384,8 @@ def _board(key: str, scrape_jobs, tasks, hours_old: int, results: int,
                     stopped = "errors"
                     break
     finally:
-        logger.removeHandler(errors)
+        logger.removeFilter(listen)
+        logger.setLevel(level)
 
     # Timed, because the slowest board sets the scan's pace and nothing else
     # would show which one that is.
@@ -421,7 +458,7 @@ def search(clusters: set[str], locations: dict[str, list[str]] | None = None,
             for j in jobs:
                 # Same requisition across queries and metros -- keep the first,
                 # which is the one whose metro query actually matched it.
-                seen.setdefault(j.uid, j)
+                add_posting(seen, j)
     return list(seen.values())
 
 

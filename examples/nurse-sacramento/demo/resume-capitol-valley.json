@@ -23,5 +23,14 @@
                                   "NIH Stroke Scale"],
     "Volunteer": [{"employer": "Riverbend Community Clinic",
                    "bullets": ["walk-in patients per Saturday shift", "hypertension follow-up handout"]}]
-  }
+  },
+  "fill": [
+    {"employer": "Kestrel Valley Medical Center", "role": "Registered Nurse, Cardiovascular ICU",
+     "bullets": ["Co-designed a pre-notification handoff script"]},
+    {"employer": "Delta Ridge Hospital", "role": "Registered Nurse, Cardiac Telemetry",
+     "bullets": ["Worked 5 months on a step-down unit"]},
+    {"section": "skills", "match": "Languages:"},
+    {"employer": "Delta Ridge Hospital", "role": "Registered Nurse, Cardiac Telemetry",
+     "bullets": ["Built the unit's shift staffing grid in Excel"]}
+  ]
 }

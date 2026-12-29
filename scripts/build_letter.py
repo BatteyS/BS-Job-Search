@@ -53,14 +53,16 @@ import os
 import re
 import shutil
 import sys
+import unicodedata
+from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # One definition of each, shared with the resume builder, so the two cannot drift.
 from build_resume import (APPS, BUILD, CONTACT, LATEX, MASTER, PDFDIR, ROOT,  # noqa: E402
-                          OUT_REFUSED, compile_pdf, contact_line, load_contact,
-                          master_format, norm_match, numbers, parse_master,
+                          _SUBSCRIPTS, OUT_REFUSED, compile_pdf, contact_line, load_contact,
+                          master_format, norm_match, numbers, one_build, parse_master,
                           plain_basename, safe_name, text_to_latex, vague_amounts)
 
 STORY = os.path.join(ROOT, "content/story.md")
@@ -92,13 +94,15 @@ STOCK_PHRASES = [
 # Not inside a word or a number: "5 years" is not a quote from "15 years".
 _EDGE = r"(?!(?<=[^\W_])[^\W_]|(?<=\d[.,])\d|(?<=\d)[.,]\d)"
 _FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
-                       "–": "-", "—": "-"})
+                       "–": "-", "—": "-", "\u2010": "-", "\u2011": "-", "\u2212": "-",
+                       "…": "...", **dict.fromkeys("\u00ad\u200b\u200c\u200d\u2060\ufeff", "")})
 
 
 def norm(s: str) -> str:
-    """norm_match, plus curly quotes and dashes folded to plain ones -- postings
+    """norm_match, plus signs that look the same folded into one: curly quotes,
+    dashes, invisible signs, accents stored apart from their letter -- postings
     and story.md are pasted from anywhere."""
-    return norm_match(s.translate(_FOLD))
+    return norm_match(unicodedata.normalize("NFC", s).translate(_FOLD))
 
 
 def story_passages(path: str) -> tuple[list[str], list[str]]:
@@ -108,7 +112,7 @@ def story_passages(path: str) -> tuple[list[str], list[str]]:
     Returns (the passages a letter may cite, the items under "Keep out of
     letters"). Those items name what a letter must never mention, so they are
     kept apart: citing one is an error, not a source."""
-    raw = open(path, encoding="utf-8").read()
+    raw = open(path, encoding="utf-8-sig").read()
     raw = re.sub(r"\A---\n.*?\n---\n", "", raw, flags=re.S)
     raw = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
     cite: list[str] = []
@@ -208,7 +212,9 @@ def check_passage(where: str, text: str, cited, sources: Sources, errors: list[s
             errors.append(f"{where}: {kind} source {str(fragment)[:60]!r} {why}")
         resolved.append((kind, str(fragment), found))
     backing = " ".join(f for _, _, f in resolved if f)
-    unsourced = sorted(numbers(text) - numbers(backing), key=lambda n: (len(n), n))
+    # "CO2" may stand for a CO₂ in a source, as in a resume's rewrite.
+    unsourced = sorted(numbers(text) - numbers(backing.translate(_SUBSCRIPTS)),
+                       key=lambda n: (len(n), n))
     if unsourced:
         errors.append(f"{where}: {', '.join(unsourced)} appear(s) in none of its "
                       "sources -- cite the passage that says it, or take it out")
@@ -216,7 +222,9 @@ def check_passage(where: str, text: str, cited, sources: Sources, errors: list[s
     if vague:
         warnings.append(f"{where}: {', '.join(vague)} appear(s) in none of its sources; "
                         "check that they say as much")
-    found_stock = [s for s in STOCK_PHRASES if s in text.lower()] if stock else []
+    # Not inside another word, as in "thermodynamics", nor the field of dynamics.
+    found_stock = [s for s in STOCK_PHRASES
+                   if re.search(rf"\b{re.escape(s)}(?:ly|s(?<!dynamics))?\b", text, re.I)] if stock else []
     if found_stock:
         warnings.append(f"{where}: stock phrasing ({', '.join(found_stock)})")
     return resolved
@@ -232,6 +240,9 @@ def check(letter: dict, sources: Sources) -> tuple[list[dict], list[str], list[s
         errors.append("the letter has no paragraphs")
     reports = []
     for i, p in enumerate(paras, 1):
+        if not isinstance(p, dict):
+            errors.append(f'paragraph {i} must be an object, as {{"text": "..."}}')
+            continue
         text = (p.get("text") or "").strip()
         if not text:
             errors.append(f"paragraph {i} has no text")
@@ -254,6 +265,8 @@ def render(letter: dict, front: dict, company: str, tier: dict) -> str:
     recipient = letter.get("recipient")
     if recipient is None:
         recipient = [company] if company else []
+    if isinstance(recipient, str):
+        recipient = [recipient]
     subs = {
         "NAME": t(front.get("name", "")),
         "CONTACT": contact_line(front),
@@ -279,6 +292,12 @@ def plain_text(letter: dict, front: dict) -> str:
 
 
 def main() -> int:
+    with ExitStack() as held:
+        return build(held)
+
+
+def build(held: ExitStack) -> int:
+    """What main() does; `held` keeps the lock on the shared files until it ends."""
     # Piped, stdout is block-buffered and stderr is not, so NOT BUILT would
     # land above the paragraph report it ends.
     sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
@@ -343,6 +362,7 @@ def main() -> int:
 
     front = load_contact(args.contact)
     texpath = os.path.join(LATEX, args.out + ".tex")
+    held.enter_context(one_build())
     pages, err, tier = 0, "", LETTER_TIERS[0]
     for tier in LETTER_TIERS:
         with open(texpath, "w", encoding="utf-8", newline="\n") as fh:

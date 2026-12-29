@@ -39,9 +39,14 @@ output need a decision before any building starts:
   under a different spelling. For example, the digest writes *Alder & Finch* and the
   folder is *Alder and Finch*. The parser reuses the existing folder and flags it;
   confirm that's right rather than letting one employer split across two folders.
-- **`!!` same employer and title** — two entries are the same title, usually in two
-  cities. The first keeps the plain file name; the later one's files carry its city, as in
-  `Engineer (Denver)`. Say so, and ask whether they are two jobs or one listed twice.
+- **`!!` posting in another folder** — the posting was saved in a folder whose name the
+  builders clean, such as `Acme, Inc.` with the dot at the end. Move it to the folder the
+  note names before you build: the letter finds its posting only there.
+- **`!!` same employer and title** — two entries, here or in an earlier digest, are the same
+  title, usually in two cities. The first keeps the plain file name, unless the
+  other was already built under it; the other one's files carry its city, as in
+  `Engineer (Denver)`. Say so, and ask whether they are two jobs or
+  one listed twice.
 
 Show them the parsed list and get a go-ahead before building. A mis-parsed heading is much
 cheaper to catch here than after seven PDFs are filed. Read the counts back, letters
@@ -64,7 +69,8 @@ often there. Each role comes back saved, DEAD, or NEEDS A BROWSER OR A PASTE.
 It takes a posting from the board only when the title is the same and it is in the
 digest's metro (for a remote role: remote, or open to the whole US), and prints the title and city it took: check them against the digest. When it says a
 posting **could be it**, show the user the title, city and link it names and ask. After a
-yes, save that one with `fetch_posting.py --url "<its link>" --out "<the role's posting path>"`.
+yes, save that one with `fetch_posting.py --url "<its link>"` and the `--company` and `--title`
+of the role's `build as:` line from Step 1.
 
 Two reasons it goes first. Dead postings drop out before you spend effort on them — on the
 first batch run, one marked role was already a 404. And the fetch failures are the roles
@@ -144,14 +150,15 @@ Per role:
 
 ```bash
 python scripts/build_resume.py --manifest <role.json> \
-    --company "<Company>" --title "<Title>"
+    --company "<folder name>" --title "<file title>"
 ```
 
-Pass `--company` and `--title` **exactly as the parser reported them** — it already applied
-the same filename sanitizing the builder uses, so the paths it printed are the paths you
-get. For a role marked `!! same employer and title`, `--title` is the name in that note, as
-in `--title "Engineer (Denver)"`, for the letter too: the plain title would overwrite the
-other role's files. The builder files both artifacts:
+Copy `--company` and `--title` **from the role's `build as:` line** in Step 1's output, for
+the letter too. They are not always the digest's own words: the company is the folder that
+is already there, and the title carries the city when another role has the plain one. With
+the digest's spelling the files would land in a second folder, or over the other role's.
+In a letter file, set `recipient` to the employer's own spelling when the folder's differs,
+since the letter is otherwise addressed to `--company`. The builder files both artifacts:
 
 ```
 Applications/<Company>/<Job Title>.pdf

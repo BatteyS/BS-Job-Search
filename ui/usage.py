@@ -77,7 +77,8 @@ def from_usage_text(text: str, now: float | None = None) -> dict:
         elif not scope or scope.lower() == "all models":
             name = "seven_day"
         else:
-            name = "seven_day_" + re.sub(r"\W+", "_", scope.lower()).strip("_")
+            scope = re.sub(r"\s+only$", "", scope.lower())     # "Sonnet only"
+            name = "seven_day_" + re.sub(r"\W+", "_", scope).strip("_")
         out[name] = {"used": int(pct) / 100, "resets_at": when(resets, now), "status": None}
     return out
 
@@ -125,13 +126,28 @@ def load() -> dict:
         return {}
 
 
+def _with_last_share(new: dict, old) -> dict:
+    """`new`, with the share used and reset time of `old` when it has no share and
+    does not name another reset time. /usage and an event can put the same reset
+    a minute apart."""
+    if new.get("used") is not None or not isinstance(old, dict) or old.get("used") is None:
+        return new
+    at, was = new.get("resets_at"), old.get("resets_at")
+    if at is not None and (was is None or abs(at - was) > 120):
+        return new
+    return {**new, "used": old["used"], "resets_at": was if at is None else at}
+
+
 def record(windows: dict, source: str, note: str = "") -> dict:
     """Keep the latest windows. A window the new report leaves out keeps its
-    last value: an event names only the windows the account has."""
+    last value: an event names only the windows the account has. One it names
+    without a share keeps the last share, unless the window is a new one."""
     with _lock:
         data = load()
         merged = dict(data.get("windows") or {})
-        merged.update({k: v for k, v in windows.items() if isinstance(v, dict)})
+        merged.pop("seven_day_sonnet_only", None)   # an older page's name for seven_day_sonnet
+        merged.update({k: _with_last_share(v, merged.get(k)) for k, v in windows.items()
+                       if isinstance(v, dict)})
         data.update({"windows": merged, "seen": time.time(), "source": source})
         if note:
             data["note"] = note

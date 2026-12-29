@@ -2,7 +2,6 @@
   "permissions": {
     "allow": [
       "Bash(python scripts/fetch_jobs.py:*)",
-      "Bash(python scripts/resolve_ats.py:*)",
       "Bash(python scripts/detect_ats.py:*)",
       "Bash(python scripts/probe_workday.py:*)",
       "Bash(python scripts/build_resume.py:*)",
@@ -14,7 +13,6 @@
       "Bash(python scripts/extract_text.py:*)",
       "Bash(python scripts/try_titles.py:*)",
       "Bash(uv run python scripts/fetch_jobs.py:*)",
-      "Bash(uv run python scripts/resolve_ats.py:*)",
       "Bash(uv run python scripts/detect_ats.py:*)",
       "Bash(uv run python scripts/probe_workday.py:*)",
       "Bash(uv run python scripts/build_resume.py:*)",
@@ -38,7 +36,8 @@
     "ask": [
       "Edit(/profile/profile.md)",
       "Edit(/content/master.md)",
-      "Edit(/content/story.md)"
+      "Edit(/content/story.md)",
+      "Edit(/data/ui-*.json)"
     ],
     "deny": [
       "Edit(/profile/applications.yaml)"

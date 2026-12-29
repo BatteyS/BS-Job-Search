@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -63,6 +64,17 @@ def own_text(p):
             yield from own_text(node)
 
 
+def is_bulleted(p) -> bool:
+    """Whether a paragraph is a list line: numbered itself (numId 0 means no
+    list), or by one of Word's list styles."""
+    num = p.find(f"{W}pPr/{W}numPr")
+    if num is not None:
+        num_id = num.find(f"{W}numId")
+        return num_id is None or num_id.get(f"{W}val") != "0"
+    style = p.find(f"{W}pPr/{W}pStyle")
+    return style is not None and style.get(f"{W}val", "").startswith(("ListBullet", "ListNumber"))
+
+
 def docx_text(path: str) -> str:
     """Paragraphs from the body, plus headers and footers -- contact details
     often sit in a header."""
@@ -77,27 +89,35 @@ def docx_text(path: str) -> str:
                 text = "".join(own_text(p)).strip()
                 if not text:
                     continue
-                bulleted = p.find(f"{W}pPr/{W}numPr") is not None
-                out.append(("- " if bulleted else "") + text)
+                out.append(("- " if is_bulleted(p) else "") + text)
     return "\n".join(out)
 
 
 def pdf_text(path: str) -> str:
     try:
         from pypdf import PdfReader
+        from pypdf.errors import DependencyError, PyPdfError
     except ImportError:
         raise SystemExit("Reading a PDF needs pypdf. `python scripts/doctor.py` prints the "
                          "command that installs it without removing anything else. Or "
                          "save the resume as .docx, or paste its text, and use that "
                          "instead.")
-    reader = PdfReader(path)
-    return "\n\n".join((page.extract_text() or "").strip() for page in reader.pages)
+    try:
+        reader = PdfReader(path)
+        return "\n\n".join((page.extract_text() or "").strip() for page in reader.pages)
+    except (PyPdfError, DependencyError):    # the second: a password, and no cryptography
+        raise SystemExit("This PDF cannot be read: it is damaged or has a password. Save it "
+                         "again without one, or paste its text.")
 
 
 def extract(path: str) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext == ".docx":
-        return docx_text(path)
+        try:
+            return docx_text(path)
+        except (zipfile.BadZipFile, zlib.error, NotImplementedError, ET.ParseError):
+            raise SystemExit("This .docx cannot be read: it is damaged, has a password, or is "
+                             "an old .doc renamed. Save it again as .docx or PDF.")
     if ext == ".pdf":
         return pdf_text(path)
     if ext in (".txt", ".md", ".markdown", ".text"):

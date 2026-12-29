@@ -19,5 +19,19 @@
   "skills": ["Systems:", "Clinical:", "Teaching:"],
   "sections": {
     "Licenses & Certifications": ["Registered Nurse, California Board", "CCRN (Adult)", "ACLS and BLS"]
-  }
+  },
+  "fill": [
+    {"employer": "Kestrel Valley Medical Center", "role": "Registered Nurse, Cardiovascular ICU",
+     "bullets": ["Cares for post-CABG, valve, LVAD, and IABP patients"]},
+    {"employer": "Delta Ridge Hospital", "role": "Registered Nurse, Cardiac Telemetry",
+     "bullets": ["telemetry patients a shift"]},
+    {"employer": "Delta Ridge Hospital", "role": "Registered Nurse, Cardiac Telemetry",
+     "bullets": ["Completed charge nurse orientation in 2021"]},
+    {"section": "Volunteer", "employer": "Riverbend Community Clinic",
+     "bullets": ["hypertension follow-up handout", "walk-in patients per Saturday shift"]},
+    {"section": "skills", "match": "Languages:"},
+    {"employer": "Delta Ridge Hospital", "role": "Registered Nurse, Cardiac Telemetry",
+     "bullets": ["Worked 5 months on a step-down unit"]},
+    {"section": "Licenses & Certifications", "match": "NIH Stroke Scale"}
+  ]
 }

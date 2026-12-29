@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
-from helpers import ROOT, run
+from helpers import EXAMPLES, ROOT, moves, run
 
 sys.path.insert(0, os.path.join(ROOT, "ui"))
 import build_demo  # noqa: E402
@@ -19,7 +21,6 @@ import build_resume  # noqa: E402  (core puts scripts/ on the path)
 import icon  # noqa: E402
 import tracker  # noqa: E402
 
-EXAMPLES = os.path.join(ROOT, "examples")
 DEMOS = sorted(n for n in os.listdir(EXAMPLES)
                if os.path.isfile(os.path.join(EXAMPLES, n, "demo", "demo.json")))
 
@@ -52,6 +53,7 @@ def test_the_demos_build_without_latex(tmp_path):
         assert all((site / f).is_file() for f in icon.FILES)
         assert ('<a class="brand-mark-link" href="https://seanbattey.com" rel="noreferrer" '
                 'aria-label="seanbattey.com">') in page
+        assert "data-late" in page.split(">", 2)[1]
         get = bundled(site)["get"]
 
         [row] = get["/api/digests"]
@@ -84,6 +86,17 @@ def test_the_demos_build_without_latex(tmp_path):
             assert "## Questions to expect" in sheet.read_text(encoding="utf-8")
             sheets += 1
     assert sheets, "a demo shows an interview prep sheet"
+    # Every page of the site moves as the design system says, and its links to
+    # an address of its own end there, so none needs data-leaves.
+    pages = list(tmp_path.rglob("*.html"))
+    assert len(pages) == len(DEMOS) + 1
+    for file in pages:
+        page = file.read_text(encoding="utf-8")
+        assert moves(page), file
+        assert (file.parent / "sb-motion.js").read_bytes() == Path(ROOT, "ui", "sb-motion.js").read_bytes()
+        said = page + (bundled(file.parent)["banner"] if (file.parent / "demo.js").exists() else "")
+        for href in re.findall(r'<a [^>]*href="([^"#]*)', said):
+            assert href.startswith("https://") or (file.parent / href).is_dir() or not href, href
 
 
 @pytest.mark.parametrize("name", DEMOS)
@@ -108,8 +121,9 @@ def test_what_the_demo_pdfs_are_built_from_holds_up(name):
     mode = build_resume.master_format(master, front)[0]
     for r in meta["resumes"]:
         with open(os.path.join(src, "demo", r["manifest"]), encoding="utf-8") as fh:
-            plan = build_resume.resolve_manifest(entries, json.load(fh), mode=mode)
-        assert plan.experience
+            man = json.load(fh)
+        assert build_resume.resolve_manifest(entries, man, mode=mode).experience
+        assert build_resume.resolve_fill(entries, man, mode=mode)
     for letter in meta["letters"]:
         posting = os.path.join(src, "demo", "Applications", letter["company"],
                                f"{letter['title']} - posting.txt")

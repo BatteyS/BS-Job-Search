@@ -30,7 +30,7 @@ Read in full:
   ask the user to paste it:
 
   ```bash
-  python scripts/fetch_posting.py --url "<url>" --out "Applications/<Company>/<Job Title> - posting.txt"
+  python scripts/fetch_posting.py --url "<url>" --company "<Company>" --title "<Job Title>"
   ```
 
   Never prepare from a digest snippet.

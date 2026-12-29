@@ -34,12 +34,14 @@ from ats_adapters import UA, list_board  # noqa: E402
 
 # Ordered: a page can reference several, so the most specific pattern wins.
 SIGNATURES = [
-    ("workday", r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([A-Za-z0-9_-]+)"),
+    ("workday", r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/"
+                # /wday/cxs/<tenant>/<site> is the address of its API.
+                r"(?:wday/cxs/[^/\"'\s]+/|[a-z]{2}-[A-Z]{2}/)?(?!wday\b)([A-Za-z0-9_-]+)"),
     # An embedded board names itself in `for=`: /embed/job_board/js?for=<token>.
     ("greenhouse", r"(?:boards|job-boards)\.greenhouse\.io/"
                    r"(?:embed/[^\"'\s]*?[?&;]for=)?(?!embed\b)([a-zA-Z0-9_-]+)"),
-    ("lever", r"jobs\.lever\.co/([a-zA-Z0-9_-]+)"),
-    ("ashby", r"jobs\.ashbyhq\.com/([a-zA-Z0-9_-]+)"),
+    ("lever", r"jobs\.lever\.co/(?!\.)((?:[a-zA-Z0-9_.-]|%20)+)"),
+    ("ashby", r"jobs\.ashbyhq\.com/(?!\.)((?:[a-zA-Z0-9_.-]|%20)+)"),
     ("successfactors", r"(successfactors|sapsf)\."),
 ]
 # Platforms we can identify but cannot read. Naming them is still useful --
@@ -95,7 +97,9 @@ def candidate_urls(domain: str) -> list[str]:
 
 
 def detect(domain: str, name: str | None = None) -> dict:
-    name = name or bare(domain).split(".")[0].replace("-", " ").title()
+    # careers.example.com is Example's, but jobs.com is a name of its own.
+    host = re.sub(r"^(careers|jobs)\.(?=[^/]*\.)", "", bare(domain), flags=re.I)
+    name = name or host.split(".")[0].replace("-", " ").title()
     blob, seen_urls = "", []
     for u in candidate_urls(domain):
         final, body = get(u)
@@ -117,12 +121,17 @@ def detect(domain: str, name: str | None = None) -> dict:
         if ats == "workday":
             cfg |= {"tenant": m.group(1), "host": m.group(2), "site": m.group(3)}
         elif ats == "successfactors":
+            jobs = [u for u in seen_urls
+                    if urllib.parse.urlsplit(u).netloc.lower().startswith("jobs.")]
             base = next((u for u in seen_urls if "career" in u.lower()), "")
+            # The last page read is the one that named SuccessFactors.
+            if jobs and (not base or jobs[-1] == seen_urls[-1]):
+                base = urllib.parse.urljoin(jobs[-1], "/")
             if not base:
                 return {"name": name, "domain": domain, "status": "successfactors-no-base"}
             cfg["base"] = base.rstrip("/").split("/search")[0]
         else:
-            cfg["token"] = m.group(1)
+            cfg["token"] = m.group(1).rstrip(".")     # the end of a sentence
         return {"name": name, "domain": domain, "status": "supported", "config": cfg}
 
     for label, pat in UNSUPPORTED.items():
@@ -134,7 +143,7 @@ def detect(domain: str, name: str | None = None) -> dict:
 def verify(cfg: dict) -> int:
     """Actually call the board. Never emit an entry that returns nothing."""
     try:
-        jobs, ok, _ = list_board(cfg)
+        jobs, ok = list_board(cfg)
         return len(jobs) if ok else -1
     except Exception:
         return -1
@@ -175,6 +184,9 @@ def main() -> int:
             n = verify(r["config"])
             if n > 0:
                 ready.append((r, n))
+            elif n < 0:
+                notes.append(f"  {r['domain']:<26} {r['config']['ats']} detected, "
+                             f"but the board could not be read -- try again later")
             else:
                 notes.append(f"  {r['domain']:<26} {r['config']['ats']} detected, "
                              f"but the board returned no postings -- do not add")
@@ -182,6 +194,9 @@ def main() -> int:
             notes.append(f"  {r['domain']:<26} {r['ats']} -- no free API; not scannable")
         elif r["status"] == "unreachable":
             notes.append(f"  {r['domain']:<26} could not fetch any careers page")
+        elif r["status"] == "successfactors-no-base":
+            notes.append(f"  {r['domain']:<26} successfactors detected, but not the address of "
+                         f"its job site -- add it by hand, with that address as `base:`")
         else:
             notes.append(f"  {r['domain']:<26} ATS not detected "
                          f"(likely JS-rendered -- check the Apply link yourself)")

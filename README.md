@@ -203,7 +203,7 @@ needs.
   off.
 - The same tab saves the two free API keys a scan needs, with a link to register for
   each, and says when LaTeX is still missing ([LaTeX](#latex) lists the installs). On a
-  Mac, **Install LaTeX** installs it while you go.
+  Mac or Linux, **Install LaTeX** installs it while you go.
 
 When it says you are set up, run **Job scan**, then mark the digest in the **Digests**
 tab: [Using it](#using-it) has the whole loop. Your copy stays on this machine, and
@@ -223,8 +223,8 @@ this folder:
    these are checkboxes in the `.md`.) The reasons go into `profile/feedback.md`, and
    every later scan reads them. "skip — wants 8+ years"
    teaches the scorer something; "skip" alone does not.
-3. **Tailor digest** (`/tailor-digest`) builds a tailored resume for every `apply`, and a
-   cover letter for every `cover letter`. **Tailor resume** (`/tailor-resume`) builds one
+3. **Tailor the digest** (`/tailor-digest`) builds a tailored resume for every `apply`, and a
+   cover letter for every `cover letter`. **Tailor a resume** (`/tailor-resume`) builds one
    resume for a single posting. Each reads the posting in full, picks from your resume
    facts, and files the PDF under `Applications/<Company>/`, which the **Applications**
    tab shows with each PDF beside its posting.
@@ -454,7 +454,7 @@ LaTeX typesets resumes and letters. Install a distribution that provides `pdflat
 |---|---|
 | macOS | **Install LaTeX** on the page's Setup tab, or `uv run python scripts/install_latex.py`. It installs [TinyTeX](https://yihui.org/tinytex/) into `~/Library/TinyTeX` with the packages the templates use, asking for no password, and builds a test page to prove the fonts work. A MacTeX or BasicTeX that already has those packages is used as it is, and one that lacks them is left alone. To add them to it instead, which needs an administrator's password: `sudo tlmgr update --self && sudo tlmgr install carlisle enumitem etoolbox fontaxes geometry hyperref iftex kastrup newtx tex-gyre titlesec xcolor xkeyval xpatch xstring`. `doctor.py` prints the same command. |
 | Windows | [MiKTeX](https://miktex.org/download). When its installer asks, let it install missing packages on the fly (MiKTeX Console's Settings change it later): the first resume build then fetches them without stopping to ask. |
-| Linux | `sudo apt install texlive-latex-recommended texlive-latex-extra texlive-fonts-extra`, or your distribution's equivalent |
+| Linux | **Install LaTeX** on the page's Setup tab, or `uv run python scripts/install_latex.py`: TinyTeX in your home folder, with no password, as on a Mac. Or `sudo apt install texlive-latex-recommended texlive-latex-extra texlive-fonts-extra`, or your distribution's equivalent |
 
 The builders and `doctor.py` find LaTeX wherever it is (on `PATH`, in TinyTeX, in
 `/Library/TeX/texbin` or MiKTeX's own folder) and prefer a TeX that has every package the
@@ -490,8 +490,8 @@ Company boards and USAJOBS are not held to it, and a cluster without one keeps e
 ```
 
 **`contact.local.md` never syncs.** It is the only file holding
-personal contact details, which is what lets the repository stay scrubbed, so it is
-gitignored and has to be created once on each machine. `build_resume.py` stops with an
+personal contact details, and it is gitignored so they stay out of the repository. It
+has to be created once on each machine. `build_resume.py` stops with an
 explicit message if it is missing rather than emitting a resume addressed from
 `you@example.com`.
 
@@ -508,16 +508,19 @@ refuses any number in a letter that none of its cited sources contains.
 
 ### About the page
 
-Start it with Job Search on your Desktop, which the Mac installer makes, or on your phone
+Start it with Job Search on your Desktop, which the Mac and Windows installers make (on
+Windows in the Start menu too), or on your phone
 ([On your phone](#on-your-phone)), or with
 `start.command` (`start.cmd` on Windows) or `uv run ui/server.py`; starting it again while
-it is up opens the running page. Job Search runs it in the background through
+it is up opens the running page. On a Mac, Job Search runs it in the background through
 `ui/launch.sh`, on the first free port from 8765 (always 8765 once phone access is on,
-since launchd starts it there), and it stops by itself ten minutes after its last tab
-closes. When an update changes the page's own code, a page Job Search started
-has a **Restart now** button; one started in a terminal is stopped there with Ctrl+C and
-started again. If the page stops while a tab is open, the tab says so, and picks up by
-itself once the page is running again. Besides running the skills, it lets you
+since launchd starts it there). On Windows it runs `start.cmd` in a minimized window,
+always on port 8765. On both, it stops by itself ten minutes after its last tab closes.
+When an update changes the page's own code, a page Job Search started on a Mac has a
+**Restart now** button, which refuses while a run, an update or a backup is working. On Windows, close Job Search's window and open Job Search again;
+a page started in a terminal is stopped there with Ctrl+C and started again. If the page
+stops while a tab is open, the tab says so, and picks up by itself once
+the page is running again. Besides running the skills, it lets you
 read each digest and mark it (it writes the boxes back into the file), turn the marks
 into a `feedback.md` section and append it once nothing is left to settle, record where
 each application stands, run `doctor.py` and the posting fetch with their output live,
@@ -608,8 +611,9 @@ scrape them. Each is off until you turn it on under `sources` in `profile/filter
 and every scan prints a warning for each one it runs. Two things limit the risk and are
 not settings: nothing logs in, so no account of yours is involved, and each board runs at
 a fixed, polite pace, stopping for the rest of the run if the board starts refusing
-requests or, on every board but Indeed, if two queries in a row fail. LinkedIn is the touchiest: it fetches each
-posting's page and is capped at 40 queries a run. There is no proxy support, on purpose.
+requests or, on every board but Indeed, if two queries in a row fail. LinkedIn is the touchiest.
+LinkedIn, Glassdoor and ZipRecruiter also fetch each posting's page, at most 25 a query;
+LinkedIn is capped at 40 queries a run, the other two at 60. There is no proxy support, on purpose.
 Google Jobs is not offered: JobSpy lists it as currently unavailable.
 
 All four go through [JobSpy](https://github.com/speedyapply/JobSpy). With uv, install it
@@ -627,8 +631,9 @@ install can resolve to an old release whose `scrape_jobs()` takes different argu
 python -m pip install python-jobspy==1.4.1
 ```
 
-Either way, check it took with a five-result search for one of your clusters and
-metros:
+Either way, check it took by running one of your clusters in one metro. It asks all of
+that cluster's searches there, and once more nationwide if your filters look for remote
+work everywhere, and prints the first five results:
 
 ```bash
 python scripts/jobspy_source.py --clusters <cluster> --metros <metro> --sites indeed --limit 5
@@ -722,6 +727,10 @@ a setting missing or wrong the listener stays off and the page says why as it st
 answers only that address, with that secret, for that name, and no page on another site.
 The traffic between the two machines is plain HTTP.
 
+`BS_APPS_PAGE`, set in the same place, is the `https://` address of a page that lists your
+apps (`https://portal.example.org/`, say): the page for a wrong address then has an "All
+apps" button that leads there. Not set, or not `https://`, there is no such button.
+
 ### Backing up, and a second machine
 
 Your copy is a clone of the public template, so nothing in it leaves this machine until
@@ -742,7 +751,10 @@ git config pull.rebase true
 Pushing needs you signed in to GitHub on this machine, for example with GitHub's CLI
 (`gh auth login`). On a second machine, clone your private repository rather than the
 template, run `git config pull.rebase true` there too (git config does not sync), and
-start the page the same way.
+start the page the same way. Then press **Link to the template** once on its Setup tab,
+since a new clone knows only your own repository; until then there is no **Update**. From
+a terminal, that is
+`git remote add template https://github.com/BatteyS/BS-Job-Search.git`.
 
 From then on, the page's Setup tab backs it up. It lists the files of yours that changed
 since the last backup, and **Back up now** commits them, with a message you type saying
@@ -792,7 +804,8 @@ packages, the page says to start it again, which installs anything new.
 
 An update never forces a push and never rebases. If it would write over a change of
 yours that is not committed, or a change of yours conflicts with one of the template's,
-it stops, changes nothing, and names the files.
+it stops, names the files, and brings in nothing of the template's. What your other
+machine backed up comes first, so that may already be merged; the page says so.
 
 What **Update** does depends on how your copy was made:
 

@@ -162,7 +162,7 @@ def write_site(name: str, meta: dict, repo: str, get: dict, out: str) -> None:
     if os.path.isdir(site):
         shutil.rmtree(site)
     os.makedirs(site)
-    for file in ("app.js", "tokens.css", "style.css"):
+    for file in ("app.js", "sb-motion.js", "tokens.css", "style.css"):
         shutil.copy(os.path.join(HERE, file), site)
     with open(os.path.join(HERE, "index.html"), encoding="utf-8") as fh:
         page = fh.read()
@@ -189,7 +189,7 @@ def write_site(name: str, meta: dict, repo: str, get: dict, out: str) -> None:
 
 
 LANDING = """<!doctype html>
-<html lang="en" data-theme="auto">
+<html lang="en" data-theme="auto" data-motion>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -213,6 +213,7 @@ a:hover { color: var(--accent-hover); }
   background: var(--surface); color: var(--text); text-decoration: none;
   transition: border-color .15s, transform .15s; }
 .card:hover { border-color: var(--accent); color: var(--text); transform: translateY(-2px); }
+@media (prefers-reduced-motion: reduce) { .card { transition: none; } .card:hover { transform: none; } }
 .card b { font-size: 18px; letter-spacing: -.01em; }
 .card span { display: block; margin-top: 4px; color: var(--muted); font-size: 15px; }
 .button { display: inline-flex; align-items: center; min-height: 46px; padding: 0 22px;
@@ -220,6 +221,7 @@ a:hover { color: var(--accent-hover); }
   text-decoration: none; }
 .button:hover { background: var(--accent-fill-hover); color: var(--on-accent); }
 </style>
+<script src="sb-motion.js"></script>
 </head>
 <body>
 <main>
@@ -251,6 +253,7 @@ def write_landing(out: str, built: list[tuple[str, dict]]) -> None:
         tokens = Path(os.path.join(HERE, "tokens.css")).read_text(encoding="utf-8")
         fh.write(LANDING.replace("@TOKENS@", tokens).replace("@CARDS@", cards)
                  .replace("@REPO@", REPO_URL))
+    shutil.copy(os.path.join(HERE, "sb-motion.js"), out)
     # GitHub Pages runs Jekyll otherwise, which drops files whose names start with _.
     open(os.path.join(out, ".nojekyll"), "w", encoding="utf-8").close()
 

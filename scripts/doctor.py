@@ -140,8 +140,9 @@ def check_latex() -> None:
 
 
 def filters_problem(filters) -> str | None:
-    """None if filters.yaml has the shape the scan reads, else what is wrong. It
-    can load and still hold a list, or one word, where settings belong."""
+    """None if filters.yaml is as the scan reads it, else what is wrong. It can load
+    and still hold a list, or one word, where settings belong, or a remote mode or
+    a source the scan does not know."""
     if not isinstance(filters, dict):
         return "it holds no settings by name, such as `metros:`"
     for key in ("metros", "remote", "sources"):
@@ -150,6 +151,18 @@ def filters_problem(filters) -> str | None:
     for name, metro in (filters.get("metros") or {}).items():
         if not isinstance(metro or {}, dict):
             return f"`{name}` under `metros` holds no settings by name"
+    try:
+        from fetch_jobs import SOURCES
+        from scan_config import remote_mode
+    except ImportError:
+        return None                         # check_python() names the package
+    try:
+        remote_mode(filters)
+    except SystemExit as e:
+        return str(e)
+    unknown = sorted(set(map(str, filters.get("sources") or {})) - set(SOURCES))
+    if unknown:
+        return f"`sources` names {', '.join(unknown)}; the scan knows {', '.join(SOURCES)}"
     return None
 
 
@@ -161,6 +174,16 @@ def check_profile() -> dict:
     def draft(path: str) -> bool:
         with open(path, encoding="utf-8", errors="replace") as fh:
             return DRAFT in fh.read()
+
+    def unreadable(path: str) -> str:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                fh.read()
+        except UnicodeDecodeError:
+            return "it is not saved as UTF-8 text"
+        except OSError:
+            return "it cannot be opened"
+        return ""
     try:
         import yaml
     except ImportError:
@@ -186,6 +209,9 @@ def check_profile() -> dict:
     master = os.path.join(ROOT, "content/master.md")
     if not os.path.exists(master):
         report("MISSING", rel(master), "every resume fact lives here", setup)
+    elif unreadable(master):
+        report("MISSING", rel(master), unreadable(master),
+               "open it in a text editor and save it again with the encoding UTF-8")
     else:
         from build_resume import check_dates, master_format, normalize_sections, read_master
         front, entries, unread = read_master(master)
@@ -204,7 +230,8 @@ def check_profile() -> dict:
                        review)
             elif unread:
                 report("NOTE", rel(master), shape, "start each bullet with - [P1], - [P2], "
-                       "- [P3] or - [S], and each heading with # or ##")
+                       "- [P3] or - [S], and each heading with # or ##; a school's "
+                       "place is a line location: City, ST")
             else:
                 report("ok", rel(master), shape)
         except SystemExit as e:
@@ -256,7 +283,10 @@ def check_profile() -> dict:
             from fetch_jobs import ClusterMatcher
             ClusterMatcher(cfg)
             ids = [c["id"] for c in cfg.get("clusters") or []]
-            report("ok", rel(clusters), f"{len(ids)} clusters: {', '.join(ids)}")
+            if ids:
+                report("ok", rel(clusters), f"{len(ids)} clusters: {', '.join(ids)}")
+            else:
+                report("MISSING", rel(clusters), "it lists no clusters", setup)
         except (SystemExit, Exception) as e:                     # noqa: BLE001
             report("MISSING", rel(clusters), f"does not load: {str(e).splitlines()[0]}",
                    "fix the line it names")
@@ -312,7 +342,7 @@ def _creds(path: str, keys: tuple[str, ...], env: tuple[str, ...]) -> str | None
         c = None
     if not isinstance(c, dict):
         return f"{rel(path)} does not load"        # no more: the error could quote the key
-    bad = [k for k in keys if str(c.get(k, "")).strip().lower() in PLACEHOLDERS]
+    bad = [k for k in keys if str(c.get(k) or "").strip().lower() in PLACEHOLDERS]
     return f"{rel(path)} still has the example's {', '.join(bad)}" if bad else None
 
 
@@ -427,6 +457,7 @@ def run_checks(page: bool = True) -> list[dict]:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(f"Checking {ROOT} ({OS})\n")
     rows = run_checks()
 

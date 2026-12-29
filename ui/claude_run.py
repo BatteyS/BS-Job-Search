@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import glob
 import json
 import os
@@ -48,17 +49,22 @@ import usage  # noqa: E402
 
 ROOT = core.ROOT
 INDEX = os.path.join(ROOT, "data", "ui-runs.json")
+DIAGNOSTIC = ("[ede_diagnostic]", "[session_crash]")   # Claude Code's lines for itself
 
 # The files CLAUDE.md calls ground truth. settings.json has an `ask` rule for
 # each, which is what routes their edits to the card; this list only decides how
 # the card looks (the exact text, and no "always allow").
 GROUND_TRUTH = ("profile/profile.md", "content/master.md", "content/story.md")
+FACT_FOLDERS = {p.split("/")[0] for p in GROUND_TRUTH}
+# Commands that go to a folder, or write into one.
+MOVERS = re.compile(r"(?<![\w./-])(?:cd|pushd|cp|mv|rm|tee|install|rsync|ln)\s")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 # What a run must not change without asking: the code the pre-approved commands
 # run, what Claude Code and the page load, the tests, the installers, the two
 # LaTeX templates, what git ignores, git's own folder (its hooks and config run
-# when the page updates or backs up), and what `uv run` installs from. An
+# when the page updates or backs up), what `uv run` installs from, and the page's
+# own records (ui-remote.json says which account may open it from a phone). An
 # instruction hidden in a posting must not get past a card here. No skill writes
 # any of these.
 CODE_FOLDERS = ("scripts", "ui", "tests", ".claude", ".venv", ".git", ".github",
@@ -66,7 +72,8 @@ CODE_FOLDERS = ("scripts", "ui", "tests", ".claude", ".venv", ".git", ".github",
 CODE_FILES = ("CLAUDE.md", "CLAUDE.local.md", "install.sh", "install.ps1", "start.command",
               "start.cmd", "pyproject.toml", "uv.lock", "uv.toml", ".python-version",
               ".gitignore", ".mcp.json", "conftest.py", "Resume/LaTeX/template.tex",
-              "Resume/LaTeX/letter.tex")
+              "Resume/LaTeX/letter.tex", "data/ui-remote.json", "data/ui-runs.json",
+              "data/ui-usage.json")
 
 # The tools that run a command line. A card for one is judged by what it says.
 SHELL_TOOLS = ("Bash", "PowerShell", "Monitor")
@@ -101,6 +108,10 @@ BUNDLED = "the Agent SDK's own copy"
 # the page to show when it finds no Claude Code of the user's own.
 INSTALL = {"Windows": "irm https://claude.ai/install.ps1 | iex"}
 INSTALL_UNIX = "curl -fsSL https://claude.ai/install.sh | bash"
+# Where to run the commands the page shows, by system: they are PowerShell's on
+# Windows, and fail in cmd.exe.
+WHERE = {"Windows": "PowerShell (Start menu, type PowerShell)",
+         "Darwin": "Terminal on the Mac (in Applications, Utilities)"}
 
 # What a page started from inside a Claude Code session inherits from it.
 # server.main() takes these out of its own environment, since the SDK hands all
@@ -180,9 +191,14 @@ def install_command(system: str | None = None) -> str:
     return INSTALL.get(system or platform.system(), INSTALL_UNIX)
 
 
+def command_place() -> str:
+    return WHERE.get(platform.system(), "a terminal")
+
+
 def claude_status() -> dict:
     """What the page shows beside the skill buttons and on its Setup tab. When
-    Claude Code is not ready, `install` or `login` holds the one command to run.
+    Claude Code is not ready, `install` or `login` holds the one command to run,
+    and `where` says where.
     Only the SDK's own copy, not logged in, asks for an install rather than a
     login: the page is a front end to the user's own Claude Code."""
     try:
@@ -193,7 +209,7 @@ def claude_status() -> dict:
     cli, how = find_claude()
     if not cli:
         return {"available": False, "cli": None, "version": None, "reason": how,
-                "install": install_command()}
+                "install": install_command(), "where": command_place()}
     import subprocess
     version, logged_in, plan = "", None, None
     try:
@@ -205,10 +221,11 @@ def claude_status() -> dict:
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
         pass
     out = {"available": logged_in is not False, "cli": cli, "how": how,
-           "version": version, "logged_in": logged_in, "plan": plan, "reason": ""}
+           "version": version, "logged_in": logged_in, "plan": plan, "reason": "",
+           "where": command_place()}
     if logged_in is False and how == BUNDLED:
         out["install"] = install_command()
-        out["reason"] = (f"Claude Code is not installed. Install it in a terminal with "
+        out["reason"] = (f"Claude Code is not installed. Install it in {out['where']} with "
                          f"{out['install']}  then log in with: claude auth login")
     elif logged_in is False:
         out["login"] = login_command(cli)
@@ -222,18 +239,15 @@ def claude_status() -> dict:
 
 
 def child_env(env: dict | None = None) -> dict:
-    """What a run's environment sets. The SDK lays it over the page's own, so a
-    variable left out here still reaches the run (see PARENT_SESSION). Python runs with UTF-8 I/O
-    (as the page's own scripts do, ui/core.py), so a script the session runs from a
-    skill prints in UTF-8 whatever the platform's default is; a value already set
-    in the environment stays."""
+    """What a run's environment sets. The SDK lays it over the page's own, so the
+    rest of that reaches the run too (see PARENT_SESSION). Python runs with UTF-8
+    I/O (as the page's own scripts do, ui/core.py), so a script the session runs
+    from a skill prints in UTF-8 whatever the platform's default is; a value
+    already set in the environment stays."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items()
-           if not k.startswith("CLAUDE_CODE") and k != "CLAUDECODE"}
-    out["CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL"] = "true"
-    out.setdefault("PYTHONUTF8", "1")
-    out.setdefault("PYTHONIOENCODING", "utf-8")
-    return out
+    return {"CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "true",
+            "PYTHONUTF8": env.get("PYTHONUTF8", "1"),
+            "PYTHONIOENCODING": env.get("PYTHONIOENCODING", "utf-8")}
 
 
 # ------------------------------------------------------------------ prompts
@@ -308,7 +322,7 @@ def tool_summary(name: str, input_data: dict) -> str:
     if name in ("Bash", "PowerShell", "Monitor"):
         return str(input_data.get("command", ""))[:200]
     if name in EDIT_TOOLS + ("Read",):
-        return rel_to_root(input_data.get("file_path", ""))
+        return rel_to_root(input_data.get("file_path") or input_data.get("notebook_path"))
     if name == "Skill":
         return str(input_data.get("skill", ""))
     if name in ("Glob", "Grep"):
@@ -316,6 +330,25 @@ def tool_summary(name: str, input_data: dict) -> str:
     if name == "AskUserQuestion":
         return "a question for you"
     return json.dumps(input_data)[:200]
+
+
+def _said(errors) -> tuple[str, str]:
+    """(the reason a turn failed, what was only logged) from the errors of a
+    result. A line of Claude Code's own diagnostics is never shown, and what
+    follows one is errors it had logged by itself: not the reason."""
+    said, logged = [], []
+    into = said
+    for e in map(str, errors or []):
+        if e.lstrip().startswith(DIAGNOSTIC):
+            into = logged
+        else:
+            into.append(e)
+    return "; ".join(said), "; ".join(logged)
+
+
+def _why(said: str, logged: str, cli: str | None = None) -> str:
+    """The message for a failed turn: only the reason itself decides on a hint."""
+    return _explain(said, cli) + (f" (Claude Code logged: {logged})" if logged else "")
 
 
 def events_from(msg) -> list[dict]:
@@ -345,8 +378,13 @@ def events_from(msg) -> list[dict]:
                                 "ok": not bool(block.is_error),
                                 "excerpt": _excerpt(block.content)})
     elif kind == "ResultMessage":
-        # usage is this turn's; total_cost_usd is the session's so far.
+        # usage is this turn's; total_cost_usd is the session's so far. An error of
+        # Claude Code's own has its text in errors, with no result.
         u = getattr(msg, "usage", None) or {}
+        said = logged = ""
+        if getattr(msg, "is_error", False):
+            result = getattr(msg, "result", "")
+            said, logged = _said([result] if result else getattr(msg, "errors", None))
         out.append({"kind": "turn_end", "subtype": getattr(msg, "subtype", ""),
                     "is_error": bool(getattr(msg, "is_error", False)),
                     "num_turns": getattr(msg, "num_turns", None),
@@ -354,8 +392,7 @@ def events_from(msg) -> list[dict]:
                     "tokens": sum(int(u.get(k) or 0) for k in (
                         "input_tokens", "output_tokens", "cache_read_input_tokens",
                         "cache_creation_input_tokens")),
-                    "result": (getattr(msg, "result", "") or "")
-                    if getattr(msg, "is_error", False) else ""})
+                    "result": said, **({"logged": logged} if logged else {})})
     elif kind == "RateLimitEvent":
         info = getattr(msg, "rate_limit_info", None)
         if info is not None:
@@ -376,11 +413,22 @@ def _edited(tool_name: str, input_data: dict) -> str:
 
 def is_ground_truth(tool_name: str, input_data: dict) -> bool:
     """True for an edit to one of the GROUND_TRUTH files, or a command that names
-    one, in any case, as _guarded() reads them."""
+    one, in any case, as _guarded() reads them. Their folder alone counts where a
+    command goes there or writes there (MOVERS): after `cd content` it can write
+    the file by its bare name."""
     if tool_name not in SHELL_TOOLS:
         return _edited(tool_name, input_data).lower() in GROUND_TRUTH
-    return any(p.lower() in GROUND_TRUTH
-               for p in _named(str(input_data.get("command") or "")))
+    command = str(input_data.get("command") or "")
+    return (any(_names_facts(p.lower()) for p in _named(command))
+            or any(p.lower() in FACT_FOLDERS for part in re.split(r"[;&|\n]+", command)
+                   if MOVERS.search(part) for p in _named(part)))
+
+
+def _names_facts(rel: str) -> bool:
+    """True if `rel`, a lowercase path from the project root, is a GROUND_TRUTH
+    file or a pattern in its folder that covers it (content/*.md)."""
+    return rel.split("/")[0] in FACT_FOLDERS and any(
+        fnmatch.fnmatchcase(p, rel) for p in GROUND_TRUTH)
 
 
 def _guarded(rel: str, folder_alone: bool = False) -> bool:
@@ -446,7 +494,7 @@ def make_card(tool_name: str, input_data: dict, suggestions: list | None = None)
     card["code"] = is_code(tool_name, input_data)
     card["guard"] = card["code"] or is_ground_truth(tool_name, input_data)
     if tool_name in EDIT_TOOLS:
-        card["file"] = rel_to_root(input_data.get("file_path", ""))
+        card["file"] = card["summary"]
     # Only a rule the page may write back (to .claude/settings.local.json)
     # is offered as "always". A guarded file never is, and neither is a command:
     # even the exact same one can do something else later, once a file it runs or
@@ -492,10 +540,14 @@ def load_index() -> list[dict]:
 
 
 def save_index(entries: list[dict]) -> None:
+    """Keep the last 50 runs, and every run of the last seven days, which
+    usage.totals() adds up."""
     os.makedirs(os.path.dirname(INDEX), exist_ok=True)
+    week = time.time() - 7 * 86400
+    kept = [e for e in entries[:-50] if (e.get("started") or 0) >= week] + entries[-50:]
     with _index_lock:
         with open(INDEX + ".tmp", "w", encoding="utf-8") as fh:
-            json.dump(entries[-50:], fh, indent=1)
+            json.dump(kept, fh, indent=1)
         os.replace(INDEX + ".tmp", INDEX)
 
 
@@ -649,6 +701,9 @@ class ClaudeRun:
             self.status = status
             self.updated = time.time()
         self._emit("status", status=status)
+        self._save()
+
+    def _save(self) -> None:
         with _index_lock:     # the status as it is now: another thread may have changed it
             index_upsert({"id": self.id, "skill": self.name, "session_id": self.session_id,
                           "started": self.started, "status": self.status,
@@ -712,10 +767,12 @@ class ClaudeRun:
 
     async def _drain(self, client) -> bool:
         """Read one turn. Returns False when the run is over."""
+        ended = False
         async for msg in client.receive_response():
             for ev in events_from(msg):
-                if ev["kind"] == "init" and ev.get("session_id"):
+                if ev["kind"] == "init" and ev.get("session_id") not in (None, "", self.session_id):
                     self.session_id = ev["session_id"]
+                    self._save()     # now: a page that ends in this turn can pick it up again
                 if ev["kind"] == "limits":
                     usage.record(ev["windows"], "run")
                 if ev["kind"] == "turn_end":
@@ -726,7 +783,8 @@ class ClaudeRun:
                         # A stopped turn ends in an error result: that is the
                         # stop working, not the run failing.
                         if not self._stopping:
-                            self._emit("error", message=_explain(ev["result"], self.cli_path))
+                            self._emit("error", message=_why(
+                                ev["result"], ev.get("logged", ""), self.cli_path))
                         self._emit(**ev)
                         if not self._stopping:
                             self._set_status("failed")
@@ -734,8 +792,14 @@ class ClaudeRun:
                     self._emit(**ev)
                     if not self._stopping:
                         self._set_status("idle")
+                    ended = True
                     continue
                 self._emit(**ev)
+        if not ended and not self._stopping:   # Claude Code quit, with no error of its own
+            self._emit("error", message="Claude Code ended in the middle of the turn. Pick this "
+                                        "run up again from Past runs in the Runs tab.")
+            self._set_status("failed")
+            return False
         return not self._stopping
 
     async def _can_use_tool(self, tool_name: str, input_data: dict, context):
@@ -774,11 +838,12 @@ class ClaudeRun:
 
 def login_command(cli: str | None) -> str:
     """The command that logs this binary in, as the user would type it. A copy
-    inside the Claude desktop app is not on PATH, so `claude` alone would fail."""
+    inside the Claude desktop app is not on PATH, so `claude` alone would fail.
+    PowerShell runs a quoted path only after an `&`."""
     on_path = shutil.which("claude")
     if not cli or (on_path and os.path.realpath(on_path) == os.path.realpath(cli)):
         return "claude auth login"
-    return f'"{cli}" auth login'
+    return ("& " if platform.system() == "Windows" else "") + f'"{cli}" auth login'
 
 
 # The plan's usage windows, as a failed turn names the one that is used up.
@@ -830,13 +895,20 @@ def _explain(result_text: str, cli: str | None = None) -> str:
     text = result_text or ""
     low = text.lower()
     said = f" (Claude Code said: {text.strip()})" if text.strip() else ""
-    if "not logged in" in low:
-        return ("Claude Code is not logged in. Run this once in a terminal; it opens your "
-                f"browser to sign in: {login_command(cli)}  (with an Anthropic Console account: "
-                f"{login_command(cli)} --console). The Claude desktop app's own login does not "
-                "carry over to it.")
-    limit = limit_reached()
-    if limit or ("limit" in low and any(w in low for w in ("usage", "reached", "rate"))):
+    if "not logged in" in low or "please run /login" in low:
+        return ("Claude Code is not logged in, or its login has expired. Run this once in "
+                f"{command_place()}; it opens your browser to sign in: {login_command(cli)}  "
+                f"(with an Anthropic Console account: {login_command(cli)} --console). "
+                "The Claude desktop app's own login does not carry over to it." + said)
+    # A window can be full while a run on another model fails for a reason of its
+    # own, so only an error that speaks of the plan's limit is put down to one: not
+    # a cap on spending, fast mode's own limit, or an account out of usage credits.
+    worded = ("limit" in low and any(w in low for w in ("usage", "reached", "rate", "hit your"))
+              and not any(k in low for k in ("not your usage limit", "context limit",
+                                             "spend limit", "fast limit")))
+    out = "out of extra usage" in low or ("out of usage" in low and "out of usage credits" not in low)
+    limit = limit_reached() if worded or out else ""
+    if limit or worded:
         return ((limit or "Your Claude plan's usage limit is reached.")
                 + " Once it resets, pick this run up again from Past runs in the Runs tab; "
                 "the header shows how much of the plan is used." + said)
@@ -874,7 +946,7 @@ def check_usage() -> dict:
     cli, how = find_claude()
     if not cli:
         raise FileNotFoundError(how)
-    from claude_agent_sdk import ClaudeAgentOptions, query
+    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKError, query
     options = ClaudeAgentOptions(cwd=ROOT, cli_path=cli, env=child_env(), setting_sources=[],
                                  allowed_tools=[], max_turns=1,
                                  extra_args={"no-session-persistence": None})
@@ -886,10 +958,14 @@ def check_usage() -> dict:
                 text = getattr(msg, "result", "") or ""
         return text
 
-    text = asyncio.run(ask())
+    try:
+        text = asyncio.run(ask())
+    except ClaudeSDKError as exc:     # as when it is not logged in
+        raise ValueError(_why(*_said(getattr(exc, "errors", None) or [exc]), cli)) from exc
     found = usage.from_usage_text(text)
     first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
     if not found:
-        raise ValueError(_explain(text, cli) if "Not logged in" in text else
+        signed_out = re.search("not logged in|please run /login", text, re.I)
+        raise ValueError(_explain(text, cli) if signed_out else
                          f"/usage gave no usage windows: {first or 'no answer'}")
     return usage.record(found, "check", note=first)

@@ -25,6 +25,7 @@ TEXT = """You are currently using your subscription to power your Claude Code us
 Current session: 71% used · resets Nov 3 at 1:39pm (America/Chicago)
 Current week (all models): 36% used · resets Nov 7 at 10:59pm (America/Chicago)
 Current week (Opus): 52% used · resets Nov 7 at 10:59pm (America/Chicago)
+Current week (Sonnet only): 40% used
 
 What's contributing to your usage?
 """
@@ -52,6 +53,7 @@ def test_the_usage_command_is_read():
     assert w["five_hour"]["used"] == 0.71
     assert w["five_hour"]["resets_at"] == chicago(2026, 11, 3, 13, 39)
     assert w["seven_day"]["used"] == 0.36 and w["seven_day_opus"]["used"] == 0.52
+    assert w["seven_day_sonnet"]["used"] == 0.4 and len(w) == 4
     assert usage.from_usage_text("You are using an API key", now=NOV_3) == {}
 
 
@@ -66,6 +68,8 @@ def test_reset_times_land_ahead_of_now():
 def test_the_latest_windows_are_kept_and_reset_ones_read_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(usage, "USAGE", str(tmp_path / "ui-usage.json"))
     assert usage.windows() == {}
+    (tmp_path / "ui-usage.json").write_text(     # an older page's second name
+        '{"windows": {"seven_day_sonnet_only": {"used": 0.4}}}', encoding="utf-8")
     usage.record({"five_hour": {"used": 0.7, "resets_at": 1000}}, "run")
     usage.record({"seven_day": {"used": 0.36, "resets_at": 5000}}, "check", note="subscription")
     data = usage.load()
@@ -73,6 +77,22 @@ def test_the_latest_windows_are_kept_and_reset_ones_read_zero(tmp_path, monkeypa
     w = usage.windows(now=2000)
     assert w["five_hour"] == {"used": 0.0, "resets_at": 1000, "reset": True}
     assert w["seven_day"]["used"] == 0.36
+
+
+def test_a_report_without_numbers_keeps_the_known_share(tmp_path, monkeypatch):
+    monkeypatch.setattr(usage, "USAGE", str(tmp_path / "ui-usage.json"))
+    bare = {"used": None, "resets_at": None, "status": "allowed"}
+
+    def after(new):
+        usage.record({"five_hour": {"used": 0.9, "resets_at": 5000, "status": None}}, "check")
+        usage.record({"five_hour": new}, "run")
+        return usage.windows(now=2000)["five_hour"]
+    assert after(bare) == {"used": 0.9, "resets_at": 5000, "status": "allowed"}
+    assert after({**bare, "resets_at": 5060})["used"] == 0.9     # /usage said a minute less
+    assert after({**bare, "resets_at": 23000})["used"] is None   # the next window
+    assert after({**bare, "used": 0.0})["used"] == 0.0           # a real number always counts
+    after(bare)
+    assert usage.windows(now=6000)["five_hour"]["used"] == 0.0   # and it still resets
 
 
 def test_the_pages_runs_are_added_up():

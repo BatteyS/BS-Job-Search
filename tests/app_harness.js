@@ -36,10 +36,13 @@ class Node {
   }
   append(...nodes) { this.put(this.kids.length, nodes); }
   prepend(...nodes) { this.put(0, nodes); }
+  before(...nodes) { this.parent.put(this.parent.kids.indexOf(this), nodes); }
   after(...nodes) { this.parent.put(this.parent.kids.indexOf(this) + 1, nodes); }
   replaceChildren(...nodes) { this.kids = []; this.append(...nodes); }
   remove() { if (this.parent) this.parent.kids = this.parent.kids.filter(n => n !== this); this.parent = null; }
+  get childNodes() { return this.kids; }
   get firstElementChild() { return this.kids.find(n => n.kids); }
+  get nextElementSibling() { const k = this.parent.kids; return k.slice(k.indexOf(this) + 1).find(n => n.kids) || null; }
   get childElementCount() { return this.kids.filter(n => n.kids).length; }
   get textContent() { return this.kids.map(n => n.kids ? n.textContent : n).join(""); }
   set textContent(t) { this.kids = [t]; }
@@ -56,16 +59,19 @@ class Node {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   addEventListener(type, fn) { this.on[type] = fn; }
   removeEventListener() {}
+  focus() {}
+  blur() {}
   click() { this.on.click({ target: this, currentTarget: this, preventDefault() {} }); }
   getBoundingClientRect() { return { top: 0 }; }
 }
 
 // A page opened at `host`. `routes` answers "METHOD /path", or the path for a
-// GET: a value, or a function that may throw as fetch does.
-function open(host, hash, routes, kept = {}) {
+// GET: a value, a number for an error's status, or a function that may throw as
+// fetch does.
+function open(host, hash, routes, kept = {}, html = read("index.html")) {
   const document = new Node("document");
   let at = document;
-  for (const [, end, tag, attrs] of read("index.html").matchAll(/<(\/?)([a-z][a-z0-9]*)([^>]*)>/g)) {
+  for (const [, end, tag, attrs] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)([^>]*)>/g)) {
     if (end) { at = at.parent; continue; }
     const n = new Node(tag);
     for (const [, k, v] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) n.setAttribute(k, v);
@@ -78,12 +84,13 @@ function open(host, hash, routes, kept = {}) {
     asked.push(`${method} ${path}`);
     let v = routes[`${method} ${path}`] ?? routes[path];
     if (typeof v === "function") v = await Promise.race([v(body), new Promise((_, no) => { if (signal) signal.addEventListener("abort", () => no(new Error("aborted"))); })]);
+    if (typeof v === "number") return { ok: false, status: v, statusText: "Bad Gateway", headers: { get: () => null }, json: async () => { throw new Error("not json"); } };
     return { ok: v !== undefined, status: v === undefined ? 404 : 200, headers: { get: k => k === "content-type" ? "json" : null }, json: async () => structuredClone(v ?? {}) };
   };
   const context = vm.createContext({
-    document, fetch, console, clearTimeout, AbortController, addEventListener: (type, fn) => { heard[type] = fn; }, removeEventListener() {}, setInterval() {}, scrollTo() {},
+    document, fetch, console, clearTimeout, AbortController, addEventListener: (type, fn) => { heard[type] = fn; }, removeEventListener() {}, setInterval() {}, clearInterval() {}, scrollTo() {},
     setTimeout: (fn, ms) => setTimeout(fn, ms / 200),
-    location: host.endsWith(".ts.net") ? { hostname: host, protocol: "https:", origin: `https://${host}:8443`, hash } : { hostname: host, protocol: "http:", origin: `http://${host}`, hash }, matchMedia: () => ({ matches: false }),
+    location: Object.assign(host.endsWith(".ts.net") ? { hostname: host, protocol: "https:", origin: `https://${host}:8443`, hash } : { hostname: host, protocol: "http:", origin: `http://${host}`, hash }, { replace(url) { this.hash = url; } }), matchMedia: () => ({ matches: false }),
     localStorage: { getItem: k => kept[k] || null, setItem: (k, v) => { kept[k] = v; }, removeItem: k => { delete kept[k]; } },
     navigator: { serviceWorker: { register: async () => {}, addEventListener() {}, controller: { postMessage: m => posted.push(m) } } },
     EventSource: class { constructor(url) { this.on = {}; streams.push(url); sources.push(this); } addEventListener(type, fn) { this.on[type] = fn; } close() {} },
@@ -299,12 +306,359 @@ const bad = card => card.querySelectorAll(".bad").filter(c => !c.hidden).map(c =
   answer(); await wait(150);
   seen.addedMeanwhile = [bodies, JSON.parse(both["bs-job-search.outbox"])];
 
+  // A phone's saved page from before the skip link, with today's app.js.
+  const old = open("mac.example", "#digests", routes, {}, read("index.html").replace(/<a class="skip-link"[^>]*>[^<]*<\/a>/, ""));
+  await wait();
+  seen.oldPage = [old.one(".skip-link"), rows(old, "#digest-list").length];
+
   const md = text => mac.run(`markdown(${JSON.stringify(text)})`);
-  seen.lists = ["Pick one:\n1. Keep it\n2. Drop it", "3. c\n4. d", "- a\n  - b\n    more\n    1. c\n- [x] d", "1. a\n- b"].map(md);
+  seen.lists = ["Pick one:\n1. Keep it\n2. Drop it", "3. c\n4. d", "- a\n  - b\n    more\n    1. c\n- [x] d", "1. a\n- b", "- one\u2028two"].map(md);
   const hrefs = text => [...md(text).matchAll(/href="([^"]*)"/g)].map(m => m[1]);
   seen.hrefs = ["See https://a.com/job.", "https://a.com/c, or (https://a.com/d).", "https://a.com/?x=1&y=2; then", "https://a.com/?x&",
     "[x](https://a.com/foo_(bar))", "https://a.com/foo_(bar)!", "https://a.com/v1.2/x"].map(hrefs);
   seen.table = md("| a | b | \n|---|---| \n| 1 | 2 | ");
+  // Two pieces of code with stars on one line, and bold around a piece of code.
+  seen.code = ["Covers `profile/**` and `content/**`.", "**Use `a` now**, not `*b*` <0>"].map(md);
+
+  // An edit that changes every place where the text stands, and one that does not.
+  seen.editCards = [true, false].map(all => mac.run(`cardView("r1", { card_kind: "permission", tool: "Edit", guard: true, file: "f", input: { old_string: "x", new_string: "y", replace_all: ${all} } })`)
+    .querySelectorAll(".label").map(n => n.textContent));
+
+  // The Profile tab opened before Set up has run: then its files are written.
+  let written = false;
+  const fresh = open("127.0.0.1", "#profile", { ...routes, "/api/profile": () => [{ path: "a.md", exists: written, about: "facts" }] });
+  await wait();
+  const fileItem = () => { const b = fresh.one("#profile-list .item"); return [b.textContent, !!b.disabled]; };
+  seen.written = [fileItem()];
+  written = true;
+  fresh.run('attachRun({ id: "r1", kind: "claude", name: "setup", status: "running", started: 1 }, true)');
+  await wait();
+  seen.written.push(fileItem());
+
+  // Only the proxy answers a tick, first one made now, then one that waited here.
+  const proxied = { ...routes, "/api/health": { started: 1 }, ["PUT " + path]: 502 };
+  const ticked = open("mac.example", "#digests", proxied);
+  await wait();
+  const tickBox = ticked.one(".entry").querySelectorAll("input")[0];
+  tickBox.checked = true; tickBox.onchange(); await wait();
+  const queue = p => p.run("outbox.map(o => [o.path, !!o.conflict])").map(o => [...o]);
+  seen.proxied = [tickBox.checked, queue(ticked), ticked.one(".entry").classList.contains("waiting")];
+  const waited = open("mac.example", "#digests", proxied, { "bs-job-search.outbox": JSON.stringify([{ id: "a", ...away(1) }]) });
+  await wait(100);
+  seen.proxied.push(waited.asked.includes("PUT " + path), queue(waited));
+
+  // Runs opened with one skill working, and an ended one that is read late.
+  const turns = ["running", "idle", "done"].map((status, i) => ({ i, kind: "status", status }));
+  let lateRun;
+  const pair = open("127.0.0.1", "#runs", { ...routes,
+    "/api/runs": [{ id: "new", kind: "claude", name: "scan", status: "running", started: 2 }, { id: "old", kind: "claude", name: "setup", status: "done", started: 1 }],
+    "/api/runs/new": { status: "running", output: [] },
+    "/api/runs/old": () => new Promise(r => { lateRun = () => r({ status: "done", output: turns }); }) });
+  await wait(); lateRun(); await wait();
+  const skillState = () => [(pair.one("#run-active") || { textContent: null }).textContent, !!pair.one("#run-commands .skill").disabled];
+  seen.stillWorking = [skillState()];
+  pair.sources.at(-1).on.done({ data: "done" }); await wait();
+  seen.stillWorking.push(skillState());
+
+  // Runs opened while the Mac is away, which then answers. Then a blip, with a
+  // posting half typed in the list.
+  let up = false;
+  const reached = value => () => { if (!up) throw new Error("away"); return value; };
+  const nap = open("mac.example", "#runs", { ...routes, "/api/health": reached({ started: 1 }), "/api/commands": reached(routes["/api/commands"]),
+    "/api/skills": [{ name: "tailor", label: "Tailor", about: "", needs: "text" }], "/api/runs": [], "/api/claude/runs": [] });
+  await wait();
+  const list = () => nap.one("#run-commands").textContent;
+  seen.napped = [list().includes("away")];
+  up = true; nap.run("heartbeat()"); await wait();
+  seen.napped.push(list().includes("away"), list().includes("Tailor"));
+  nap.one("#run-commands .skill")?.onclick();
+  const posting = nap.one("#run-commands textarea");
+  if (posting) posting.value = "half a posting";
+  up = false; nap.run("heartbeat()"); await wait();
+  up = true; nap.run("heartbeat()"); await wait();
+  seen.napped.push(nap.run("serverGone"), nap.one("#run-commands textarea")?.value);
+
+  // A note the page could not take, on the Mac itself, and the same blip; then
+  // the note is saved, and what waited is redrawn once a field is left.
+  let there = true;
+  const answers = value => () => { if (!there) throw new Error("away"); return value; };
+  const noted = open("127.0.0.1", "#applications", { ...routes, "/api/health": answers({ started: 1 }), "/api/applications": answers(listing),
+    "PUT /api/applications/status": answers({ ...listing, folders: [{ ...listing.folders[0], roles: [{ ...role, note: "call back Friday" }] }] }) });
+  await wait(); noted.run("heartbeat()"); await wait();
+  const noteBox = () => noted.one("#app-view .note"), reads = () => noted.asked.filter(a => a === "GET /api/applications").length;
+  there = false; noted.run("heartbeat()"); await wait(100);
+  noteBox().value = "call back Friday"; noteBox().onblur(); await wait();
+  there = true; noted.run("heartbeat()"); await wait(100);
+  seen.unsavedNote = [noted.run("serverGone"), noteBox().value, reads()];
+  noteBox().onblur(); await wait();
+  noted.document.on.focusout({ target: noteBox() }); await wait();
+  seen.unsavedNote.push(reads());
+
+  // Setup's copy box, filled in while the check it started is under way; then
+  // Check now, whose answer is drawn.
+  let checked;
+  const copy = { layout: "linked", about: "", branch: "main", identity: true, checked: 0,
+    backup: { remote: true, url: "x", changes: ["a"], unpushed: 0, other: [], blocked: [] } };
+  const setup = open("127.0.0.1", "#setup", { ...routes, "/api/setup": { files: [], ready: false }, "/api/copy": copy,
+    "POST /api/copy/check": () => new Promise(r => { checked = () => r({ ...copy, checked: Date.now() / 1000 }); }) });
+  await wait();
+  const label = () => setup.one("#copy input");
+  label().value = "new stories";
+  checked(); await wait();
+  seen.copyBox = [label().value];
+  setup.all("#copy button").find(b => b.textContent === "Check now").click();
+  await wait(); checked(); await wait();
+  seen.copyBox.push(label().value, setup.one("#copy").textContent.includes("Checked just now"));
+
+  // A tick, then a reason, that the page refuses.
+  const full = open("127.0.0.1", "#digests", { ...routes, ["PUT " + path]: 500 });
+  await wait();
+  const [fullApply, fullSkip, fullWhy] = full.one(".entry").querySelectorAll("input");
+  fullApply.checked = true; fullApply.onchange(); await wait();
+  fullWhy.value = "too far"; fullWhy.onblur(); await wait();
+  seen.notSaved = [fullApply.checked, fullSkip.checked, fullWhy.value];
+
+  // A run ends while a digest is open: what the run wrote in it is drawn.
+  full.asked.length = 0;
+  full.run('attachRun({ id: "r1", kind: "claude", name: "tailor", status: "done", started: 1 }, false)'); await wait();
+  seen.digestAgain = full.asked.includes("GET /api/digests/2026-02-02");
+
+  // A status and a date changed by key: the first value on the way is not saved,
+  // the one there on leaving is. A press saves at once. The focus stays in the row.
+  const sent = [], steps = { ...listing, statuses: ["applied", "heard back"] };
+  const moved = { ...role, status: "applied", since: "2026-02-02", history: [{ date: "2026-02-02", status: "applied" }], moves: ["heard back"] };
+  const row = r => ({ ...steps, folders: [{ ...steps.folders[0], roles: [r] }] });
+  let now = role;
+  const keyed = open("127.0.0.1", "#applications", { ...routes, "/api/applications": () => row(now),
+    "PUT /api/applications/status": body => { const { status, date, undo } = JSON.parse(body); sent.push(status || date); now = undo ? role : moved; return row(now); } });
+  await wait();
+  const box2 = s => keyed.one("#app-view " + s);
+  const type = async (s, ...values) => {
+    keyed.document.activeElement = box2(s);
+    for (const v of values) { box2(s).onkeydown?.({ key: "x" }); box2(s).value = v; box2(s).onchange(); await wait(); }
+  };
+  const { focus, blur } = Node.prototype;
+  Node.prototype.blur = function () { keyed.document.activeElement = null; };
+  Node.prototype.focus = function () { keyed.document.activeElement = this; };
+  await type("select", "applied", "heard back");
+  seen.keyed = [[...sent]];
+  box2(".note").value = "half typed";
+  box2("select").onblur?.(); await wait();
+  seen.keyed.push([...sent], keyed.document.activeElement === box2("select"), box2(".note").value);
+  await type("[type=\"date\"]", "0001-01-05", "2026-01-15");
+  box2("[type=\"date\"]").onkeydown?.({ key: "Enter" }); await wait();
+  box2("select").onpointerdown?.(); box2("select").value = "heard back"; box2("select").onchange(); await wait();
+  seen.keyed.push([...sent]);
+
+  // Picked by pointer, a status or an Undo leaves the focus free, so the page
+  // redraws. One changed by key is saved when the page closes.
+  const redraws = async () => { keyed.asked.length = 0; keyed.run('refreshSoon("applications")'); await wait(); return keyed.asked.length; };
+  box2(".note").value = ""; box2(".note").onblur();
+  keyed.document.activeElement = box2("select"); box2("select").onpointerdown(); box2("select").value = "heard back"; box2("select").onchange(); await wait();
+  seen.pointed = [await redraws()];
+  const undo = keyed.all("#app-view button").at(-1);     // the only change: it takes its button along
+  keyed.document.activeElement = undo; undo.on.click({ detail: 1 }); await wait();
+  seen.pointed.push(await redraws());
+  sent.length = 0;
+  await type("select", "heard back");
+  seen.closed = [[...sent]];
+  keyed.heard.pagehide?.(); await wait();
+  seen.closed.push(sent);
+  Object.assign(Node.prototype, { focus, blur });
+
+  // One application on a server that keeps its history, as the tracker does: a
+  // change made on another last line than the one there is refused. `hold` keeps
+  // the answers back until answer() lets the oldest one go. While `away` nothing
+  // arrives or is answered, until the page gives up.
+  const tracked = async (days, note = "", host = "127.0.0.1") => {
+    const order = ["applied", "heard back", "interviewing", "offer"], t = { hold: false, refuse: false, asked: [], waiting: [] };
+    let history = days.map((date, i) => ({ date, status: order[i] })), kept = note;
+    const last = () => history.at(-1) || { date: "", status: "" };
+    const state = () => ({ ...listing, statuses: order, stage: Object.fromEntries(order.map((x, i) => [x, i + 1])),
+      folders: [{ ...listing.folders[0], roles: [{ ...role, history, note: kept, status: last().status || null, since: last().date || null, moves: order.slice(history.length) }] }] });
+    const put = async text => {
+      const c = JSON.parse(text);
+      if (t.away) await new Promise(() => {});
+      t.asked.push(c.undo ? "undo" : c.status || c.date || "note " + c.note);
+      const refused = t.refuse || c.expect_last !== `${last().date} ${last().status}`.trim();
+      if (!refused) {
+        if (c.undo) history = history.slice(0, -1);
+        if (c.status) history = [...history, { date: c.date || listing.today, status: c.status }];
+        else if (c.date) history = [...history.slice(0, -1), { ...last(), date: c.date }];
+        if ("note" in c) kept = c.note.trim();
+      }
+      const said = refused ? 500 : structuredClone(state());
+      if (t.hold) await new Promise(r => t.waiting.push(r));
+      if (t.lost) throw new Error("Failed to fetch");
+      return said;
+    };
+    const page = open(host, "#applications", { ...routes, "/api/health": { started: 1 }, "/api/applications": state, "PUT /api/applications/status": put });
+    await wait();
+    const at = s => page.one("#app-view " + s);
+    return Object.assign(t, { page, at, answer: async () => { t.waiting.shift()?.(); await wait(); }, held: () => history.map(h => `${h.date} ${h.status}`), note: () => kept,
+      undo: () => page.all("#app-view button").find(b => b.textContent === "Undo"),
+      go: s => { page.document.activeElement = at(s); },
+      key: (s, value) => { const f = at(s); f.onkeydown({ key: "x" }); f.value = value; f.oninput?.(); f.onchange?.(); },
+      leave: async s => { page.document.activeElement = null; at(s).onblur(); await wait(); } });
+  };
+  Node.prototype.blur = function () { this.onblur?.(); };
+  const DATE = "[type=\"date\"]", early = ["2026-01-05", "2026-01-10", "2026-01-15", "2026-01-20"];
+
+  // A date typed, then a click in the same field; a status by key, then the
+  // same; a date by Enter and then Tab. Each is saved once.
+  seen.clickedAgain = [];
+  for (const [s, value] of [[DATE, "2026-01-08"], ["select", "heard back"]]) {
+    const t = await tracked(early.slice(0, 1));
+    t.go(s); t.key(s, value); t.at(s).onpointerdown(); await t.leave(s);
+    seen.clickedAgain.push(t.asked);
+  }
+  const entered = await tracked(early.slice(0, 1));
+  entered.hold = true; entered.go(DATE); entered.key(DATE, "2026-01-08");
+  entered.at(DATE).onkeydown({ key: "Enter" }); entered.at(DATE).onkeydown({ key: "Tab" }); await entered.leave(DATE);
+  seen.clickedAgain.push(entered.asked);
+
+  // Safari says "change" for a date only after the field is left, and not at
+  // all when the page closes: "input" is what tells that it was typed.
+  seen.safari = [];
+  for (const closes of [false, true]) {
+    const t = await tracked(early.slice(0, 1)), f = t.at(DATE);
+    t.go(DATE); f.onkeydown({ key: "8" }); f.value = "2026-01-08"; f.on.input();
+    if (closes) t.page.heard.pagehide(); else { f.onblur(); f.onchange(); }
+    await wait();
+    seen.safari.push(t.asked);
+  }
+
+  // A phone whose Mac is away: the page gives up on the status, which waits on
+  // the phone, just before the Mac is back. The note made on it stays behind it.
+  const onPhone = await tracked(early.slice(0, 1), "", "mac.example.ts.net");
+  onPhone.away = true; onPhone.go("select"); onPhone.key("select", "heard back"); onPhone.leave("select"); await wait(5);
+  onPhone.at(".note").value = "call Friday"; onPhone.leave(".note"); await wait(5);
+  onPhone.away = false; await wait(200); onPhone.page.run("replaySoon(0)"); await wait();
+  seen.phoneOrder = [onPhone.asked, onPhone.held().map(h => h.slice(11)), onPhone.note(), onPhone.page.run("outbox.length")];
+
+  // A status by key, then a date: the answer comes while the date is typed.
+  const slowly = await tracked(early.slice(0, 1));
+  slowly.hold = true; slowly.go("select"); slowly.key("select", "heard back"); await slowly.leave("select");
+  const dateBox = slowly.at(DATE);
+  slowly.go(DATE); slowly.key(DATE, "0002-02-01");
+  await slowly.answer();
+  seen.typedOn = [slowly.at(DATE) === dateBox, slowly.at(DATE).value];
+  slowly.hold = false; slowly.key(DATE, "2026-02-01"); await slowly.leave(DATE);
+  seen.typedOn.push(slowly.held(), slowly.at(".app-row").classList.contains("unsaved"));
+
+  // A date only passed through on the way keeps the day the answer gives it.
+  const passed = await tracked(early.slice(0, 1));
+  passed.hold = true; passed.go("select"); passed.key("select", "heard back"); await passed.leave("select");
+  passed.go(DATE); passed.at(DATE).onkeydown({ key: "Tab" });
+  await passed.answer(); passed.hold = false; await passed.leave(DATE);
+  seen.typedOn.push(passed.held().at(-1), passed.at(DATE).value);
+
+  // The applications read again while a date is typed: the answer leaves it.
+  const reread = await tracked(early.slice(0, 1));
+  reread.page.run("loadApplications()"); reread.go(DATE); reread.key(DATE, "2026-01-08"); await wait();
+  seen.typedOn.push(reread.at(DATE).value);
+
+  // A status by key, then a click on Undo, answered while the button is down;
+  // and one so quick that the status is not answered yet.
+  seen.undone = [];
+  for (const quick of [false, true]) {
+    const t = await tracked(early.slice(0, 2));
+    t.hold = true; t.go("select"); t.key("select", "interviewing");
+    const button = t.undo();
+    t.page.heard.pointerdown?.({ button: 0, target: button }); await t.leave("select");
+    if (!quick) await t.answer();
+    const there = t.undo() === button;
+    t.page.heard.pointerup?.({}); if (there) button.on.click({ detail: 1 }); await wait();
+    const once = t.asked.length;
+    await t.answer(); await t.answer();
+    seen.undone.push([there, once, t.held()]);
+  }
+
+  // Enter held on Undo: the browser clicks again for each repeat not prevented.
+  const heldDown = await tracked(early);
+  Node.prototype.focus = function () { heldDown.page.document.activeElement = this; };
+  heldDown.page.document.activeElement = heldDown.undo();
+  for (let i = 0; i < 6; i++) {
+    const button = heldDown.page.document.activeElement;
+    let stopped = false;
+    button?.on?.keydown?.({ key: "Enter", repeat: i > 0, preventDefault() { stopped = true; } });
+    if (!stopped && button === heldDown.undo()) button.on.click({ detail: 0 });
+    await wait();
+  }
+  let tabStopped = false;
+  heldDown.undo().on.keydown({ key: "Tab", repeat: true, preventDefault() { tabStopped = true; } });
+  seen.heldUndo = [heldDown.held().length, tabStopped];
+  Node.prototype.focus = focus;
+
+  // A note with a space more at its end, then a status.
+  const spaced = await tracked(early.slice(0, 1), "old");
+  spaced.at(".note").value = "old "; await spaced.leave(".note");
+  spaced.go("select"); spaced.key("select", "heard back"); await spaced.leave("select");
+  seen.spaced = [spaced.asked, spaced.at(".app-row").classList.contains("unsaved")];
+
+  // A first status by key opens the date, where Tab then goes.
+  const firstOne = await tracked([]);
+  seen.firstStatus = [!!firstOne.at(DATE).disabled];
+  firstOne.go("select"); firstOne.key("select", "applied");
+  seen.firstStatus.push(!!firstOne.at(DATE).disabled);
+  await firstOne.leave("select"); firstOne.go(DATE); firstOne.key(DATE, "2026-01-08"); await firstOne.leave(DATE);
+  seen.firstStatus.push(firstOne.held());
+
+  // The page closes with a date typed and the status before it not answered.
+  const closing = await tracked(early.slice(0, 1));
+  closing.hold = true; closing.go("select"); closing.key("select", "heard back"); await closing.leave("select");
+  closing.go(DATE); closing.key(DATE, "2026-02-01"); closing.page.heard.pagehide(); await wait();
+  seen.closing = [closing.asked, closing.held()];
+  await closing.answer(); await closing.answer(); await closing.leave(DATE);
+  seen.closing.push(closing.asked.length);
+
+  // The same where the browser first gives up on the answer to the status.
+  const cut = await tracked(early.slice(0, 1));
+  cut.hold = cut.lost = true; cut.go("select"); cut.key("select", "heard back"); await cut.leave("select");
+  cut.go(DATE); cut.key(DATE, "2026-02-01"); await cut.answer(); cut.page.heard.pagehide(); await wait();
+  seen.closing.push(cut.held());
+
+  // A refused status: the date typed for it is not given to the one before, the
+  // error is shown, and the note made after it is still saved.
+  const no = await tracked(early.slice(0, 1));
+  no.hold = no.refuse = true; no.go("select"); no.key("select", "heard back"); await no.leave("select");
+  no.refuse = false; no.go(DATE); no.key(DATE, "2026-02-01"); await no.leave(DATE);
+  no.at(".note").value = "call back"; await no.leave(".note");
+  await no.answer(); await no.answer(); await no.answer();
+  seen.refusedFirst = [no.asked, no.held(), no.at("select").value, no.page.one("#status").classList.contains("err")];
+  Object.assign(Node.prototype, { focus, blur });
+
+  // The Applications tab drawn again on a phone, with a PDF open and the list
+  // unfolded: both stay, and a changed PDF is read again.
+  const pdfs = mtime => ({ ...listing, folders: [{ ...listing.folders[0], files: [{ ...doc("cv.pdf"), mtime }] }] });
+  let mtime = 1;
+  const reading = open("127.0.0.1", "#applications", { ...routes, "/api/health": { started: 1 }, "/api/applications": () => pdfs(mtime) });
+  await wait();
+  reading.run('NARROW.matches = true; openApplication("Acme"); setSide("applications", true)');
+  const frame = reading.one("#app-view iframe");
+  const drawnAgain = async () => { reading.run("loadApplications()"); await wait(); return reading.one("#app-view iframe") === frame; };
+  seen.redrawn = [frame.getAttribute("title"), await drawnAgain(), reading.one("#tab-applications").classList.contains("side-open"), reading.all("#app-view h2").length];
+  mtime = 2;      // built again on the same day, as long as before
+  seen.redrawn.push(await drawnAgain());
+
+  // A second click on a skill, and on a past run, opens no second form.
+  const twice = open("127.0.0.1", "#runs", { ...routes, "/api/runs": [], "/api/skills": [{ name: "tailor", label: "Tailor", about: "", needs: "text" }] });
+  await wait();
+  for (const b of [twice.one("#run-commands .skill"), twice.all("#run-commands .item").at(-1)]) { b.onclick(); b.onclick(); }
+  seen.forms = twice.all(".skill-form").length;
+
+  // A restart that takes over ten minutes, after which the page is started by hand.
+  let started = 1;
+  const late10 = open("127.0.0.1", "#digests", { ...routes, "/api/health": () => ({ started }), "POST /api/restart": {} });
+  await wait();
+  late10.run("var reloads = 0, now = Date.now; location.reload = () => { reloads++; }; restartPage()"); await wait(1);
+  late10.run("Date.now = () => now() + 11 * 60 * 1000"); await wait();
+  started = 2; late10.run("heartbeat()"); await wait();
+  seen.lateRestart = late10.run("reloads");
+
+  // Where to run a command, as the server says it; and by an older server.
+  seen.where = [{ install: "x" }, { login: "x" }, { plan: "free", login: "x" }].flatMap(s => ["PowerShell", undefined]
+    .map(where => mac.run(`claudeView(${JSON.stringify({ ...s, where })})`).map(n => n.textContent).join(" ").match(/PowerShell|Terminal on the Mac/)?.[0]));
 
   process.stdout.write(JSON.stringify(seen), () => process.exit());
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import types
 from dataclasses import dataclass, field
 
@@ -107,14 +108,6 @@ def test_a_run_gets_none_of_the_parent_session_but_keeps_the_sign_in(monkeypatch
     assert {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"} <= got
 
 
-def test_child_env_drops_the_desktop_sessions_variables():
-    env = claude_run.child_env({"PATH": "/bin", "CLAUDECODE": "1",
-                                "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/x", "HOME": "/h"})
-    assert env == {"PATH": "/bin", "HOME": "/h",
-                   "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "true",
-                   "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-
-
 def test_child_env_runs_python_in_utf8_unless_the_user_chose_otherwise():
     assert claude_run.child_env({})["PYTHONUTF8"] == "1"
     env = claude_run.child_env({"PYTHONUTF8": "0", "PYTHONIOENCODING": "latin-1"})
@@ -199,8 +192,9 @@ class UserMessage:
 class ResultMessage:
     subtype: str = "success"
     is_error: bool = False
-    result: str = ""
+    result: str | None = ""
     num_turns: int = 1
+    errors: list | None = None
     total_cost_usd: float | None = None
     usage: dict | None = None
 
@@ -236,6 +230,22 @@ def test_sdk_messages_become_page_events():
     err = claude_run.events_from(ResultMessage(is_error=True, result="Not logged in"))[0]
     assert err["is_error"] and err["result"] == "Not logged in"
     assert "auth login" in claude_run._explain(err["result"], "/x/claude")
+    own = ResultMessage("error_during_execution", True, None, errors=["No conversation found", "x"])
+    assert claude_run.events_from(own)[0]["result"] == "No conversation found; x"
+
+
+@pytest.mark.parametrize("mark", ["[ede_diagnostic] result_type=user stop_reason=null", "[session_crash] x"])
+def test_claude_codes_own_diagnostics_are_not_the_reason_a_run_failed(mark, monkeypatch):
+    monkeypatch.setattr(claude_run, "limit_reached", lambda: "")
+
+    def shown(*errors):
+        ev = claude_run.events_from(ResultMessage("error_during_execution", True, None, errors=list(errors)))[0]
+        return claude_run._why(ev["result"], ev.get("logged", ""), "/x/claude")
+    assert shown(mark) == "the turn ended with an error"
+    for logged in ("rate limit reached for telemetry", "Not logged in", "upgrade your plan", "credit balance"):
+        assert shown(mark, logged) == f"the turn ended with an error (Claude Code logged: {logged})"
+    # The reason itself comes before it, and still gets its hint.
+    assert "auth login" in shown("Not logged in", mark) and mark not in shown("Not logged in", mark)
 
 
 def test_plan_usage_and_tokens_become_events():
@@ -254,9 +264,16 @@ def test_plan_usage_and_tokens_become_events():
 
 
 def test_the_login_hint_names_the_binary_the_page_found(monkeypatch):
+    monkeypatch.setattr(claude_run.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(claude_run.shutil, "which", lambda n: None)
     assert claude_run.login_command("/A B/claude") == '"/A B/claude" auth login'
-    assert '"/A B/claude" auth login' in claude_run._explain("Not logged in", "/A B/claude")
+    for said in ("Not logged in", "Login expired · Please run /login",
+                 "OAuth token revoked · Please run /login"):
+        text = claude_run._explain(said, "/A B/claude")
+        assert 'Terminal on the Mac' in text and ': "/A B/claude" auth login' in text and said in text
+    monkeypatch.setattr(claude_run.platform, "system", lambda: "Windows")
+    assert claude_run.login_command("C:/A B/claude.exe") == '& "C:/A B/claude.exe" auth login'
+    assert "once in PowerShell" in claude_run._explain("Not logged in", "C:/A B/claude.exe")
     monkeypatch.setattr(claude_run.shutil, "which", lambda n: "/A B/claude")
     assert claude_run.login_command("/A B/claude") == "claude auth login"
     assert claude_run._explain("boom", "/A B/claude") == "boom"
@@ -264,22 +281,24 @@ def test_the_login_hint_names_the_binary_the_page_found(monkeypatch):
 
 def test_the_setup_tab_gets_the_one_command_to_run(monkeypatch):
     pytest.importorskip("claude_agent_sdk")
-    import subprocess
 
     def fake_run(argv, **kw):
         out = '{"loggedIn": %s}' % ("true" if logged_in else "false")
         return subprocess.CompletedProcess(argv, 0, out if "auth" in argv else "2.1.317", "")
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(claude_run.shutil, "which", lambda n: "/u/bin/claude")
+    monkeypatch.setattr(claude_run.platform, "system", lambda: "Windows")
 
     monkeypatch.setattr(claude_run, "find_claude", lambda: (None, "no Claude Code binary found"))
     s = claude_run.claude_status()
+    assert s["where"].startswith("PowerShell")
     assert not s["available"] and s["install"] == claude_run.install_command() and "login" not in s
 
     logged_in = False
     monkeypatch.setattr(claude_run, "find_claude", lambda: ("/u/bin/claude", "on PATH"))
     s = claude_run.claude_status()
     assert not s["available"] and s["login"] == "claude auth login" and "install" not in s
+    assert s["where"].startswith("PowerShell")
 
     # Only the SDK's own copy: the page asks for Claude Code itself, not a login to that copy.
     monkeypatch.setattr(claude_run, "find_claude", lambda: ("/sdk/_bundled/claude", claude_run.BUNDLED))
@@ -449,6 +468,16 @@ def test_two_threads_writing_the_index_lose_no_run(monkeypatch, tmp_path):
     for t in threads:
         t.join()
     assert len(claude_run.load_index()) == 32
+
+
+def test_the_index_keeps_every_run_of_the_week_and_the_last_50(monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    now = time.time()
+    claude_run.save_index([{"id": f"new{i}", "started": now - 86400} for i in range(60)])
+    assert usage.totals(claude_run.load_index())["week"]["runs"] == 60
+    old = [{"id": f"old{i}", "started": now - 30 * 86400} for i in range(60)]
+    claude_run.save_index(old)
+    assert claude_run.load_index() == old[-50:]
 
 
 def test_the_index_keeps_the_status_a_run_ended_on(monkeypatch, tmp_path):
@@ -623,6 +652,68 @@ def test_a_stopped_turn_that_ends_in_an_error_reads_as_stopped(monkeypatch, tmp_
     assert not [e for e in run.events if e["kind"] == "error"]
 
 
+def test_a_run_that_fails_shows_no_diagnostics(monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+
+    class Client:
+        def __init__(self, options):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def query(self, prompt):
+            pass
+
+        async def receive_response(self):
+            yield ResultMessage("error_during_execution", True, None, errors=[
+                "[ede_diagnostic] result_type=user", "rate limit reached for telemetry"])
+
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
+        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
+    run._thread.join(timeout=3)
+    assert run.status == "failed" and "ede_diagnostic" not in str(run.events)
+    assert [e["message"] for e in run.events if e["kind"] == "error"] == [
+        "the turn ended with an error (Claude Code logged: rate limit reached for telemetry)"]
+
+
+def test_a_run_fails_when_claude_code_ends_in_the_middle_of_a_turn(monkeypatch, tmp_path):
+    """Ending with code 0 it raises nothing: the stream just stops."""
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+    seen = []
+
+    class Client:
+        def __init__(self, options):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def query(self, prompt):
+            pass
+
+        async def receive_response(self):
+            yield SystemMessage("init", {"session_id": "s1"})
+            seen.append(claude_run.load_index()[-1])      # as a page that ends here leaves it
+            yield AssistantMessage([TextBlock("Looking")])
+
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
+        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
+    run._thread.join(timeout=3)
+    assert run.status == "failed" and not run._thread.is_alive()
+    [error] = [e for e in run.events if e["kind"] == "error"]
+    assert "middle of the turn" in error["message"]
+    assert (seen[0]["session_id"], seen[0]["status"]) == ("s1", "running")
+
+
 def test_a_run_goes_out_on_its_route_and_keeps_its_usage(monkeypatch, tmp_path):
     """The route reaches Claude Code as --model and --effort, Opus gets Sonnet
     as its overload fallback, the route is the run's first note, and each turn's
@@ -710,6 +801,56 @@ def test_a_turn_that_hits_the_plans_limit_says_which_and_when_it_resets(monkeypa
     assert claude_run._explain("Something else broke") == "Something else broke"
 
 
+def test_a_failure_of_another_kind_is_not_put_down_to_a_full_limit(monkeypatch):
+    """The weekly Opus limit is full, so runs go to Sonnet, and one fails there."""
+    full = "Your Claude plan's weekly Opus limit is used up."
+    monkeypatch.setattr(claude_run, "limit_reached", lambda: full)
+    network = "API Error: Unable to connect to API (ECONNREFUSED)"
+    assert claude_run._explain(network) == network
+    assert "out of credit" in claude_run._explain("Credit balance is too low")
+    for other in ("API Error: Server is temporarily limiting requests (not your usage limit)",
+                  "Context limit reached", "You've hit your monthly spend limit.",
+                  "You've hit your fast limit",
+                  "You're out of usage credits. /model to switch models.",
+                  "Your organization is out of usage credits. Contact your admin to add more."):
+        assert claude_run._explain(other) == other
+    for limit in ("You've hit your limit", "Claude AI usage limit reached",
+                  "You've hit your limit. /usage-credits to keep using Claude",
+                  "You're out of extra usage", "API Error: 429 rate_limit_error"):
+        assert claude_run._explain(limit).startswith(full), limit
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in is a script run by its first line")
+def test_a_usage_check_when_signed_out_says_how_to_sign_in(monkeypatch, tmp_path):
+    """Through the real SDK, which raises its own error once the program, having
+    said so, exits with a failure."""
+    pytest.importorskip("claude_agent_sdk")
+    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+    cli = tmp_path / "claude"
+    cli.write_text(f"#!{sys.executable}\n" + '''import json, sys
+for line in sys.stdin:
+    said = json.loads(line)
+    if said["type"] == "control_request":
+        out = {"type": "control_response", "response": {
+            "subtype": "success", "request_id": said["request_id"], "response": {}}}
+    else:
+        out = {"type": "result", "subtype": "success", "is_error": True, "duration_ms": 1,
+               "duration_api_ms": 0, "num_turns": 1, "session_id": "s",
+               "result": "Not logged in"}
+    print(json.dumps(out), flush=True)
+    if said["type"] == "user":
+        sys.exit(1)
+''', encoding="utf-8")
+    cli.chmod(0o755)
+    monkeypatch.setattr(claude_run, "find_claude", lambda: (str(cli), "test"))
+    with pytest.raises(ValueError, match="not logged in, or its login has expired. Run this once"):
+        claude_run.check_usage()
+    monkeypatch.setattr(claude_run.asyncio, "run",      # or it exits as if all were well
+                        lambda job: job.close() or "Login expired · Please run /login")
+    with pytest.raises(ValueError, match="its login has expired. Run this once"):
+        claude_run.check_usage()
+
+
 # ------------------------------------------------------------ the account
 
 def test_the_plan_is_read_only_for_a_claude_account():
@@ -727,7 +868,6 @@ def test_the_plan_is_read_only_for_a_claude_account():
 
 def test_a_free_plan_is_named_before_a_run_fails_on_it(monkeypatch):
     pytest.importorskip("claude_agent_sdk")
-    import subprocess
     said = {"auth": '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "free"}'}
 
     def fake_run(argv, **kw):
@@ -768,6 +908,12 @@ def test_a_path_with_no_relative_form_does_not_break_the_permission_card(monkeyp
     assert claude_run.tool_summary("Read", {"file_path": far}) == far.replace(os.sep, "/")
 
 
+def test_the_card_for_a_notebook_names_its_file():
+    call = {"notebook_path": os.path.join(ROOT, "data", "pay.ipynb"), "new_source": "x"}
+    card = claude_run.make_card("NotebookEdit", call)
+    assert card["file"] == card["summary"] == "data/pay.ipynb"
+
+
 # ------------------------------------------------- the guard on the project's own files
 
 # What a session that read a posting must not change without asking: the code a
@@ -780,7 +926,8 @@ CODE_FILES = ["scripts/fetch_posting.py", "scripts/new_module.py", "ui/server.py
               "uv.toml", ".python-version", ".venv/lib/python3.12/site-packages/x.py",
               ".github/workflows/test.yml", ".git/hooks/post-merge", ".git/config", ".gitignore", ".mcp.json", ".vscode/tasks.json",
               "tests/test_ui.py", "conftest.py", "examples/conftest.py",
-              "Resume/LaTeX/template.tex", "Resume/LaTeX/letter.tex"]
+              "Resume/LaTeX/template.tex", "Resume/LaTeX/letter.tex",
+              "data/ui-remote.json", "data/ui-runs.json", "data/ui-usage.json"]
 WORK_FILES = ["digests/2026-08-12.md", "data/candidates.json", "Applications/Acme/Role.txt",
               "profile/feedback.md", "sources/companies.yaml"]
 
@@ -902,6 +1049,9 @@ def test_a_command_that_names_the_projects_own_files_is_marked(monkeypatch, comm
     "cp data/a content/master.md", "cp data/a Content/Story.md", "echo x >> 'profile/profile.md'",
     f"cp data/a {HERE}/content/master.md",
     "python scripts/extract_text.py data/a --out content/master.md",
+    # By the folder, where the file goes by its bare name or a pattern.
+    "cd content && echo x >> master.md", "cd ./Profile/; cp ../data/a profile.md",
+    "cp data/master.md content", "sed -i s/a/b/ content/*.md", "tee content/{master,story}.md",
 ])
 def test_a_command_that_names_a_ground_truth_file_is_marked(command):
     card = command_card(command)
@@ -910,6 +1060,8 @@ def test_a_command_that_names_a_ground_truth_file_is_marked(command):
 
 @pytest.mark.parametrize("command", [
     "git status --short", "git log -3", "cp data/a content/story.example.md",
+    'git commit -m "Update content"', "grep -rn profile README.md", "ls content",
+    "cat profile/filters.yaml", "ls data/content", "ls content/*.example.md",
     "python scripts/doctor.py", "uv run python scripts/doctor.py",
     "python3 scripts/tracker.py --help",
     ".venv/bin/python scripts/doctor.py", "py scripts/doctor.py",

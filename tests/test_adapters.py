@@ -6,11 +6,13 @@ from __future__ import annotations
 import json
 
 import pytest
+import yaml
 
 import helpers  # noqa: F401  -- puts scripts/ on the path
 import adzuna_source
 import ats_adapters
 import detect_ats
+import probe_workday
 import usajobs_source
 
 PLACES = {"metros": {"boston": {"penalty": 0, "states": ["MA"], "cities": ["boston"]}}}
@@ -39,9 +41,31 @@ def web(monkeypatch):
 
 def listed(web, ats: str, answer) -> ats_adapters.Job:
     web(lambda url, data: answer)
-    jobs, ok, _ = ats_adapters.list_board({"name": "Acme", "ats": ats, "token": "acme"})
+    jobs, ok = ats_adapters.list_board({"name": "Acme", "ats": ats, "token": "acme"})
     assert ok and len(jobs) == 1
     return jobs[0]
+
+
+# ------------------------------------------------------------- HTML to text
+
+
+@pytest.mark.parametrize("markup, text", [
+    # A less-than sign is text, as it is, escaped once, and in escaped HTML.
+    ("Under <5 years is fine.\nPay: $90,000\nOver >10 MW",
+     "Under <5 years is fine.\nPay: $90,000\nOver >10 MW"),
+    ("<p>Under &lt;5 years</p><p>Over &gt;10 MW</p>", "Under <5 years\n Over >10 MW"),
+    ("<p>Under &lt;five years</p><p>Over &gt; ten MW</p>", "Under <five years\n Over > ten MW"),
+    ("&lt;p&gt;Under &amp;lt;5 years&lt;/p&gt;&lt;p&gt;Over &amp;gt;10 MW&lt;/p&gt;",
+     "Under <5 years\n Over >10 MW"),
+    # Tags go, however often they were escaped, and so do comments and styles.
+    ("&amp;lt;p&amp;gt;One &amp;amp; two&amp;lt;/p&amp;gt;", "One & two"),
+    ("Needs<br>&lt;ul&gt;&lt;li&gt;One&lt;/li&gt;&lt;/ul&gt;", "Needs\n One"),
+    ("<!DOCTYPE html><!-- note --><style>p {}</style><o:p>One</o:p>", "One"),
+    ("&lt;div class=&quot;x&quot;&gt;R&amp;amp;D", "R&D"),
+    (None, ""),
+])
+def test_tags_go_and_less_than_signs_stay(markup, text):
+    assert ats_adapters.strip_html(markup) == text
 
 
 # ------------------------------------------------------------------- lever
@@ -192,16 +216,18 @@ def workday_pages(total: int, fails_at: int | None = None, **fields):
 ])
 def test_workday_jobs_in_several_cities_keep_the_one_in_their_address(web, path, place):
     web(workday_pages(1, locationsText="2 Locations", externalPath=path))
-    (j,), _, _ = ats_adapters.list_board(WORKDAY)
+    (j,), _ = ats_adapters.list_board(WORKDAY)
     assert j.location_raw == ("2 Locations | " + place if place else "2 Locations")
     assert ats_adapters.places_hidden(j)
     found = resolver().resolve(j.location_raw)
     assert (found[0] if found else None) == ("boston" if place and "Boston" in place else None)
+    web(workday_pages(1, locationsText=None, externalPath=path))
+    assert ats_adapters.list_board(WORKDAY)[0][0].location_raw == (place or "")
 
 
 def test_the_workday_posting_names_every_city(web):
     web(workday_pages(1, locationsText="2 Locations"))
-    (j,), _, _ = ats_adapters.list_board(WORKDAY)
+    (j,), _ = ats_adapters.list_board(WORKDAY)
     web(lambda url, data: {"jobPostingInfo": {"jobDescription": "Text.", "location": "Denver, CO",
                                               "additionalLocations": ["Boston, MA", None]}})
     ats_adapters.fetch_detail(j)
@@ -217,7 +243,7 @@ def test_the_workday_posting_names_every_city(web):
 ])
 def test_a_workday_board_cut_short_is_reported(web, capsys, total, fails_at, read, said):
     web(workday_pages(total, fails_at))
-    jobs, ok, _ = ats_adapters.list_board(WORKDAY)
+    jobs, ok = ats_adapters.list_board(WORKDAY)
     assert (len(jobs), ok) == (read, True)
     err = capsys.readouterr().err
     assert said in err and bool(err) == bool(said)
@@ -246,10 +272,24 @@ def test_a_successfactors_board_cut_short_is_reported(web, capsys, total, fails_
             return None
         return sf_page(10000 + start, max(0, min(25, total - start))) or b"<html>"
     web(pages)
-    jobs, ok, _ = ats_adapters.list_board(SF)
+    jobs, ok = ats_adapters.list_board(SF)
     assert (len(jobs), ok) == (read, True)
     err = capsys.readouterr().err
     assert said in err and bool(err) == bool(said)
+
+
+def test_a_successfactors_job_without_a_location_does_not_get_the_next_ones(web):
+    def job(n, slug, *places, links=1):
+        return (f'<a href="/job/{slug}/{n}/" class="jobTitle-link">Engineer</a>' * links
+                + "".join(f'<span class="jobLocation">{p}</span>' for p in places))
+    page = (job(10001, "Austin-Engineer", "", "") + job(10002, "Boston-Engineer", "", "Boston, MA")
+            # The same job's link twice, as a site with two layouts has it.
+            + job(10003, "Engineer", "Denver, CO", links=2)
+            + job(10004, "Reno-Engineer")).encode()
+    web(lambda url, data: page if url.endswith("=0") else b"<html>")
+    jobs, _ = ats_adapters.list_board(SF)
+    assert [j.location_raw for j in jobs] == ["Austin Engineer", "Boston, MA", "Denver, CO",
+                                              "Reno Engineer"]
 
 
 @pytest.mark.parametrize("markup, wanted", [
@@ -307,3 +347,72 @@ def test_a_pasted_address_names_the_company(monkeypatch, address):
     monkeypatch.setattr(detect_ats, "get", lambda url: (asked.append(url), ("", ""))[1])
     assert detect_ats.detect(address)["name"] == "Acme Grid"
     assert asked[0] == "https://careers.acme-grid.com"
+
+
+@pytest.mark.parametrize("address, name", [
+    ("careers.acme-grid.com", "Acme Grid"), ("https://Jobs.acme.co.uk/", "Acme"),
+    ("jobs.example", "Jobs"), ("careersource.example", "Careersource"),
+])
+def test_a_careers_address_is_not_the_companys_name(monkeypatch, address, name):
+    monkeypatch.setattr(detect_ats, "get", lambda url: ("", ""))
+    assert detect_ats.detect(address)["name"] == name
+
+
+@pytest.mark.parametrize("link, wanted", [
+    ("jobs.ashbyhq.com/Acme%20Labs", "Acme%20Labs"), ("jobs.ashbyhq.com/acme.ai/123", "acme.ai"),
+    ("jobs.lever.co/acme.io", "acme.io"), ("jobs.lever.co/acme. Apply", "acme"),
+    ("jobs.lever.co/acme%22", "acme"), ("jobs.lever.co/...", None),
+    ("acme.wd5.myworkdayjobs.com/wday/cxs/acme/Careers/jobs", "Careers"),
+    ("acme.wd5.myworkdayjobs.com/en-US/Careers", "Careers"),
+    ("acme.wd5.myworkdayjobs.com/Careers/job/x", "Careers"),
+])
+def test_a_board_is_named_whole(monkeypatch, link, wanted):
+    monkeypatch.setattr(detect_ats, "get", lambda url: (url, f"See https://{link}"))
+    config = detect_ats.detect("acme.example").get("config", {})
+    assert config.get("token", config.get("site")) == wanted
+
+
+@pytest.mark.parametrize("site, base", [
+    ({"https://jobs.acme.example": "sapsf."}, "https://jobs.acme.example"),
+    ({"https://jobs.acme.example": ("https://jobs.acme.example/go/All/12/", "sapsf.")},
+     "https://jobs.acme.example"),
+    # The page that names SuccessFactors wins over a careers page that does not.
+    ({"https://careers.acme.example": "Work here", "https://jobs.acme.example": "sapsf."},
+     "https://jobs.acme.example"),
+    ({"https://careers.acme.example": "sapsf."}, "https://careers.acme.example"),
+    ({"https://acme.example/": "sapsf."}, None),
+])
+def test_a_successfactors_site_is_found_by_its_address(monkeypatch, site, base):
+    def get(url):
+        page = site.get(url, "")
+        return page if isinstance(page, tuple) else (url, page)
+    monkeypatch.setattr(detect_ats, "get", get)
+    found = detect_ats.detect("acme.example")
+    assert found.get("config", {}).get("base") == base
+    assert found["status"] == ("supported" if base else "successfactors-no-base")
+
+
+@pytest.mark.parametrize("found, board, said", [
+    ({"status": "supported"}, ([], False), "could not be read"),
+    ({"status": "supported"}, ([], True), "do not add"),
+    ({"status": "successfactors-no-base"}, None, "successfactors detected"),
+    ({"status": "not-detected"}, None, "ATS not detected"),
+])
+def test_what_kept_a_board_out_is_said(monkeypatch, capsys, found, board, said):
+    monkeypatch.setattr(detect_ats, "detect", lambda domain, name: {
+        "name": "Acme", "domain": domain, "config": {"name": "Acme", "ats": "lever"}, **found})
+    monkeypatch.setattr(detect_ats, "list_board", lambda cfg: board)
+    monkeypatch.setattr("sys.argv", ["detect_ats.py", "acme.example"])
+    assert detect_ats.main() == 0
+    err = capsys.readouterr().err
+    assert [s for s in ("could not be read", "do not add", "successfactors detected",
+                        "ATS not detected") if s in err] == [said]
+
+
+def test_a_workday_entry_to_paste_keeps_quotes_in_the_name(monkeypatch, capsys):
+    monkeypatch.setattr(probe_workday, "find", lambda tenant: (tenant, "wd5", "External", 7))
+    monkeypatch.setattr("sys.argv", ["probe_workday.py", "--name", 'The "A" Co', "acme"])
+    assert probe_workday.main() == 0
+    assert yaml.safe_load(capsys.readouterr().out) == [
+        {"name": 'The "A" Co', "ats": "workday", "tenant": "acme", "host": "wd5",
+         "site": "External", "confidence": "verified"}]

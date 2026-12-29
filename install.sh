@@ -348,12 +348,32 @@ template_remote() {
   return 1
 }
 
+# uv.lock, read from stdin, without what a package index says about itself:
+# where it and each file are (a file's name stays), and a file's size and
+# upload time, which many mirrors leave out. Names, versions and hashes stay.
+packages() {
+  sed -E -e 's/registry = "[^"]*"/registry/g' \
+    -e 's|url = "([^"]*/)?([^"/]*)"|url = "\2"|g' \
+    -e 's/, (size = [0-9]+|upload-time = "[^"]*")//g'
+}
+
+# Where uv is set to use a mirror, as in many companies, it writes the mirror's
+# addresses into uv.lock. When that is the only change here, put the file back:
+# it is nobody's work, and uv writes the addresses again by itself.
+put_back_lock() {
+  [ "$(git -C "$DIR" status --porcelain --untracked-files=no 2>/dev/null)" = " M uv.lock" ] || return 0
+  [ "$(git -C "$DIR" show HEAD:uv.lock 2>/dev/null | packages)" = "$(packages <"$DIR/uv.lock")" ] || return 0
+  quiet git -C "$DIR" checkout --quiet -- uv.lock
+}
+
 # Bring a plain clone of the template up to date, when the copy needs it to
-# run: only a fast-forward, only with nothing uncommitted, and never a copy
-# backed up to a repository of its own (the page's Update handles that).
+# run: only a fast-forward, only with nothing uncommitted (but see
+# put_back_lock), and never a copy backed up to a repository of its own (the
+# page's Update handles that).
 catch_up() {
   remote=$(template_remote) || return 1
   [ "$remote" = origin ] || return 1
+  put_back_lock
   [ -z "$(git -C "$DIR" status --porcelain --untracked-files=no 2>/dev/null)" ] || return 1
   quiet git -C "$DIR" fetch --quiet origin || return 1
   behind=$(git -C "$DIR" rev-list --count 'HEAD..@{upstream}' 2>/dev/null) || return 1
@@ -619,8 +639,14 @@ ensure_phone() {
       if said=$(cd "$DIR" && "$UV" run --no-sync python ui/phone.py check 2>>"$LOG"); then
         ok "$said"
       else
-        printf '%s\n' "${said:-It could not be checked. To set it up again: $again}" |
-          fold -s -w 82 | sed 's/^/        /'
+        # A command, which is indented, stays on one line, so it can be pasted.
+        [ -n "$said" ] || said=$(printf 'It could not be checked. To set it up again:\n    %s' "$again")
+        printf '%s\n' "$said" | while IFS= read -r line; do
+          case $line in
+            "    "*) printf '%s\n' "$line" ;;
+            *) printf '%s\n' "$line" | fold -s -w 82 ;;
+          esac
+        done | sed 's/^/        /'
       fi
       return
     fi
@@ -653,7 +679,14 @@ main() {
       --no-latex) NO_LATEX=1 ;;
       --no-open) NO_OPEN=1 ;;
       --phone) PHONE=1 ;;
-      -h|--help) sed -n '2,39p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+      -h|--help)
+        # From the web, $0 is not this file: an option, or the shell itself.
+        if grep -qs -- "^# BS Job Search, set up on a Mac" "$0"; then
+          sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
+        else
+          echo "BS Job Search's Mac installer. What it does and its options: $README_URL"
+        fi
+        exit 0 ;;
       *) die "Unknown option: $1 (try --help)" ;;
     esac
     shift

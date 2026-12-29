@@ -41,9 +41,10 @@ const caches = {
 
 // ------------------------------------------------------------------ the Mac
 
+const DOC_PATH = /^\/api\/applications\/.+/;
 const mac = { drawing: "a1", page: "<title>BS Job Search v1.90</title><body>Job Search</body>", asked: [], down: 0, snapshot: { etag: "s1", answers: { "/api/digests": [] } } };
 
-async function macFetch(input) {
+async function macFetch(input, init = {}) {
   const url = new URL(key(input));
   mac.asked.push(url.pathname + url.search);
   if (mac.down) return new Response("bad gateway", { status: mac.down });
@@ -51,10 +52,13 @@ async function macFetch(input) {
   const answer = (body, type, headers = {}) =>
     new Response(body, { status: 200, headers: { "Content-Type": type, ...headers } });
   if (p === "/") return answer(mac.page, "text/html", { ETag: `"${mac.page.length}"` });
-  if (p === "/app.js" || p === "/tokens.css" || p === "/style.css") return answer("code", "text/javascript", { ETag: '"1"' });
+  if (p === "/app.js" || p === "/sb-motion.js" || p === "/tokens.css" || p === "/style.css") return answer("code", "text/javascript", { ETag: '"1"' });
   if (p === "/manifest.webmanifest") return answer(`{"drawing": "${mac.drawing}"}`, "application/manifest+json");
   if (p.endsWith(".png")) return answer(`${p.slice(1)} drawn as ${mac.drawing}`, "image/png");
   if (p === "/api/skills") return new Response('{"detail": "not set up"}', { status: 503 });
+  if (p === "/api/digests" && mac.digests) return answer(JSON.stringify(mac.digests), "application/json");
+  if (DOC_PATH.test(p)) { if (mac.held) await mac.held; return answer("a resume", "text/plain"); }
+  if (p === "/api/snapshot" && new Headers(init.headers).get("If-None-Match") === `"${mac.snapshot.etag}"`) return new Response(null, { status: 304 });
   if (p === "/api/snapshot") return answer(JSON.stringify(mac.snapshot), "application/json");
   return new Response("not found", { status: 404 });
 }
@@ -123,6 +127,7 @@ function stored() {
   seen.older = await first.get("/favicon.png?v=0ld");
   seen.bare = await first.get("/favicon.png");
   seen.fromIcon = await first.get("/?from=icon");
+  seen.wrong = await first.get("/no/such/page");
 
   // The drawing changes: the server stamps a new worker, which the phone installs.
   mac.drawing = "b2";
@@ -159,6 +164,46 @@ function stored() {
   seen.unregistered = second.state.unregistered;
   seen.told = second.told.map(m => m.type);
   seen.left = stored();
+
+  // The icon opened after a while: the copy answers at once, and the Mac, asked
+  // behind it, has something newer.
+  stores.clear();
+  mac.page = "<title>BS Job Search v1.90</title>";
+  mac.snapshot = { etag: "s3", answers: { "/api/digests": [1] } };
+  await worker("b2").lifecycle("message", { type: "refresh" });
+  mac.digests = [1, 2];
+  const opened = worker("b2");
+  const copied = await opened.get("/api/digests").catch(e => ({ text: e.message }));
+  const held = async url => { const r = await (await caches.open("bs-job-search-1")).match(ORIGIN + url); return r ? r.text() : null; };
+  seen.newer = { shown: copied.text, kept: await held("/api/digests"), told: opened.told };
+
+  // Documents are switched on, and while they download the profile files off.
+  const PROFILE = "/api/profile/content/master.md";
+  mac.snapshot = { etag: "s4", answers: { [PROFILE]: "made-up facts", "/api/applications": { folders: [
+    { company: "Acme", files: [{ name: "a.txt", viewable: true, modified: new Date().toISOString().slice(0, 10), size: 1 }] }] } } };
+  let letGo;
+  mac.held = new Promise(r => { letGo = r; });
+  const switched = worker("b2");
+  const on = switched.lifecycle("message", { type: "settings", profile: true, documents: true });
+  await new Promise(r => setTimeout(r, 30));
+  const off = switched.lifecycle("message", { type: "settings", profile: false, documents: true });
+  await new Promise(r => setTimeout(r, 30));
+  letGo();
+  await Promise.all([on, off]);
+  seen.switchedOff = { settings: JSON.parse(await held("/__settings")), profile: await held(PROFILE), applications: await held("/api/applications") !== null };
+
+  // Documents on, with one filed today and one long ago; then off; then forget.
+  const listed = (name, modified) => ({ name, viewable: true, modified, size: 1 });
+  mac.held = null;
+  mac.snapshot = { etag: "s5", answers: { "/api/applications": { folders: [
+    { company: "Acme", files: [listed("new.pdf", new Date().toISOString().slice(0, 10)), listed("old.pdf", "2020-01-01")] }] } } };
+  const keeper = worker("b2");
+  seen.documents = [];
+  for (const m of [{ type: "settings", documents: true }, { type: "settings", documents: false }, { type: "settings", documents: true }, { type: "forget" }]) {
+    await keeper.lifecycle("message", m);
+    seen.documents.push(stored()["bs-job-search-docs"] || null);
+  }
+  seen.forgotten = [stored(), keeper.state.unregistered];
 
   process.stdout.write(JSON.stringify(seen));
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });

@@ -37,27 +37,35 @@ skill follows.
 `scan_config.py` plans the aggregator queries: each cluster's `search_terms` in each
 metro's `search_as`, 40 miles around, plus a nationwide remote search where the profile
 asks for one. The sources are fetched side by side, and each reports how long it took.
-Every posting that comes back then has to clear each filter in turn:
+Every posting that comes back then has to clear each filter in turn. The first three read
+only the listing:
 
 1. **Title.** A cluster's `include` patterns must match, and nothing in its `exclude`,
-   the global excludes, or the presets may. A posting from an aggregator or a scraped
-   board must also pass the cluster's `aggregator_gate`, where it has one, because no
-   one chose that employer. The gate is a list of patterns, and one of them must
-   appear in the title or the description.
+   the global excludes, or the presets may.
 2. **Location.** Each place a posting lists is judged on its own. Non-US places go; a
    city counts only if nothing contradicts it: a name that needs a state must have one
-   its metro covers, a state written after a city must fit its metro, and a city inside
-   a longer known name ("Mesa" in "Costa Mesa") does not count. Remote roles follow
-   `remote.mode`.
-3. **Age, pay, and employer.** Postings older than `max_age_days`, ones whose
-   *disclosed* maximum pay is below the floor, and blocklisted employers and staffing
-   agencies are dropped. Undisclosed pay passes.
-4. **Experience.** A posting whose lowest stated minimum is at or above
-   `hard_max_years` is dropped.
-5. **Duplicates.** The same requisition from several sources is kept once.
+   its metro covers, and a state written before or after a city must fit its metro. A city
+   inside a longer known name ("Mesa" in "Costa Mesa") does not count, nor does a state's
+   name behind its town ("Buffalo, New York"). Remote roles follow `remote.mode`.
+3. **Age and employer.** Postings older than `max_age_days`, blocklisted employers and
+   staffing agencies are dropped.
 
-Survivors get their full descriptions. If more remain than `max_candidates`, the cut is
-spread across metros and ordered by how well each can be scored, never by guessed fit.
+What is left gets its full description where the listing gave none or only a snippet (a
+scraped board's posting page is not opened again), and a posting found closed is dropped. The
+rest need that text:
+
+4. **Pay.** A posting whose *disclosed* maximum is below the floor is dropped. Undisclosed
+   pay passes.
+5. **Aggregator gate.** A posting from an aggregator or a scraped board must also pass the
+   cluster's `aggregator_gate`, where it has one, because no one chose that employer. The
+   gate is a list of patterns, and one of them must appear in the title or the description.
+6. **Experience.** A posting whose lowest stated minimum is at or above
+   `hard_max_years` is dropped.
+7. **Duplicates.** The same requisition from several sources is kept once, and one that an
+   earlier scan offered from another source is left out.
+
+If more remain than `max_candidates`, the cut is spread across metros and
+ordered by how well each can be scored, never by guessed fit.
 A posting that reads as a recruiter's, for an employer it does not name, is kept and
 flagged `recruiter`. The result is `data/candidates-YYYY-MM-DD.json`; a second scan that
 day writes `candidates-YYYY-MM-DD-2.json`, and a dry run `dry-run-YYYY-MM-DD.json`.
@@ -84,7 +92,8 @@ refuses a rewrite with a number its bullet lacks, and wording is the skill's to 
 `build_resume.py` renders the manifest through `Resume/LaTeX/template.tex` and compiles
 it. To fit the page limit, it tightens spacing before it cuts anything. It never drops a
 role whose absence would open a new gap in the dates or lengthen an old one, and it
-reports every cut. The PDF and its `.tex` are filed under `Applications/<Company>/`.
+reports every cut. Two builds at once take turns, since they share the files in
+`Resume/`. The PDF and its `.tex` are filed under `Applications/<Company>/`.
 `ats_check.py` reports which of a posting's keywords a resume is missing, and whether
 `master.md` already has the evidence.
 
@@ -159,11 +168,11 @@ prep.md`, with each answer's sources quoted in full beneath it.
 | `install_latex.py` | Installs LaTeX without a password: TinyTeX in the user's own folder, with the packages the templates load, unless a TeX that has them is already there. `latex.py` finds that TeX wherever it is, for the builders and `doctor.py`. |
 | `extract_text.py` | Pulls the text out of a .docx, PDF, or text resume. |
 | `try_titles.py` | Checks job titles against the clusters, offline. |
-| `digest_applies.py` | Reads a marked digest: the roles to apply to and letters to write, the verdicts as a `feedback.md` section (`--verdicts`), and every apply's posting (`--fetch`). `--outcomes` lists what came of each application, beside its digest entry. |
-| `fetch_posting.py` | Saves one posting's full text, or reports it dead or too thin to tailor from. |
+| `digest_applies.py` | Reads a marked digest: the roles to apply to and letters to write, with the exact names to build them under, the verdicts as a `feedback.md` section (`--verdicts`), and every apply's posting (`--fetch`). `--outcomes` lists what came of each application, beside its digest entry. |
+| `fetch_posting.py` | Saves one posting's full text where the builders look for it (`--company`, `--title`), or reports it dead or too thin to tailor from. |
 | `detect_ats.py` | Finds an employer's job board from its domain. |
 | `probe_workday.py` | Finds a Workday board that a careers page hides behind JavaScript. |
-| `resolve_ats.py` | Rebuilds `sources/companies.yaml` from a list of employer names, skipping the tokens in `known_bad.txt`. |
+| `resolve_ats.py` | Rebuilds `sources/companies.yaml` from `sources/seed_companies.txt`, skipping the boards in `sources/known_bad.txt`. Both are your own files and do not come with the template: one company per line, and, optionally, one `ats token` pair per line for a board that turned out to be another company's. |
 | `export_template.py` | Copies the shareable files to a new folder, refusing if any carries personal data. `--check` only looks; in a copy made from the template, for email addresses and phone numbers alone. |
 
 ## The page
@@ -195,9 +204,9 @@ prompt Claude Code would show a person, including the `ask` rule on `master.md`,
 The rule that those files are written only after the user sees the exact text is therefore
 enforced by permissions, not by the prompt. A run reads postings, which anyone can write,
 so the page also gives it `ask` rules of its own for the project's code, instructions,
-settings and installers, and the card for one says so. They are not in
-`.claude/settings.json`, where they would prompt everyone who is developing the project,
-so a skill run typed into a terminal does not get them. The guard relies on permission mode
+settings and installers and its own records in `data/`, and the card for one says so. Only the
+one for those records is in `.claude/settings.json` too: the others would prompt everyone who
+is developing the project there, so a skill run typed into a terminal does not get them. The guard relies on permission mode
 `default`: in `acceptEdits`, new files outside the list and shell commands such as `cp` and
 `sed` run without a card, so a mode picker must not be added without rethinking this. `ui/core.py` holds the rest and has no web
 framework in it; neither needs the SDK installed, so the tests cover both without it.
@@ -215,9 +224,11 @@ is left alone and given the commands. A
 copy with no shared history takes the template's files one by one, as a merge would, and
 that first update joins the two histories. Back up commits the user's own files (profile,
 content, digests, sources) with their message, brings in what another machine backed up,
-and pushes, never to a repository anyone can read. Each of them stops, changing nothing,
-rather than write over uncommitted work or settle a conflict itself, and the page says
-when an update needs it restarted. git runs with no terminal to prompt in, so a missing
+and pushes, never to a repository anyone can read. Each of them stops
+rather than write over uncommitted work or settle a conflict itself. An update that stops
+brings in nothing of the template's, but what another machine backed up comes first and
+may already be merged; a backup that stops may already have committed. The page says so,
+and says when an update needs it restarted. git runs with no terminal to prompt in, so a missing
 sign-in is an error to report, not a prompt hidden in the page's own window.
 
 A tick or a status change says what the page showed when it was made: a tick, the role
@@ -254,7 +265,8 @@ after the last tab closes, though never while a run is working (starting, runnin
 waiting on a card). A skill whose turn is over waits for a reply but holds nothing: it
 does not keep the page up or stop a restart, the next skill started ends it, and Past
 runs resumes its conversation from Claude Code's own record. A page the launcher started knows
-it (`BS_LAUNCHER`), so after an update to its own code it can restart itself: it starts
+it (`BS_LAUNCHER`), so after an update to its own code it can restart itself, though not
+while a run, an update or a backup is working: it starts
 `launch.sh --restart` on its own, stops, and the launcher starts it again through
 `uv run`, which installs what the update added. The tab reloads itself once `/api/health`
 reports a new start time. A tab whose server does not answer says so, and picks up again
@@ -324,11 +336,19 @@ gives `sizes`, never fetches another. A new drawing gets new addresses, so tabs 
 the tabs sit in a bar along the bottom, each tab's sidebar folds into a bar that names
 what is open and unfolds to the list on a tap (`setSide` in `app.js`), the status line is
 a toast, a run's reply box stays at the bottom while the run waits, and everything tapped
-is at least 40px tall. Wider than a phone, nothing changes.
+is at least 44px tall. Wider than a phone, nothing changes.
 
-A change of tab slides `<main>` the way the tabs run (`slideTo` in `app.js`, the CSS in
-`style.css`, both from the SB design system), and the phone's toast drops in when it appears.
-Nothing moves on the first load, on a redraw, or where the device asks for less motion.
+How the page moves is the SB design system's: `ui/sb-motion.js` is its file as it is (never edit
+the copy), loaded in the head of the page and of the example pages. The page fades in once its
+first tab is drawn (`<html data-late>`, `sbMotion.drawn`), a link to another address fades it out
+first, and a change of tab slides `<main>` the way the tabs run (`sbMotion.slideTo`, with the CSS
+in `style.css`). The phone's toast drops in when it appears. What is opened from a list replaces
+what was there once it has loaded, and says "Loading…" only after 300 ms. Nothing moves on a
+reload, on a redraw, or where the device asks for less motion; without the file every link and tab
+works, still. `test_ui.py` and `test_demo.py` go through every page for it.
+
+A browser at a wrong address gets `ui/not_found.html`, the design system's page for a dead end,
+still a 404. Scripts, files and `/api` keep the plain answer. `BS_APPS_PAGE` gives it an "All apps" button.
 
 A phone keeps a copy of the page, so the icon opens while the Mac is away. `app.js`
 registers a service worker (`ui/sw.js`) only off the Mac. It saves the page's own files and
@@ -367,9 +387,11 @@ page there turns out to be another app's, the worker deletes the copy and itself
 than show Job Search in its place. `tests/sw_harness.js` runs the worker in Node against a
 stand-in Mac for the tests, and `tests/app_harness.js` runs `app.js` on a stand-in page.
 
-The page says which version it is in its title and beside its name (`core.version`): the template export a copy is at, "v1.55", with "+3" for commits of its own since; in a copy
-with no export in its history, the private repository the exports come from, the latest
-pull request merged, "#59"; then the commit, and "edited" when code differs from it.
+The page says which version it is beside its name in the header, with the commit and its
+date in the tooltip (`core.version`): the template export a copy is at, "v1.55", with "+3"
+for commits of its own since; in a copy with no export in its history, the private
+repository the exports come from, the latest pull request merged and the commit,
+"#59 · 96cb983". Either adds "edited" when code differs from the commit.
 The server writes it into `index.html` and tags the page by its content, so a phone's
 copy reloads only when the version changes.
 

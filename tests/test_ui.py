@@ -6,9 +6,12 @@ app itself, and so is the status route."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -19,12 +22,14 @@ import types
 import pytest
 import yaml
 
-from helpers import ROOT
+from helpers import ROOT, free_port, moves, request
 
 sys.path.insert(0, os.path.join(ROOT, "ui"))
+import claude_run  # noqa: E402
 import core  # noqa: E402
 import digest_applies  # noqa: E402
 import doctor  # noqa: E402
+import icon  # noqa: E402
 import tracker  # noqa: E402
 
 DIGEST = """# Job digest — 2026-11-02
@@ -252,6 +257,14 @@ def test_the_tab_shows_where_each_application_stands(repo):
     assert folders["_Not employers/Sent to a friend"]["roles"] == []
     assert listing["statuses"] == list(tracker.STATUSES) and not listing["problem"]
 
+    # C# and C++ are two titles: only the digest's own gets its entry.
+    (repo / "digests" / "2026-11-02.md").write_text(
+        DIGEST.replace("Project Engineer", "C++ Developer"), encoding="utf-8")
+    for role in ("C# Developer", "C++ Developer"):
+        tracker.set_status("Acme Energy", role, status="applied", allow_new=True)
+    acme = next(f for f in core.list_applications()["folders"] if f["company"] == "Acme Energy")
+    assert [r["role"] for r in acme["roles"] if r["digest"]] == ["C++ Developer"]
+
 
 def test_the_tab_changes_only_what_it_lists(repo):
     listing = core.set_application_status("Acme Energy", "Project Engineer", status="applied")
@@ -394,6 +407,9 @@ def test_whether_a_source_is_on_comes_from_filters(fresh):
     assert [k["on"] for k in core.key_status()] == [True, False]
     filters.write_text("metros: {}\n", encoding="utf-8")   # no sources block: boards only
     assert [k["on"] for k in core.key_status()] == [False, False]
+    for unreadable in ("# Café\n".encode("cp1252"), b"- a\n"):
+        filters.write_bytes(unreadable)
+        assert [k["on"] for k in core.key_status()] == [None, None]
 
 
 def test_the_checks_leave_the_keys_to_the_form(fresh):
@@ -441,7 +457,6 @@ def test_a_run_starts_its_script_with_utf8_stdio(repo, monkeypatch):
 def test_a_quiet_run_gives_its_follower_a_beat_and_loses_nothing():
     """With a beat, following a run that has nothing new yields BEAT, so the
     stream reading it gets a turn, and goes on from where it was."""
-    import threading
     changed = threading.Condition()
     items, state = ["one"], {"active": True}
     got = core.follow(changed, items, lambda: state["active"], beat=0.05)
@@ -462,8 +477,6 @@ def test_a_quiet_run_gives_its_follower_a_beat_and_loses_nothing():
 
 def _serve(health: dict | None):
     import http.server
-    import json
-    import threading
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -486,8 +499,6 @@ def _serve(health: dict | None):
 
 
 def test_a_second_start_can_tell_this_page_from_anything_else(tmp_path):
-    import socket
-
     this = _serve({"app": core.APP_NAME, "root": core.ROOT})
     another = _serve({"app": core.APP_NAME, "root": str(tmp_path)})
     stranger = _serve(None)
@@ -499,10 +510,21 @@ def test_a_second_start_can_tell_this_page_from_anything_else(tmp_path):
         for s in (this, another, stranger):
             s.shutdown()
             s.server_close()
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        free = s.getsockname()[1]
-    assert core.probe_port(free) == ("free", "")
+    assert core.probe_port(free_port()) == ("free", "")
+
+
+def test_a_second_start_finds_this_page_past_a_proxy(monkeypatch):
+    """A proxy asked for 127.0.0.1 looks on its own machine, or answers with an error."""
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    this, proxy = _serve({"app": core.APP_NAME, "root": core.ROOT}), _serve(None)
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy.server_port}")
+    try:
+        assert core.probe_port(this.server_port) == ("this", core.ROOT)
+    finally:
+        for s in (this, proxy):
+            s.shutdown()
+            s.server_close()
 
 
 # ----------------------------------------------------------- the start files
@@ -517,7 +539,6 @@ def test_the_start_files_run_the_page_and_ship_with_the_template():
 
 @pytest.mark.skipif(os.name != "posix", reason="a shell script")
 def test_start_command_runs_uv_from_its_own_folder(tmp_path):
-    import subprocess
     script = os.path.join(ROOT, "start.command")
     assert os.access(script, os.X_OK), "double-clicking needs it executable"
     (tmp_path / "bin").mkdir()
@@ -554,48 +575,31 @@ def test_the_page_refuses_everyone_else(host, origin):
     assert core.refusal(host, origin)
 
 
-def _ask(app, method: str, path: str, headers: dict, body: bytes = b"") -> int:
-    """One request through the app, as uvicorn hands it over. Returns the status."""
-    import asyncio
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-             "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
-             "query_string": b"", "root_path": "", "client": ("127.0.0.1", 50000),
-             "server": ("127.0.0.1", 8765),
-             "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]}
-    sent = []
-
-    async def receive():
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    async def send(message):
-        sent.append(message)
-
-    asyncio.run(app(scope, receive, send))
-    return next(m["status"] for m in sent if m["type"] == "http.response.start")
+def _ask(method: str, path: str, headers: dict, body: bytes = b"") -> int:
+    """The status of one request through the page."""
+    return _request(method, path, headers, body)[0]
 
 
 def test_the_server_refuses_before_any_route_runs():
     pytest.importorskip("fastapi")
-    import server
     here = {"host": "127.0.0.1:8765"}
-    assert _ask(server.app, "GET", "/api/health", here) == 200
-    assert _ask(server.app, "GET", "/api/health", {"host": "rebind.attacker.example:8765"}) == 403
+    assert _ask("GET", "/api/health", here) == 200
+    assert _ask("GET", "/api/health", {"host": "rebind.attacker.example:8765"}) == 403
     # No command has this name, so nothing runs: a 400 is the route answering.
-    assert _ask(server.app, "POST", "/api/runs/nosuch", here) == 400
-    assert _ask(server.app, "POST", "/api/runs/nosuch",
+    assert _ask("POST", "/api/runs/nosuch", here) == 400
+    assert _ask("POST", "/api/runs/nosuch",
                 {**here, "origin": "http://127.0.0.1:8765"}) == 400
-    assert _ask(server.app, "POST", "/api/runs/nosuch",
+    assert _ask("POST", "/api/runs/nosuch",
                 {**here, "origin": "https://attacker.example"}) == 403
 
 
 def test_a_status_goes_through_its_route(repo):
     pytest.importorskip("fastapi")
-    import server
     here = {"host": "127.0.0.1:8765", "content-type": "application/json"}
     acme = {"company": "Acme Energy", "role": "Project Engineer"}
 
     def put(change: dict, headers=here) -> int:
-        return _ask(server.app, "PUT", "/api/applications/status", headers,
+        return _ask("PUT", "/api/applications/status", headers,
                     json.dumps(change).encode())
 
     assert put({**acme, "status": "applied"}) == 200
@@ -616,18 +620,17 @@ def test_the_copys_routes_are_behind_the_same_check(tmp_path, monkeypatch):
     site must not reach them either. Pointed at a folder that is no repository,
     the page's own requests are answered with a stop, and nothing runs."""
     pytest.importorskip("fastapi")
-    import server
     monkeypatch.setattr(core, "ROOT", str(tmp_path))
     here = {"host": "127.0.0.1:8765"}
     page = {**here, "origin": "http://127.0.0.1:8765"}
-    assert _ask(server.app, "GET", "/api/copy", here) == 200
+    assert _ask("GET", "/api/copy", here) == 200
     for method, path in [("POST", "/api/copy/check"), ("POST", "/api/copy/update"),
                          ("POST", "/api/copy/backup"), ("POST", "/api/copy/link"),
                          ("PUT", "/api/copy/identity")]:
-        assert _ask(server.app, method, path, {**here, "origin": "https://attacker.example"}) == 403
-        assert _ask(server.app, method, path, {"host": "rebind.attacker.example:8765"}) == 403
-    assert _ask(server.app, "POST", "/api/copy/update", page) == 409
-    assert _ask(server.app, "POST", "/api/copy/link", page) == 409
+        assert _ask(method, path, {**here, "origin": "https://attacker.example"}) == 403
+        assert _ask(method, path, {"host": "rebind.attacker.example:8765"}) == 403
+    assert _ask("POST", "/api/copy/update", page) == 409
+    assert _ask("POST", "/api/copy/link", page) == 409
 
 
 # ------------------------------------------------------------------ stopping
@@ -660,13 +663,6 @@ server.main()
 """
 
 
-def _free_port() -> int:
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.mark.skipif(os.name != "posix", reason="a real server, stopped and timed")
 @pytest.mark.parametrize("tab", ["closed", "left open", "stuck"])
 def test_the_page_stops_though_a_stream_follows_a_run_that_waits(tmp_path, tab):
@@ -676,9 +672,8 @@ def test_the_page_stops_though_a_stream_follows_a_run_that_waits(tmp_path, tab):
     still open. A request that never ends is cut off at the deadline."""
     pytest.importorskip("fastapi")
     import socket
-    import time
     import urllib.request
-    port = _free_port()
+    port = free_port()
     base = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen([sys.executable, "-c", STOPPING, ROOT, str(tmp_path / "runs.json"),
                              str(port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -778,13 +773,23 @@ def test_only_a_page_the_launcher_started_restarts_itself(tmp_path, monkeypatch)
     Going.status = "idle"                         # a finished turn does not hold it
     core.restart(8766, runs, popen=popen)
     assert len(started) == 2
+    with core._exclusive(), pytest.raises(core.Stop, match="update or a backup"):
+        core.restart(8766, runs, popen=popen)
+    assert len(started) == 2
+
+
+def test_quit_waits_for_an_update_or_a_backup():
+    pytest.importorskip("fastapi")
+    ask = lambda: _request("POST", "/api/quit", {"content-type": "application/json"}, b"{}")  # noqa: E731
+    with core._exclusive():
+        status, _, body = ask()
+    assert status == 409 and "update or a backup" in body.decode()
+    assert ask()[0] == 200
 
 
 def test_starting_a_skill_ends_one_that_waits_for_a_reply(monkeypatch):
     """One skill works at a time, but one whose turn is over holds nothing: the
     next skill ends it, and Past runs can pick its conversation up again."""
-    import claude_run
-
     class Old:
         id, name, status = "r1", "job-scan", "idle"
         def summary(self):
@@ -805,8 +810,6 @@ def test_starting_a_skill_ends_one_that_waits_for_a_reply(monkeypatch):
 
 
 def test_skills_start_one_at_a_time_and_not_under_an_update(monkeypatch):
-    import claude_run
-
     def start(name, *a, **k):
         time.sleep(0.05)
         return types.SimpleNamespace(id=str(time.monotonic()), name=name, status="running",
@@ -833,6 +836,32 @@ def test_skills_start_one_at_a_time_and_not_under_an_update(monkeypatch):
     assert len(runs.list()) == 1 and refused == ["job-scan is still running; end it first"]
 
 
+def test_a_waiting_skill_gets_no_reply_under_an_update(monkeypatch):
+    """A reply sets a skill to work again, so it waits for the files as a start does."""
+    pytest.importorskip("fastapi")
+    import server
+    heard = []
+
+    class Waiting:
+        id, name, status = "r1", "job-scan", "idle"
+        def summary(self):
+            return {"kind": "claude", "status": self.status}
+        def say(self, text):
+            heard.append(text)
+            self.status = "running"
+    runs = core.Runs()
+    runs.add(Waiting())
+    monkeypatch.setattr(server, "runs", runs)
+    with core._exclusive(runs):
+        status, said = _answer("POST", "/api/claude/r1/say", {"text": "go on"})
+        assert (status, said["detail"], heard) == (409, core.CHANGING, [])
+    assert _answer("POST", "/api/claude/r1/say", {"text": "go on"}) == (
+        200, {"kind": "claude", "status": "running"})
+    assert heard == ["go on"]
+    with pytest.raises(core.Stop, match="job-scan is running"), core._exclusive(runs):
+        pass
+
+
 def test_what_a_run_filed_is_listed_by_when_it_was_written(repo):
     apps = repo / "Applications"
     resume = apps / "Acme Energy" / "Project Engineer.pdf"
@@ -857,6 +886,107 @@ def test_the_launcher_and_installer_are_plain_sh():
             if path:
                 r = subprocess.run([path, "-n", os.path.join(ROOT, name)], capture_output=True, text=True)
                 assert r.returncode == 0, f"{shell} -n {name}: {r.stderr}"
+
+
+# The page as far as the launcher asks it: a stand-in uv that says how it was
+# called, then answers for the folder in $STUB_ROOT.
+STUB_UV = """#!{python}
+import http.server, json, os, sys
+with open(os.environ["STUB_STATE"] + "/calls", "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({{"app": "BS Job Search", "root": os.environ["STUB_ROOT"]}},
+                                    separators=(",", ":")).encode())
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer.allow_reuse_address = True
+page = http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Page)
+with open(os.environ["STUB_STATE"] + "/pids", "a") as fh:
+    fh.write(str(os.getpid()) + "\\n")
+page.serve_forever()
+"""
+
+
+@pytest.fixture
+def launching(tmp_path):
+    """The environment ui/launch.sh runs in here, with a stand-in uv and `open`.
+    What they started is ended afterwards."""
+    if os.name != "posix" or not shutil.which("curl"):
+        pytest.skip("runs ui/launch.sh, which asks with curl")
+    stubs = tmp_path / "home" / ".local" / "bin"       # first on the PATH the launcher builds
+    stubs.mkdir(parents=True)
+    (stubs / "uv").write_text(STUB_UV.format(python=sys.executable), encoding="utf-8")
+    (stubs / "open").write_text('#!/bin/sh\necho "open $*" >>"$STUB_STATE/calls"\n', encoding="utf-8")
+    (stubs / "launchctl").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    yield {"HOME": str(tmp_path / "home"), "PATH": f"{stubs}:{os.environ['PATH']}", "LANG": "C",
+           "STUB_STATE": str(tmp_path), "STUB_ROOT": os.path.realpath(ROOT), "BS_AGENT": "test.agent"}
+    if (tmp_path / "pids").exists():
+        for pid in (tmp_path / "pids").read_text().split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGTERM)
+
+
+def _page_up(port: int) -> None:
+    for _ in range(200):
+        if core.probe_port(port)[0] == "this":
+            return
+        time.sleep(0.05)
+    pytest.fail(f"no page answered on {port}")
+
+
+def test_the_launcher_restarts_the_page_once_the_old_one_has_stopped(launching, tmp_path):
+    """The page's Restart button: --restart waits while the page still holds the
+    port, starts it again there, and ends once it answers."""
+    port = free_port()
+    old = subprocess.Popen([os.path.join(launching["HOME"], ".local/bin/uv"), "--port", str(port)],
+                           env=launching)
+    launcher = None
+    try:
+        _page_up(port)
+        launcher = subprocess.Popen(["/bin/sh", os.path.join(ROOT, "ui", "launch.sh"), "--restart", str(port)],
+                                    env=launching, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1.2)
+        assert launcher.poll() is None                         # it waits,
+        assert len((tmp_path / "calls").read_text().splitlines()) == 1    # and has started nothing
+        old.kill()
+        old.wait()
+        (tmp_path / "pids").unlink()
+        assert launcher.wait(timeout=30) == 0, launcher.stdout.read()
+        assert core.probe_port(port) == ("this", os.path.realpath(ROOT))
+        assert (tmp_path / "calls").read_text().splitlines()[1:] == [
+            f"run ui/server.py --no-open --port {port} --idle-exit 10"]    # and no browser opened
+        log = (tmp_path / "home/Library/Logs/BS Job Search.log").read_text()
+        assert f"starting on port {port}" in log
+    finally:
+        for proc in (old, launcher):
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+        if launcher is not None:
+            launcher.stdout.close()
+
+
+def test_the_launcher_finds_a_running_page_past_a_proxy(launching, tmp_path):
+    port, dead = free_port(), free_port()
+    page = subprocess.Popen([os.path.join(launching["HOME"], ".local/bin/uv"), "--port", str(port)],
+                            env=launching)
+    try:
+        _page_up(port)
+        r = subprocess.run(["/bin/sh", os.path.join(ROOT, "ui", "launch.sh")], capture_output=True, text=True,
+                           env={**launching, "BS_PORT": str(port), "http_proxy": f"http://127.0.0.1:{dead}"},
+                           timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert (tmp_path / "calls").read_text().splitlines()[1:] == [f"open http://127.0.0.1:{port}/"]
+    finally:
+        page.kill()
+        page.wait()
+        (tmp_path / "pids").unlink(missing_ok=True)
 
 
 # ------------------------------------------- changes made against a view
@@ -919,28 +1049,7 @@ def test_a_digest_write_that_fails_leaves_the_marks_as_they_were(repo, monkeypat
 
 def _answer(method: str, path: str, body: dict) -> tuple[int, dict]:
     """One JSON request through the page: its status and what it said."""
-    import asyncio
-    import server
-    raw = json.dumps(body).encode()
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-             "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
-             "query_string": b"", "root_path": "", "client": ("127.0.0.1", 50000),
-             "server": ("127.0.0.1", 8765),
-             "headers": [(b"host", b"127.0.0.1:8765"), (b"content-type", b"application/json")]}
-    sent, asked = [], []
-
-    async def receive():
-        if not asked:
-            asked.append(True)
-            return {"type": "http.request", "body": raw, "more_body": False}
-        await asyncio.Event().wait()
-
-    async def send(message):
-        sent.append(message)
-
-    asyncio.run(server.app(scope, receive, send))
-    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
-    text = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    status, _, text = _request(method, path, {"content-type": "application/json"}, json.dumps(body).encode())
     return status, json.loads(text) if text else {}
 
 
@@ -991,35 +1100,15 @@ def test_a_skip_cannot_stand_beside_an_apply_ticked_since(repo):
 # What a phone keeps for reading while the Mac is away (ui/sw.js): the snapshot
 # core.snapshot() sends, its route, and the page's files the worker saves.
 
-def _request(method: str, path: str, headers: dict | None = None) -> tuple[int, dict, bytes]:
-    """One request through the page, as uvicorn hands it over: its status,
-    its headers, and what it sent."""
-    import asyncio
+def _request(method: str, path: str, headers: dict | None = None,
+             body: bytes = b"") -> tuple[int, dict, bytes]:
+    """One request through the page: its status, its headers, and what it sent."""
     import server
-    sent_headers = {"host": "127.0.0.1:8765", **(headers or {})}
-    path, _, query = path.partition("?")
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-             "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
-             "query_string": query.encode(), "root_path": "", "client": ("127.0.0.1", 50000),
-             "server": ("127.0.0.1", 8765),
-             "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in sent_headers.items()]}
-    sent, asked = [], []
+    return request(server.app, path, method, {"host": "127.0.0.1:8765", **(headers or {})}, body)
 
-    async def receive():
-        # The request once; after that, a connection that stays open. A file's
-        # response listens for a disconnect while it sends, and must not spin.
-        if not asked:
-            asked.append(True)
-            return {"type": "http.request", "body": b"", "more_body": False}
-        await asyncio.Event().wait()
 
-    async def send(message):
-        sent.append(message)
-
-    asyncio.run(server.app(scope, receive, send))
-    start = next(m for m in sent if m["type"] == "http.response.start")
-    head = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start["headers"]}
-    return start["status"], head, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+# What a browser says it takes when a person opens an address.
+BROWSER = {"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
 
 
 def test_the_snapshot_holds_what_the_phone_reads_and_nothing_else(repo):
@@ -1042,6 +1131,9 @@ def test_the_snapshot_holds_what_the_phone_reads_and_nothing_else(repo):
     assert core.snapshot()["etag"] == snap["etag"]
     core.mark_entry("2026-11-02", 1, apply=True)
     assert core.snapshot()["etag"] != snap["etag"]
+    # A file in another encoding does not stop the copy.
+    (repo / "profile" / "profile.md").write_bytes("Café".encode("cp1252"))
+    assert core.snapshot()["answers"]["/api/profile/profile/profile.md"] == "Caf\ufffd"
 
 
 def test_the_snapshot_route_tags_its_answer_and_spares_a_current_copy(repo):
@@ -1061,11 +1153,9 @@ def test_the_snapshot_route_tags_its_answer_and_spares_a_current_copy(repo):
 
 def test_the_page_and_the_worker_are_served_with_their_types_and_a_policy(repo):
     pytest.importorskip("fastapi")
-    import re
     status, head, body = _request("GET", "/")
     assert status == 200 and head["content-security-policy"].startswith("default-src 'self'")
     assert b'<script src="app.js">' in body
-    import icon
     status, head, body = _request("GET", "/sw.js")
     assert status == 200 and head["content-type"].startswith("text/javascript")
     assert head["cache-control"] == "no-cache" and b"self.addEventListener" in body
@@ -1075,7 +1165,7 @@ def test_the_page_and_the_worker_are_served_with_their_types_and_a_policy(repo):
     assert f'const ICONS = "{v}";' in sw
     files = re.findall(r'"([^"]*)"', re.search(r"const FILES = \[(.*?)\]", sw).group(1))
     named = re.findall(r'"([^"]*)"', re.search(r"const NAMED = \[(.*?)\]", sw).group(1))
-    assert files == ["", "app.js", "tokens.css", "style.css"]
+    assert files == ["", "app.js", "sb-motion.js", "tokens.css", "style.css"]
     # Every icon file the page names, and its manifest: none left to the Mac alone.
     assert set(named) == {*icon.FILES, "manifest.webmanifest"}
     kinds = {"/": "text/html", ".js": "text/javascript", ".css": "text/css",
@@ -1099,8 +1189,6 @@ def test_the_tab_icon_is_named_in_the_page_by_the_drawings_fingerprint(repo):
     manifest, with ?v=<fingerprint> (icon.stamp), and a new drawing has new
     addresses: Safari went on showing the icon from before the redesign."""
     pytest.importorskip("fastapi")
-    import re
-    import icon
     v = icon.fingerprint()
     status, _, body = _request("GET", "/")
     page = body.decode("utf-8")
@@ -1136,7 +1224,6 @@ def test_the_tab_icon_is_named_in_the_page_by_the_drawings_fingerprint(repo):
 
 def test_the_icons_fingerprint_follows_the_drawing():
     import hashlib
-    import icon
     with open(icon.__file__, "rb") as fh:
         assert icon.fingerprint() == hashlib.sha256(fh.read()).hexdigest()[:12]
     v = icon.fingerprint()
@@ -1159,6 +1246,8 @@ def test_the_phones_copy_keeps_each_icon_by_its_fingerprint():
     assert seen["icon"]["text"] == "favicon.png drawn as a1" and seen["icon"]["asked"] == []
     # Another drawing's address, or none, is the Mac's to answer.
     assert not seen["older"]["intercepted"] and not seen["bare"]["intercepted"]
+    # A wrong address is the server's to answer (not_found.html), and is not kept.
+    assert not seen["wrong"]["intercepted"]
     # The icon on the home screen opens ./?from=icon: the same page, from the copy.
     assert "BS Job Search" in seen["fromIcon"]["text"]
 
@@ -1183,7 +1272,6 @@ def test_the_phones_choices_default_to_profile_kept_and_documents_not():
     filed documents, which carry contact details, only when turned on and only
     those filed in the last 30 days, in a cache of their own that a new
     version of the worker does not throw away."""
-    import re
     with open(os.path.join(ROOT, "ui", "sw.js"), encoding="utf-8") as fh:
         sw = fh.read()
     assert "const DEFAULTS = { profile: true, documents: false };" in sw
@@ -1196,22 +1284,157 @@ def test_the_phones_choices_default_to_profile_kept_and_documents_not():
     assert not doc.match("/api/applications") and not doc.match("/api/applications/status/x/y")
 
 
+def test_every_page_moves_as_the_design_system_says(repo):
+    """Each page the server gives out loads sb-motion.js in its head, after the
+    styles and at once, says data-motion, and, as app.js fills it, waits with
+    data-late until app.js says drawn. No address here sends the reader to
+    another site, which a link to it would have to say (data-leaves). The page
+    for a wrong address is there as it comes, with no app.js to wait for. The
+    example pages: test_demo.py."""
+    pytest.importorskip("fastapi")
+    import server
+    paths = [r.path for r in server.app.routes if "GET" in (getattr(r, "methods", None) or ())
+             and "{" not in r.path and not r.path.startswith(("/api/", "/docs", "/redoc"))]
+    answers = {p: _request("GET", p) for p in paths}
+    assert [p for p, (status, _, _) in answers.items() if status != 200] == []
+    pages = {p: body.decode() for p, (_, head, body) in answers.items() if head["content-type"].startswith("text/html")}
+    status, head, body = _request("GET", "/no/such/page", BROWSER)
+    assert status == 404 and head["content-type"].startswith("text/html")
+    pages["/no/such/page"] = body.decode()
+    ui = os.path.join(ROOT, "ui")
+    code = "".join(open(os.path.join(ui, f), encoding="utf-8").read() for f in os.listdir(ui) if f.endswith(".py"))
+    assert len(re.findall("media_type=.text/html|HTMLResponse", code)) == len(pages) == 2, "a page this test does not see"
+    assert sorted(f for f in os.listdir(ui) if f.endswith(".html")) == ["index.html", "not_found.html"], "a page this test does not see"
+    assert not re.search(r"RedirectResponse|status_code=30[12378]", code), "its links need data-leaves"
+    for path, page in pages.items():
+        assert moves(page), path
+        assert bool(re.search(r"<html [^>]*data-late", page)) == ("app.js" in page.split("<body")[1]) == (path == "/"), path
+    with open(os.path.join(ui, "app.js"), encoding="utf-8") as fh:
+        assert ".then(sbMotion.drawn)" in fh.read()
+
+
+def test_a_wrong_address_shows_a_person_a_page(repo, monkeypatch):
+    """not_found.html: still a 404, not kept, under the page's own policy, and
+    from the root, since the address may be deep. A HEAD gets its headers alone."""
+    pytest.importorskip("fastapi")
+    monkeypatch.delenv("BS_APPS_PAGE", raising=False)
+    status, head, body = _request("GET", "/runs/old idea?token=made-up", BROWSER)
+    page = body.decode()
+    assert status == 404 and head["cache-control"] == "no-store"
+    assert head["content-type"] == "text/html; charset=utf-8" and int(head["content-length"]) == len(body)
+    assert head["content-security-policy"] == _request("GET", "/")[1]["content-security-policy"]
+    assert '<span class="path">/runs/old idea</span> is not a page of BS Job Search.' in page and "made-up" not in page
+    assert '<a class="action primary" href="/">Go to BS Job Search</a>' in page
+    assert "All apps" not in page and "app.js" not in page.split("<body")[1] and not re.search(r"\{\w+\}", page)
+    named = re.findall(r'<(?:link|script)[^>]* (?:href|src)="([^"]+)"', page)
+    assert len(named) == 5 and all(n.startswith("/") and _request("GET", n)[0] == 200 for n in named)
+    assert f"/favicon.png?v={icon.fingerprint()}" in named
+    assert _request("HEAD", "/runs/old idea", BROWSER) == (404, head, b"")
+
+
+@pytest.mark.parametrize("method, path, headers", [
+    ("GET", "/nothing.js", {}), ("GET", "/img/nothing.png", {"accept": "image/avif,image/*,*/*;q=0.8"}),
+    ("GET", "/nothing", {"accept": "*/*"}), ("GET", "/nothing", {"accept": "text/html", "hx-request": "true"}),
+    ("POST", "/nothing", {"accept": "text/html"}), ("GET", "/api", {"accept": "text/html"}),
+    ("GET", "/api/nothing", {"accept": "text/html"}), ("HEAD", "/api/nothing", {"accept": "text/html"})])
+def test_anything_but_a_person_at_a_wrong_address_gets_the_plain_answer(repo, method, path, headers):
+    pytest.importorskip("fastapi")
+    status, head, body = _request(method, path, headers)
+    assert (status, body) == (404, b'{"detail":"Not Found"}')
+    assert head == {"content-length": "22", "content-type": "application/json"}
+
+
+def test_an_api_404_keeps_its_own_words_for_a_browser_too(repo):
+    pytest.importorskip("fastapi")
+    status, head, body = _request("GET", "/api/digests/1999-01-01", BROWSER)
+    assert status == 404 and head["content-type"] == "application/json" and json.loads(body)["detail"] != "Not Found"
+
+
+def test_a_wrong_address_is_shown_as_text_and_cut(repo):
+    pytest.importorskip("fastapi")
+
+    def shown(path):
+        page = _request("GET", path, BROWSER)[2].decode()
+        return re.search(r'<span class="path">(.*?)</span>', page, re.S).group(1)
+    assert shown("""/<script>alert("1")</script>&'""") == (
+        "/&lt;script&gt;alert(&quot;1&quot;)&lt;/script&gt;&amp;&#x27;")
+    assert shown("/{apps}{path}") == "/{apps}{path}"
+    assert shown("/a\x00b\u202ec\nd é") == "/a\ufffdb\ufffdc\ufffdd é"
+    assert shown("/" + "x" * 119) == "/" + "x" * 119
+    assert shown("/" + "<" * 5000) == "/" + "&lt;" * 119 + "…"
+
+
+@pytest.mark.parametrize("value, href", [
+    ("https://portal.example.org/", "https://portal.example.org/"),
+    (' https://portal.example.org/?a=1&b="2" ', "https://portal.example.org/?a=1&amp;b=&quot;2&quot;"),
+    (None, None), ("", None), ("http://portal.example.org/", None), ("portal.example.org", None),
+    ("javascript:alert(1)", None), ("https:///", None), ("https://", None)])
+def test_all_apps_is_offered_only_with_an_https_address(repo, monkeypatch, value, href):
+    pytest.importorskip("fastapi")
+    monkeypatch.delenv("BS_APPS_PAGE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("BS_APPS_PAGE", value)
+    page = _request("GET", "/nothing", BROWSER)[2].decode()
+    found = re.findall(r'<a class="action" href="([^"]*)" rel="noreferrer">All apps</a>', page)
+    assert found == ([href] if href else []) and page.count("All apps") == len(found)
+
+
+def play(story: str, page: str | None = None) -> dict:
+    """Run ui/app.js in Node and return what `story` put in `seen`: the body of
+    an async function, with open(), wait() and the rest of tests/app_harness.js
+    at hand, and `page` as PAGE."""
+    if not shutil.which("node"):
+        pytest.skip("needs Node to run the page's code")
+    with open(os.path.join(ROOT, "tests", "app_harness.js"), encoding="utf-8") as fh:
+        kit, own, _ = fh.read().partition("\n(async () => {\n")
+    assert own, "app_harness.js no longer starts its stories with (async () => {"
+    code = (f"{kit}\nconst PAGE = {json.dumps(page)};\n(async () => {{ const seen = {{}};\n{story}\n"
+            "process.stdout.write(JSON.stringify(seen), () => process.exit()); })()"
+            ".catch(e => { console.error(e && e.stack || e); process.exit(1); });\n")
+    r = subprocess.run(["node", "-", os.path.join(ROOT, "ui")], input=code, capture_output=True,
+                       text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+TAB_STORY = """
+const create = vm.createContext, slides = [];
+let page;
+const shown = () => page.all(".tab.active").map(t => t.id);
+vm.createContext = c => create(Object.assign(c, { sbMotion: { drawn() {}, slideTo(back, draw) { const was = shown(); draw(); slides.push([back, ...was, ...shown()]); } } }));
+page = open("127.0.0.1", "#digests", {});
+await wait();
+seen.tabs = page.run("TABS");
+seen.buttons = page.all("nav button").map(b => b.dataset.tab);
+seen.first = [slides.length, ...shown()];
+page.all("nav button").find(b => b.dataset.tab === "profile").click();
+page.run('showTab("setup"); showTab("setup")');
+page.run('location.hash = "#runs"'); page.heard.hashchange(); page.heard.hashchange();
+seen.slides = slides;
+vm.createContext = create;                 // and a page whose sb-motion.js did not load
+page = open("127.0.0.1", "#digests", {});
+await wait();
+page.run('showTab("runs")');
+seen.plain = shown();
+"""
+
+
 def test_a_tab_change_slides_in_tab_order():
     """app.js slides <main> the way the tabs run (style.css), from the order of
     TABS, which must be the order the page shows them in. The kit's `overflow:
-    clip` would lose the page's scroll here, so <body> clips sideways only."""
-    import re
-    ui = os.path.join(os.path.dirname(__file__), os.pardir, "ui")
-    read = {}
-    for name in ("index.html", "app.js", "style.css"):
-        with open(os.path.join(ui, name), encoding="utf-8") as fh:
-            read[name] = fh.read()
-    tabs = re.findall(r'"(\w+)"', re.search(r"const TABS = \[(.*?)\]", read["app.js"]).group(1))
-    assert tabs == re.findall(r'<button data-tab="(\w+)">', read["index.html"])
-    assert "slideTo(TABS.indexOf(name) < TABS.indexOf(from), draw)" in read["app.js"]
-    assert "t !== currentTab) showTab(t)" in read["app.js"]
-    assert "body { overflow-x: clip; }" in read["style.css"]
-    assert "overflow: clip" not in read["style.css"]
+    clip` would lose the page's scroll here, so <body> clips sideways only.
+    The slide itself is sb-motion.js's."""
+    with open(os.path.join(ROOT, "ui", "style.css"), encoding="utf-8") as fh:
+        style = fh.read()
+    assert "body { overflow-x: clip; }" in style
+    assert "overflow: clip" not in style
+    seen = play(TAB_STORY)
+    assert seen["tabs"] == seen["buttons"] and len(seen["tabs"]) == 5
+    assert seen["first"] == [0, "tab-digests"]            # no slide on the first load,
+    assert seen["slides"] == [                            # nor for the tab already shown
+        [False, "tab-digests", "tab-profile"], [True, "tab-profile", "tab-setup"],
+        [False, "tab-setup", "tab-runs"]]
+    assert seen["plain"] == ["tab-runs"]
 
 
 def test_the_page_follows_the_devices_light_or_dark_setting():
@@ -1220,13 +1443,57 @@ def test_the_page_follows_the_devices_light_or_dark_setting():
     ui = os.path.join(os.path.dirname(__file__), os.pardir, "ui")
     with open(os.path.join(ui, "index.html"), encoding="utf-8") as fh:
         page = fh.read()
-    assert '<html lang="en" data-theme="auto" data-motion>' in page
+    assert '<html lang="en" data-theme="auto" data-motion data-late>' in page
     assert page.index('href="tokens.css"') < page.index('href="style.css"')
     assert 'content="#f9eee2" media="(prefers-color-scheme: light)"' in page
     with open(os.path.join(ui, "tokens.css"), encoding="utf-8") as fh:
         assert ':root[data-theme="auto"]' in fh.read()
     with open(os.path.join(ui, "build_demo.py"), encoding="utf-8") as fh:
-        assert '<html lang="en" data-theme="auto">' in fh.read().split('LANDING = """', 1)[1]
+        assert '<html lang="en" data-theme="auto" data-motion>' in fh.read().split('LANDING = """', 1)[1]
+
+
+CURRENT_STORY = """
+const entry = { n: 1, company: "Acme", title: "Engineer", body: "", marked_apply: false, marked_skip: false, marked_letter: false };
+const digest = date => ({ date, preamble: "", entries: [entry] });
+const folder = company => ({ company, employer: true, on_disk: true, files: [], roles: [] });
+const page = open("127.0.0.1", "#digests", {
+  "/api/digests": [{ date: "2026-02-02" }, { date: "2026-01-01" }],
+  "/api/digests/2026-02-02": digest("2026-02-02"), "/api/digests/2026-01-01": digest("2026-01-01"),
+  "/api/applications": { file: "", statuses: ["applied"], meaning: {}, stage: {}, ended: [], today: "2026-02-02", folders: [folder("Acme"), folder("Birch")] },
+  "/api/profile": ["a.md", "b.md"].map(path => ({ path, exists: true, about: "" })), "/api/profile/a.md": "a", "/api/profile/b.md": "b",
+});
+const named = n => n.dataset.tab || n.dataset.date || n.dataset.app || n.kids[0];
+// What is marked in a list: by the class, then by aria-current, with its kind.
+const marks = sel => [page.all(sel).filter(n => n.classList.contains("active")).map(named),
+                      page.all(sel).filter(n => n.hasAttribute("aria-current")).map(n => [named(n), n.getAttribute("aria-current")])];
+await wait();
+seen.reason = page.one(".entry").querySelectorAll("input")[2].getAttribute("aria-label");
+seen.digests = [marks("#digest-list .item")];
+page.run('openDigest("2026-01-01")'); await wait();
+seen.digests.push(marks("#digest-list .item"));
+page.run('showTab("applications")'); await wait();
+seen.apps = [marks("#app-list .item")];
+page.run('openApplication("Birch")'); await wait();
+seen.apps.push(marks("#app-list .item"));
+page.run('showTab("profile")'); await wait();
+seen.files = [marks("#profile-list .item")];
+for (const b of page.all("#profile-list .item")) { b.click(); await wait(); seen.files.push(marks("#profile-list .item")); }
+seen.tabs = marks("nav button");
+seen.panels = page.all(".tab.active").map(t => [t.id, t.hasAttribute("aria-current")]);
+"""
+
+
+def test_the_open_tab_and_item_carry_aria_current_and_no_other():
+    seen = play(CURRENT_STORY)
+
+    def one(name, kind="true"):
+        return [[name], [[name, kind]]]
+    assert seen["tabs"] == one("profile", "page")
+    assert seen["digests"] == [one("2026-02-02"), one("2026-01-01")]
+    assert seen["apps"] == [one("all"), one("Birch")]
+    assert seen["files"] == [[[], []], one("a.md"), one("b.md")]
+    assert seen["panels"] == [["tab-profile", False]]     # a panel is not announced as current
+    assert seen["reason"] == "Skip reason"
 
 
 def test_a_screen_reader_hears_the_status_line_and_which_tab_is_open():
@@ -1234,18 +1501,15 @@ def test_a_screen_reader_hears_the_status_line_and_which_tab_is_open():
     so they are read out. The skip-reason box has a name of its own, which a
     placeholder stops being once something is typed. The open tab, digest,
     application and profile file carry aria-current beside the class that styles
-    them, set and cleared by the one helper."""
-    import re
+    them, set and cleared by the one helper (the test above runs it)."""
     with open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8") as fh:
         page = fh.read()
     assert '<span id="status" class="status" role="status" aria-live="polite"></span>' in page
     with open(os.path.join(ROOT, "ui", "app.js"), encoding="utf-8") as fh:
         js = fh.read()
-    reason = re.search(r'const reason = el\("input", \{([^}]*)\}', js).group(1)
-    assert '"aria-label": "Skip reason"' in reason
-    assert 'if (on) node.setAttribute("aria-current", kind); else node.removeAttribute("aria-current");' in js
-    assert 'markCurrent(b, b.dataset.tab === name, "page")' in js
-    for where in ("b.dataset.date === date", "b.dataset.app === appOpen", "b === btn"):
-        assert f"markCurrent(b, {where})" in js
+    # The keyboard's first stop skips to the content, and every field that is typed in has a name.
+    assert page.index('<a class="skip-link" href="#main">') < page.index("<header>") < page.index('<main id="main" tabindex="-1">')
+    fields = re.findall(r'el\("(?:textarea|input)", \{([^}]*)\}', js)
+    assert len(fields) > 10 and [f for f in fields if "aria-label" not in f and not re.search('type: "(checkbox|radio)"|q.multiSelect', f)] == []
     # Only the tab panels, which are not announced as current, keep the bare class.
     assert re.findall(r'(\w+)\.classList\.toggle\("active"', js) == ["node", "t"]

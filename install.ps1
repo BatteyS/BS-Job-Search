@@ -419,11 +419,36 @@ function Get-TemplateRemote {
   return $null
 }
 
+# The lines of a uv.lock without what a package index says about itself: where
+# it and each file are (a file's name stays), and a file's size and upload time,
+# which many mirrors leave out. Names, versions and hashes stay.
+function Get-Packages([string[]]$Lines) {
+  return (($Lines -replace 'registry = "[^"]*"', 'registry' -replace 'url = "(?:[^"]*/)?([^"/]*)"', 'url = "$1"' `
+    -replace ', (?:size = \d+|upload-time = "[^"]*")', '') -join "`n")
+}
+
+# Where uv is set to use a mirror, as in many companies, it writes the mirror's
+# addresses into uv.lock. When that is the only change here, put the file back:
+# it is nobody's work, and uv writes the addresses again by itself.
+function Restore-Lock {
+  if (-not (Invoke-GitHere @('status', '--porcelain', '--untracked-files=no'))) { return }
+  if (($script:Printed -join "`n") -cne ' M uv.lock') { return }
+  try {
+    # Not through Invoke-GitHere, which would put the whole file in the log.
+    $was = @(& $script:Git -C $script:Dir show HEAD:uv.lock 2>$null)
+    $now = [IO.File]::ReadAllLines((Join-Path $script:Dir 'uv.lock'))
+  } catch { return }
+  if ((Get-Packages $was) -cne (Get-Packages $now)) { return }
+  Invoke-GitHere @('checkout', '--quiet', '--', 'uv.lock') | Out-Null
+}
+
 # Bring a plain clone of the template up to date, when the copy needs it to
-# run: only a fast-forward, only with nothing uncommitted, and never a copy
-# backed up to a repository of its own (the page's Update handles that).
+# run: only a fast-forward, only with nothing uncommitted (but see
+# Restore-Lock), and never a copy backed up to a repository of its own (the
+# page's Update handles that).
 function Update-FromTemplate {
   if ((Get-TemplateRemote) -ne 'origin') { return $false }
+  Restore-Lock
   if (-not (Invoke-GitHere @('status', '--porcelain', '--untracked-files=no'))) { return $false }
   if ("$($script:Printed)".Trim()) { return $false }
   if (-not (Invoke-GitHere @('fetch', '--quiet', 'origin'))) { return $false }
@@ -785,5 +810,7 @@ try {
   if ($KeepEncoding) { try { [Console]::OutputEncoding = $KeepEncoding } catch { } }
 }
 # A failure ends with exit code 1 where that closes nothing anyone is reading:
-# run as a file, or by a powershell -c of its own, as the one line once was.
-if ($Failed -and ($ScriptPath -or ([Environment]::GetCommandLineArgs() -match '^-(c|command)$'))) { exit 1 }
+# run as a file, or by a powershell -c of its own, as the one line once was. With
+# -NoExit the window is someone's to read, as VS Code's (-noexit -command) is.
+$Given = [Environment]::GetCommandLineArgs()
+if ($Failed -and ($ScriptPath -or (($Given -match '^-(c|command)$') -and -not ($Given -match '^-noe')))) { exit 1 }

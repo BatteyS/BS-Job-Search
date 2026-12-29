@@ -1,5 +1,6 @@
 {
   "variant": "chronological",
+  "max_pages": 1,
   "experience": [
     {"employer": "Brightline Analytics", "role": "Senior Product Marketing Manager",
      "bullets": [
@@ -31,5 +32,19 @@
   "sections": {
     "Speaking & Writing": ["Win/loss interviews sales will actually read", "Pricing is a positioning decision"],
     "Awards": ["company award for the forecasting launch"]
-  }
+  },
+  "fill": [
+    {"employer": "Brightline Analytics", "role": "Product Marketing Manager",
+     "bullets": ["trial-to-paid conversion rose from 9% to 13%"]},
+    {"employer": "Cobalt Freight Systems", "role": "Product Marketing Manager",
+     "bullets": ["Wrote the launch plan for the carrier rating feature"]},
+    {"employer": "Harbor & Pine", "role": "Marketing Strategist",
+     "bullets": ["Interviewed more than 30 customers a year"]},
+    {"employer": "Brightline Analytics", "role": "Senior Product Marketing Manager",
+     "bullets": ["Ran 20 customer interviews on the reporting product"]},
+    {"employer": "Brightline Analytics", "role": "Product Marketing Manager",
+     "bullets": ["4 webinars a quarter"]},
+    {"employer": "Harbor & Pine", "role": "Marketing Strategist",
+     "bullets": ["Promoted from associate to strategist in 2016"]}
+  ]
 }

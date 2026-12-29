@@ -51,7 +51,7 @@ has not turned on**: those boards' terms prohibit scraping, and turning one on i
 user's decision. The scan prints a warning line for each scraped board it runs; pass
 those through.
 
-A few minutes across ~190 boards plus the other sources, all fetched side by side;
+A few minutes across the company boards plus the other sources, all fetched side by side;
 LinkedIn, paced at one query every few seconds, is usually the slowest, and every source
 and scraped board reports its time. Writes `data/candidates-YYYY-MM-DD.json` (a second scan
 that day writes `candidates-YYYY-MM-DD-2.json`; the last line it prints names the file),

@@ -1,5 +1,6 @@
 {
   "variant": "chronological",
+  "max_pages": 1,
   "experience": [
     {"employer": "Brightline Analytics", "role": "Senior Product Marketing Manager",
      "bullets": [
@@ -26,5 +27,24 @@
   "skills": ["Product marketing:", "Tools:"],
   "sections": {
     "Speaking & Writing": ["Pricing is a positioning decision", "Win/loss interviews sales will actually read"]
-  }
+  },
+  "fill": [
+    {"employer": "Brightline Analytics", "role": "Senior Product Marketing Manager",
+     "bullets": ["Led the launch of the forecasting module"]},
+    {"employer": "Harbor & Pine", "role": "Marketing Strategist",
+     "bullets": ["Interviewed more than 30 customers a year"]},
+    {"employer": "Brightline Analytics", "role": "Senior Product Marketing Manager",
+     "bullets": ["Runs quarterly sales enablement"]},
+    {"employer": "Cobalt Freight Systems", "role": "Product Marketing Manager",
+     "bullets": ["Wrote the launch plan for the carrier rating feature"]},
+    {"employer": "Harbor & Pine", "role": "Marketing Strategist",
+     "bullets": ["quarterly survey of B2B software buyers"]},
+    {"employer": "Brightline Analytics", "role": "Product Marketing Manager",
+     "bullets": ["12 customer case studies"]},
+    {"employer": "Cobalt Freight Systems", "role": "Product Marketing Manager",
+     "bullets": ["customer advisory board"]},
+    {"employer": "Brightline Analytics", "role": "Product Marketing Manager",
+     "bullets": ["Set up the launch process the company still runs"]},
+    {"section": "Awards", "match": "company award for the forecasting launch"}
+  ]
 }

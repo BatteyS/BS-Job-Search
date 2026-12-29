@@ -45,6 +45,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import core  # noqa: E402
@@ -152,6 +153,22 @@ def agent_plist(root: str, port: int = PORT, label: str = LABEL) -> bytes:
     })
 
 
+def agent_elsewhere() -> str | None:
+    """The folder launchd starts the page from, when it is not this one: the
+    copy was moved after phone access was set up. None when it is this one, or
+    the agent's file does not say."""
+    try:
+        with open(plist_path(), "rb") as fh:
+            root = plistlib.load(fh)["WorkingDirectory"]
+    except (OSError, ValueError, KeyError, TypeError, ExpatError):
+        return None
+    try:
+        # Not by name: a Mac takes one folder's name in capitals or not.
+        return None if os.path.samefile(root, core.ROOT) else root
+    except OSError:
+        return root
+
+
 def _launchctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=30)
 
@@ -176,7 +193,7 @@ def _unload(label: str) -> None:
 
 def _health(port: int, timeout: float) -> dict | None:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=timeout) as r:
+        with core.local_open(f"http://127.0.0.1:{port}/api/health", timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
@@ -186,7 +203,7 @@ def _post(port: int, path: str) -> tuple[int, str]:
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=b"{}", method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with core.local_open(req, timeout=10) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")
@@ -389,9 +406,11 @@ def old_root(cli: str, roots: dict[int, str] | None, host: str | None) -> str:
 
 # ------------------------------------------------------------------- what
 
-def diagnose(ts: dict, remote: dict | None, agent: dict) -> dict | None:
+def diagnose(ts: dict, remote: dict | None, agent: dict,
+             roots: dict[int, str] | None = None) -> dict | None:
     """Why phone access, set up here, does not work now, and what to do: the
-    first of these that holds. None when it works, or was never set up. The
+    first of these that holds. None when it works, or was never set up. `roots`
+    is what serving() found, None when it cannot say, which blames nothing. The
     Setup tab and the installer both say this, so they cannot disagree."""
     if not remote:
         return None
@@ -425,6 +444,17 @@ def diagnose(ts: dict, remote: dict | None, agent: dict) -> dict | None:
                 "text": "Job Search is switched off in System Settings > General > Login Items & "
                         "Extensions, under Allow in the Background, so launchd no longer starts "
                         "the page. Turn it on there, then set phone access up again."}
+    if agent.get("elsewhere"):
+        return {"code": "moved-copy", "label": "set up for another folder",
+                "text": f"launchd starts the page from {agent['elsewhere']}, not from this folder. "
+                        "Set phone access up again."}
+    if roots is not None and not ours(roots.get(HTTPS_PORT)):
+        target = roots.get(HTTPS_PORT)
+        now = f"forwards {core.remote_url(remote)} to something else ({target})" if target else (
+            f"no longer forwards {core.remote_url(remote)}")
+        return {"code": "not-forwarded", "label": "not forwarded",
+                "text": f"Tailscale {now}, so your phone does not reach the page. Set phone "
+                        "access up again."}
     return None
 
 
@@ -435,16 +465,21 @@ def status() -> dict:
     ts = tailscale_status()
     remote = core.remote_access()
     where = protected_folder(core.ROOT)
-    agent = {"installed": os.path.isfile(plist_path()), "loaded": agent_loaded()}
+    agent = {"installed": os.path.isfile(plist_path()), "loaded": agent_loaded(),
+             "elsewhere": agent_elsewhere()}
     here = cd(core.ROOT)
+    cli = find_tailscale() if remote and ts["running"] else None
+    roots = serving(cli) if cli else None
     return {"mac": sys.platform == "darwin", "protected": where,
             "move": f"mv {_sh(core.ROOT)} ~/job-search && cd ~/job-search && sh install.sh --phone"
                     if where else None,
             "agent": agent, "tailscale": ts, "remote": remote,
             "url": core.remote_url(remote) if remote else None,
             "ready": bool(remote and ts["running"] and ts["host"] == remote["host"]
-                          and remote.get("https_port") == HTTPS_PORT and agent["loaded"]),
-            "why": None if where else diagnose(ts, remote, agent),
+                          and remote.get("https_port") == HTTPS_PORT and agent["loaded"]
+                          and not agent["elsewhere"]
+                          and (roots is None or ours(roots.get(HTTPS_PORT)))),
+            "why": None if where else diagnose(ts, remote, agent, roots),
             "setup": f"{here} && sh install.sh --phone",
             "disable": f"{here} && uv run python ui/phone.py disable",
             "awake": SLEEP, "recover": RECOVER}
@@ -462,7 +497,7 @@ def check() -> int:
         return 1
     why = s["why"]
     if not why:
-        say(f"Not set up. To set it up: {s['setup']}")
+        say(f"Not set up. To set it up:\n    {s['setup']}")
         return 1
     say(f"Phone access: {why['label']}. {why['text']}")
     if why["code"] != "tailscale":

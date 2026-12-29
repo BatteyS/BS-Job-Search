@@ -20,7 +20,7 @@ If the resume for this role was tailored already, the posting is saved beside it
 `tailor-resume` Step 1 does:
 
 ```bash
-python scripts/fetch_posting.py --url "<url>" --out "Applications/<Company>/<Job Title> - posting.txt"
+python scripts/fetch_posting.py --url "<url>" --company "<Company>" --title "<Job Title>"
 ```
 
 **Never write a letter from a digest snippet.** Read the posting for what the role owns,

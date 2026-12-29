@@ -1,7 +1,5 @@
 """Checks on presets/metros.yaml and the location filter that reads it.
 
-    python tests/test_locations.py
-
 Every check builds its profile from the library itself, so nothing here reads
 a user's files or the network. The cases in test_cases are real location
 strings from job boards, each one a way the filter has gone wrong before.
@@ -9,15 +7,9 @@ strings from job boards, each one a way the filter has gone wrong before.
 
 from __future__ import annotations
 
-import os
-import sys
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
-
-import adzuna_source  # noqa: E402
-import scan_config  # noqa: E402
-from fetch_jobs import LocationResolver, load_places  # noqa: E402
+import adzuna_source
+import scan_config
+from fetch_jobs import LocationResolver, load_places
 
 LIB = load_places()
 METROS = LIB["metros"]
@@ -121,6 +113,13 @@ CASES = [
     ("San Francisco | Toronto | New York | Montreal | Seattle", ("bay_area", False)),
     ("Toronto, Ontario - Remote; Atlanta, GA - Hybrid", ("atlanta", False)),
     ("Barcelona; Dublin; London", None),
+    ("San Francisco, CA / London, UK", ("bay_area", False)),
+    ("Chicago, IL or Toronto", ("chicago", False)),
+    ("Burlington / Shelburne, MA", ("boston", False)),
+    ("Remote / London", None),
+    ("Worcester / Birmingham, UK", None),
+    ("San Jose / Heredia, Costa Rica", None),
+    ("Remote (Canada or US)", REMOTE),
     # Remote beside a non-US place is remote there, unless the US is named.
     ("Remote", REMOTE),
     ("Remote (US or Canada)", REMOTE),
@@ -137,6 +136,18 @@ CASES = [
     ("Portland, ME", None),
     ("Portland", ("portland", False)),
     ("Manhattan Beach, Los Angeles County, CA", ("los_angeles", False)),
+    # Also with a ZIP code or a bracket behind the state's name.
+    ("Portland, Maine 04101", None),
+    ("Columbus, Georgia (Hybrid)", None),
+    ("Austin, Minnesota (On-site)", None),
+    ("Austin, Texas 78701", ("austin", False)),
+    ("Boston, New York (Hybrid)", ("boston", False)),
+    ("New York, California (Hybrid)", ("new_york", False)),
+    ("New York, Illinois", ("new_york", False)),
+    ("New York, Texas/Remote", ("new_york", True)),
+    ("1100 New York Ave NW, Washington, DC", ("washington_dc", False)),
+    ("New York Mills, Minnesota", None),
+    ("Buffalo, New York, Pennsylvania", None),
     # Ambiguous names need a state; spelled out counts.
     ("Dublin", None),
     ("Dublin, Ireland", None),
@@ -161,6 +172,101 @@ CASES = [
     ("Boston, Lincolnshire, United Kingdom", None),
     ("San Jose, Costa Rica", None),
     ("Kansas City, KS", ("kansas_city", False)),
+    # Behind a town, "New York" is the state.
+    ("Buffalo, New York", None),
+    ("Buffalo, New York, United States", None),
+    ("Buffalo-New York-United States of America", None),
+    ("West Point, New York (Hybrid)", None),
+    ("Rochester, New York 14604", None),
+    ("Troy, New York", None),
+    # ...but not in a list of offices, nor for a town better known abroad.
+    ("London, Amsterdam, New York", ("new_york", False)),
+    ("Paris, Geneva, New York (Hybrid)", ("new_york", False)),
+    ("Milan, Rome, New York", ("new_york", False)),
+    ("LA, San Francisco", ("bay_area", False)),
+    ("Hybrid - LA, Chicago", ("chicago", False)),
+    ("US, LA, Alexandria", None),
+    ("Buffalo, New York, Albany, New York", None),
+    ("Remote, Buffalo, New York", REMOTE),
+    ("White Plains, New York", ("new_york", False)),
+    # The state written first is the state too.
+    ("United States, New York, Rochester", None),
+    ("US, New York, Buffalo", None),
+    ("USA, New York, Albany", None),
+    ("US-New York-Buffalo", None),
+    ("US, New York, Buffalo, 14201", None),
+    ("US, New York, Batavia", None),
+    ("NY - Batavia", None),
+    ("Remote - US, New York, Buffalo", REMOTE),
+    ("United States, New York, New York", ("new_york", False)),
+    ("US, New York, Manhattan", ("new_york", False)),
+    ("US, New York, White Plains", ("new_york", False)),
+    ("US, New York, Hudson Yards", ("new_york", False)),
+    ("US, New York, 11 Wall Street", ("new_york", False)),
+    ("US, New York, Full-time", ("new_york", False)),
+    ("US, New York, London", ("new_york", False)),
+    # A neighbourhood, an address or a label is no town.
+    ("Hudson Yards, New York", ("new_york", False)),
+    ("In-person, New York", ("new_york", False)),
+    ("SF, New York", ("new_york", False)),
+    ("Contract - New York", ("new_york", False)),
+    ("Co-op - New York", ("new_york", False)),
+    ("Bryant Park, New York", ("new_york", False)),
+    ("NoMad, New York", ("new_york", False)),
+    ("US - New York - Broadway", ("new_york", False)),
+    ("A Place Nobody Knows, New York", ("new_york", False)),
+    ("Union Square, New York", ("new_york", False)),
+    ("Times Square, New York", ("new_york", False)),
+    ("Upper East Side, New York", ("new_york", False)),
+    ("Lower East Side, New York", ("new_york", False)),
+    ("Williamsburg, New York", ("new_york", False)),
+    ("Chelsea, New York", ("new_york", False)),
+    ("Columbus Circle, New York", ("new_york", False)),
+    ("Madison Avenue, New York", ("new_york", False)),
+    ("Wall Street, New York", ("new_york", False)),
+    ("Rockefeller Center, New York", ("new_york", False)),
+    ("Columbia University, New York", ("new_york", False)),
+    ("JFK Airport, New York", ("new_york", False)),
+    ("Corporate - New York", ("new_york", False)),
+    ("Full-time - New York", ("new_york", False)),
+    # Anywhere else it is the city.
+    ("New York, New York", ("new_york", False)),
+    ("Staten Island, New York", ("new_york", False)),
+    ("345 Park Avenue, New York", ("new_york", False)),
+    ("US, NY, New York", ("new_york", False)),
+    ("Remote - New York", ("new_york", True)),
+    ("Hybrid - New York", ("new_york", False)),
+    ("London, New York", ("new_york", False)),
+    ("Omaha, New York, Tulsa", ("new_york", False)),
+    ("Georgia, New York", ("new_york", False)),
+    # A state before the city, or without a comma, counts too.
+    ("United States, Georgia, Columbus", None),
+    ("US, GA, Columbus", None),
+    ("US-GA-Columbus", None),
+    ("ME - Portland", None),
+    ("Portland ME", None),
+    ("Portland ME 04101, US", None),
+    ("US, OH, Columbus", ("columbus", False)),
+    ("OR - Portland", ("portland", False)),
+    ("Portland OR", ("portland", False)),
+    # Not a state that belongs to the place before, nor a list, nor the word "or".
+    ("Albany, NY, Chicago", ("chicago", False)),
+    ("Washington, Boston", ("boston", False)),
+    ("Texas, Chicago", ("chicago", False)),
+    ("NY, Boston", ("boston", False)),
+    ("DC, Boston", ("boston", False)),
+    ("Hybrid - NY, Boston", ("boston", False)),
+    ("Remote (US), NY, Boston", ("boston", True)),
+    ("US, NY, Boston", None),
+    ("Boston OR Remote", ("boston", True)),
+    # A county is not the city it is named after, unless it holds that city.
+    ("Bellville, Austin County, TX", None),
+    ("Bellville, Austin County", None),
+    ("Crockett, Houston County, TX", None),
+    ("Rosemead, Los Angeles County, CA", ("los_angeles", False)),
+    ("Ramona, San Diego County, CA", ("san_diego", False)),
+    ("Seagoville, Dallas County", ("dallas", False)),
+    ("Austin, Travis County, TX", ("austin", False)),
 ]
 
 
@@ -168,6 +274,16 @@ def test_cases():
     r = resolver()
     check([f"{raw!r} -> {where(r, raw)}, expected {want}"
            for raw, want in CASES if where(r, raw) != want])
+
+
+def test_a_list_of_cities_names_new_york():
+    r = resolver(only={"new_york"})
+    check([f"{raw!r} -> {where(r, raw)}" for raw in [
+        "Chicago, New York, San Francisco", "San Francisco, New York", "Chicago - New York",
+        "Austin, Omaha, New York", "Boston, MA, New York", "Washington, D.C., New York", "Chicago and New York"]
+        if where(r, raw) != ("new_york", False)])
+    r = resolver(only={"boston"})
+    assert where(r, "New York, Boston") == ("boston", False)
 
 
 def test_longer_names_win():
@@ -197,17 +313,3 @@ def test_adzuna_adds_the_state():
     assert j.location_raw == "Burlington, Middlesex County, MA", j.location_raw
     r["location"].pop("area")
     assert adzuna_source.to_job(r, "Boston, MA").location_raw == "Burlington, Middlesex County"
-
-
-if __name__ == "__main__":
-    tests = [(k, v) for k, v in globals().items() if k.startswith("test_") and callable(v)]
-    failed = 0
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"ok      {name}")
-        except AssertionError as e:
-            failed += 1
-            print(f"FAILED  {name}: {e}")
-    print(f"\n{len(tests) - failed} of {len(tests)} passed")
-    raise SystemExit(1 if failed else 0)

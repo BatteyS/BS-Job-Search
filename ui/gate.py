@@ -93,7 +93,7 @@ def _allowed(config: Config, scope) -> bool:
     if ((scope.get("client") or ("",))[0] != config.peer
             or len(secret) != 1 or not hmac.compare_digest(secret[0], config.secret)
             or got.get(b"host") != [config.host.encode()]
-            or scope["path"].rstrip("/") in NEVER):
+            or scope["path"].rstrip("/\n") in NEVER):
         return False
     origin = got.get(b"origin")
     if origin is None:                       # a change must say where it is from

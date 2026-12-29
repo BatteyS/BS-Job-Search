@@ -1,5 +1,6 @@
-# Personal contact details -- the ONLY file holding them, so the repo can be
-# shared or made public without a scrub. Not synced: recreate it once per
+# Personal contact details -- the ONLY file holding them, so your phone number
+# and email stay out of the repository. Keep it private all the same: your
+# profile and resume facts are tracked. Not synced: recreate this file once per
 # machine from content/contact.example.md.
 content/contact.local.md
 

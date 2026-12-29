@@ -1,7 +1,6 @@
 """Check job titles against the role clusters, offline.
 
     python scripts/try_titles.py "Registered Nurse - CVICU" "Travel RN - ICU"
-    python scripts/try_titles.py --file titles.txt
     python scripts/try_titles.py --clusters-file examples/nurse-sacramento/clusters.yaml "Nurse Educator"
 
 For each title it prints the clusters that keep it, the pattern that drops it,
@@ -40,18 +39,10 @@ def verdict(why: dict[str, tuple[str, str] | None]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("titles", nargs="*", help="job titles to check")
-    ap.add_argument("--file", help="a file of titles, one per line")
+    ap.add_argument("titles", nargs="+", help="job titles to check")
     ap.add_argument("--clusters-file", default=scan_config.CLUSTERS_YAML)
     ap.add_argument("--clusters", help="comma-separated cluster ids (default: all)")
     args = ap.parse_args()
-
-    titles = list(args.titles)
-    if args.file:
-        with open(args.file, encoding="utf-8") as fh:
-            titles += [t.strip() for t in fh if t.strip() and not t.startswith("#")]
-    if not titles:
-        raise SystemExit("give some titles, or --file with one per line")
 
     cfg = scan_config.load_yaml(args.clusters_file)
     ids = [c["id"] for c in cfg.get("clusters") or []]
@@ -63,13 +54,13 @@ def main() -> int:
                          f"available: {', '.join(ids)}")
 
     matcher = ClusterMatcher(cfg)
-    width = min(max(len(t) for t in titles), 60)
+    width = min(max(len(t) for t in args.titles), 60)
     kept = 0
-    for t in titles:
+    for t in args.titles:
         why = matcher.explain(t, active)
         kept += any(w is None for w in why.values())
         print(f"  {t:<{width}}  {verdict(why)}")
-    print(f"\n{kept} of {len(titles)} kept", file=sys.stderr)
+    print(f"\n{kept} of {len(args.titles)} kept", file=sys.stderr)
     return 0
 
 

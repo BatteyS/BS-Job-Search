@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
 import sys
@@ -16,9 +17,10 @@ from extract_text import extract
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
 
-def para(text: str, bullet: bool = False) -> str:
-    num = ('<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+def para(text: str, bullet: bool = False, num_id: int = 1, style: str = "") -> str:
+    num = (f'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{num_id}"/></w:numPr>'
            if bullet else "")
+    num = f'<w:pPr><w:pStyle w:val="{style}"/>{num}</w:pPr>'
     runs = "<w:tab/>".join(f"<w:t>{t}</w:t>" for t in text.split("\t"))
     return f"<w:p>{num}<w:r>{runs}</w:r></w:p>"
 
@@ -33,10 +35,52 @@ def make_docx(path, body: list[str], header: str | None = None) -> None:
 
 def test_docx_keeps_the_header_bullets_and_tabs(tmp_path):
     path = tmp_path / "resume.docx"
-    make_docx(path, [para("Acme\tJan 2022 – Present"), para("Led the rollout.", bullet=True)],
+    make_docx(path, [para("Acme\tJan 2022 – Present"), para("Led the rollout.", bullet=True),
+                     para("Ran it.", style="ListBullet2"), para("Plain.", bullet=True, num_id=0),
+                     para("Off.", bullet=True, num_id=0, style="ListBullet")],
               header="Jordan Rivera")
     assert extract(str(path)).splitlines() == [
-        "Jordan Rivera", "Acme\tJan 2022 – Present", "- Led the rollout."]
+        "Jordan Rivera", "Acme\tJan 2022 – Present", "- Led the rollout.", "- Ran it.",
+        "Plain.", "Off."]
+
+
+def locked_pdf() -> bytes:
+    writer, out = pytest.importorskip("pypdf").PdfWriter(), io.BytesIO()
+    writer.add_blank_page(100, 100)
+    writer.encrypt("secret", algorithm="RC4-128")
+    writer.write(out)
+    return out.getvalue()
+
+
+def broken_docx() -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("word/document.xml", "<w:document")
+    return out.getvalue()
+
+
+def damaged_docx() -> bytes:
+    """A whole zip whose compressed text is damaged."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("word/document.xml", "<w:document>" + "abc" * 99)
+    data = bytearray(out.getvalue())
+    start = 30 + len("word/document.xml")
+    data[start:start + 4] = b"\xff" * 4
+    return bytes(data)
+
+
+@pytest.mark.parametrize("name, data, message", [
+    ("r.docx", damaged_docx, "again as .docx or PDF"),
+    ("r.docx", lambda: b"\xd0\xcf\x11\xe0 an old .doc", "again as .docx or PDF"),
+    ("r.docx", broken_docx, "again as .docx or PDF"),
+    ("r.pdf", lambda: b"not a pdf", "damaged or has a password"),
+    ("r.pdf", lambda: b"", "damaged or has a password"),
+    ("r.pdf", locked_pdf, "damaged or has a password")])
+def test_a_damaged_or_locked_file_says_what_to_do(tmp_path, name, data, message):
+    (tmp_path / name).write_bytes(data())
+    with pytest.raises(SystemExit, match=message):
+        extract(str(tmp_path / name))
 
 
 def test_text_passes_through(tmp_path):

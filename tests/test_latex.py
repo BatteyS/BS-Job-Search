@@ -136,4 +136,4 @@ def test_a_file_the_test_page_lacks_is_found_and_added(monkeypatch, capsys):
     builds = iter([(False, "! LaTeX Error: File `scalefnt.sty' not found.\n")])
     monkeypatch.setattr(install_latex, "test_build", lambda exe: next(builds))
     assert install_latex.ready("/Library/TeX/texbin/pdflatex", can_add=False) == 1
-    assert "again to install TinyTeX" not in capsys.readouterr().out    # it never would
+    assert "This TeX lacks scalefnt.sty" in capsys.readouterr().out
