@@ -20,8 +20,9 @@ const GATE_GONE = "The page is not answering. Reload to sign in again; if that d
 // Off the Mac, a service worker (sw.js) keeps a copy of this page and of what
 // it reads on this device, so the icon opens and shows the digests, the
 // applications and the profile files while the Mac cannot be reached. A
-// change still needs the Mac. Where a worker cannot run (a plain http:
-// address) registering fails, and the Mac answers as before.
+// tick or a status change waits here (outbox, below); any other change needs
+// the Mac. Where a worker cannot run (a plain http: address) registering
+// fails, and the Mac answers as before.
 // Forget this phone's copy (Setup, This phone) turns it off until asked again.
 const NO_COPY_KEY = "bs-job-search.nocopy";
 let noCopy = false;
@@ -64,6 +65,8 @@ async function api(path, opts = {}) {
   try { r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, ...(ctl ? { signal: ctl.signal } : {}) }); }
   catch (e) { throw new Error(GATED ? GATE_GONE : write && !ON_MAC ? NEEDS_MAC : e.message); }
   finally { if (timer) clearTimeout(timer); slowCalls.delete(ctl); }
+  // Only the proxy in front answered (ask() in sw.js), so nobody says the change was taken.
+  if (write && !ON_MAC && [502, 504].includes(r.status)) throw new Error(GATED ? GATE_GONE : NEEDS_MAC);
   noteServed(r);
   if (!r.ok) {
     let msg = r.statusText, current = null;
@@ -93,6 +96,10 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+// The skip link, without a hash of its own: the hash names the open tab. (A phone's
+// saved page may be older than this file and have none.)
+$(".skip-link")?.addEventListener("click", ev => { ev.preventDefault(); $("main").focus(); });
+
 // The open tab or item: the class shows it, aria-current tells a screen reader.
 function markCurrent(node, on, kind = "true") {
   node.classList.toggle("active", on);
@@ -121,30 +128,21 @@ function showTab(name) {
   else if (from !== name) slideTo(TABS.indexOf(name) < TABS.indexOf(from), draw);
   else if (NARROW.matches) window.scrollTo(0, 0);
   // Setup checks again each time it is shown: setup runs elsewhere, in Runs.
+  let filled = null;
   if (name === "setup") loadSetup();
-  else if (!loaded[name]) { loaded[name] = true; ({ digests: loadDigests, applications: loadApplications, runs: loadRuns, profile: loadProfile })[name](); }
-  location.hash = name;
+  else if (!loaded[name]) { loaded[name] = true; filled = ({ digests: loadDigests, applications: loadApplications, runs: loadRuns, profile: loadProfile })[name](); }
+  if (from === null && window.sbMotion) Promise.resolve(filled).catch(() => {}).then(sbMotion.drawn);
+  // The tab the page opens with is no step of its own, so Back leaves the page.
+  if (from !== null) location.hash = name;
+  else if (location.hash !== "#" + name) location.replace("#" + name);
 }
 
-// Slides <main> when the tab changes (style.css). From the SB design system
-// (snippets/tab-slide.js). `draw` runs without the slide where the browser
-// cannot animate, or the person asks for less motion.
-let lastSlide = null;
-function slideTo(back, draw) {
-  const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (calm || !document.startViewTransition) return draw();
-  const root = document.documentElement;
-  root.classList.remove("slide-forward", "slide-back", "slide-live");
-  root.classList.add(back ? "slide-back" : "slide-forward");
-  const slide = (lastSlide = document.startViewTransition(() => {
-    draw();
-    if (lastSlide === slide) root.classList.add("slide-live"); // from here the new content moves, and takes taps
-  }));
-  slide.ready.catch(() => {}); // a newer tap cut this one short: the tab still changes
-  slide.finished.catch(() => {}).then(() => {
-    if (lastSlide === slide) root.classList.remove("slide-forward", "slide-back", "slide-live");
-  });
-}
+// How the page moves is the SB design system's (sb-motion.js, which the page
+// loads first): it comes in once the first tab is drawn (drawn, below), fades
+// out to another address, and slides <main> when the tab changes. `draw` runs
+// without the slide where the browser cannot animate, or the person asks for
+// less motion; without the file everything still works, and nothing moves.
+const slideTo = window.sbMotion ? sbMotion.slideTo : (back, draw) => draw();
 
 // ------------------------------------------------------------- sidebars
 // On a phone (style.css, the narrow breakpoint) each tab's sidebar folds into
@@ -161,10 +159,19 @@ function setSide(tab, open) {
   sec.querySelector(".side-toggle").setAttribute("aria-expanded", String(open));
 }
 
+function nameSide(tab, ...label) { $("#tab-" + tab + " .side-label").replaceChildren(...label); }
+
+// What was there stays until the new item is, so nothing flashes and the page
+// keeps its height; only a slow answer says so. Returns how to call it off.
+function loadingSoon(view, wanted) {
+  const timer = setTimeout(() => { if (wanted()) view.replaceChildren(el("p", { class: "muted" }, "Loading…")); }, 300);
+  return () => clearTimeout(timer);
+}
+
 // What was picked: name it on the bar, and on a phone fold the list.
 function pickSide(tab, ...label) {
   const sec = $("#tab-" + tab);
-  if (label.length) sec.querySelector(".side-label").replaceChildren(...label);
+  if (label.length) nameSide(tab, ...label);
   if (!NARROW.matches) return;
   setSide(tab, false);
   const top = sec.getBoundingClientRect().top;
@@ -197,7 +204,7 @@ async function loadDigests() {
     markCurrent(b, d.date === currentDigest);
     return b;
   }));
-  if (!currentDigest) openDigest(digests[0].date);
+  if (!currentDigest) await openDigest(digests[0].date);
 }
 
 function digestCounts(d) {
@@ -210,15 +217,20 @@ function refreshDigestCounts(d) {
   if (currentDigest === d.date) $("#tab-digests .side-label").replaceChildren(d.date, " ", el("small", {}, digestCounts(d)));
 }
 
-async function openDigest(date) {
+// `again` draws the open one anew after a change elsewhere: the list, the fold
+// and the place in the page stay as they are.
+async function openDigest(date, again = false) {
   currentDigest = date;
   for (const b of document.querySelectorAll("#digest-list .item")) markCurrent(b, b.dataset.date === date);
   const counts = $(`#digest-list [data-date="${date}"] small`);
-  pickSide("digests", date, " ", el("small", {}, counts ? counts.textContent : ""));
+  const label = [date, " ", el("small", {}, counts ? counts.textContent : "")];
+  if (again) nameSide("digests", ...label); else pickSide("digests", ...label);
   const view = $("#digest-view");
-  view.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+  const mine = view.asked = {};
+  const ready = again ? () => {} : loadingSoon(view, () => view.asked === mine);
   let d;
-  try { d = await api("/api/digests/" + date); } catch (e) { if (currentDigest === date) view.replaceChildren(el("p", { class: "muted" }, e.message)); return; }
+  try { d = await api("/api/digests/" + date); } catch (e) { ready(); if (currentDigest === date) view.replaceChildren(el("p", { class: "muted" }, e.message)); return; }
+  ready();
   if (currentDigest !== date) return;   // another was opened meanwhile
   // Ticks made on this phone that the Mac has not taken yet show as made.
   for (const o of outbox) {
@@ -236,6 +248,7 @@ async function openDigest(date) {
   );
   view.replaceChildren(toolbar, verdictsOut, el("div", { class: "md", html: markdown(d.preamble) }));
   for (const e of d.entries) view.append(entryCard(date, e));
+  if (!again) view.scrollTop = 0;
 }
 
 function entryCard(date, e) {
@@ -282,9 +295,9 @@ function entryCard(date, e) {
       // Queued on this phone: the tick shows as made, and goes when the Mac answers.
       if (err.queued) { made(); waiting(); say(err.message); return; }
       say(err.message, true);
-      if (err.status === 409 && currentDigest === date) openDigest(date).then(() => say(err.message, true));
-      // Not saved at all: the boxes go back to what the file holds.
-      else if (!err.status) { apply.checked = e.marked_apply; skip.checked = e.marked_skip; letter.checked = e.marked_letter; reason.value = e.skip_reason || ""; }
+      if (err.status === 409 && currentDigest === date) openDigest(date, true).then(() => say(err.message, true));
+      // Not saved: the boxes go back to what the file holds. A refused reason stays, to correct.
+      else { apply.checked = e.marked_apply; skip.checked = e.marked_skip; letter.checked = e.marked_letter; if (!err.status) reason.value = e.skip_reason || ""; }
     }
   }
   apply.onchange = () => save({ apply: apply.checked });
@@ -353,16 +366,24 @@ async function showVerdicts(date, out) {
 let apps = null;          // what /api/applications answers
 let appOpen = "all";      // the table of every application, or one folder's name
 let appFile = null;       // the document shown in that folder, kept through a redraw
+let appViewer = null;     // where it is shown
 
 // The statuses that mean a person answered with interest.
 const ANSWERED = new Set(["heard back", "interviewing", "offer", "accepted"]);
 
 async function loadApplications() {
-  try { apps = await api("/api/applications"); } catch (e) { say(e.message, true); return; }
+  const again = !!apps, was = apps;   // drawn anew, not picked: the fold and the open document stay
+  let now;
+  try { now = await api("/api/applications"); } catch (e) { say(e.message, true); return; }
+  await released;
+  if (again && apps !== was) { refreshSoon("applications"); return; }   // a change was saved meanwhile: this may be from before it
+  apps = now;
   // Changes made on this phone that the Mac has not taken yet show as made.
   for (const o of outbox) if (o.kind === "status" && !o.conflict) localStatus(apps, o.body);
-  if (appOpen !== "all" && apps.folders.some(f => f.company === appOpen)) openApplication(appOpen, appFile);
-  else openTracker();
+  // A row in use stays, and the tab is drawn once it is done with; the others show what is there now.
+  if (again && $("#app-view .unsaved")) { refreshWanted.add("applications"); for (const l of appLines.values()) l.fresh(); return; }
+  if (appOpen !== "all" && apps.folders.some(f => f.company === appOpen)) openApplication(appOpen, appFile, again);
+  else openTracker(again);
 }
 
 function appRows() { return apps.folders.filter(f => f.employer).flatMap(f => f.roles); }
@@ -397,10 +418,10 @@ function appProblems() {
   return [apps.problem, ...(apps.problems || [])].filter(Boolean).map(p => el("p", { class: "banner bad" }, p));
 }
 
-function openTracker() {
-  appOpen = "all";
+function openTracker(again = false) {
+  appOpen = "all"; appViewer = null;
   renderAppList();
-  pickSide("applications", "All applications", " ", el("small", {}, appCounts(appRows())));
+  (again ? nameSide : pickSide)("applications", "All applications", " ", el("small", {}, appCounts(appRows())));
   // The latest change first, then what has no status yet. A change does not
   // re-sort the table, so a row stays where it was while it is being edited.
   const rows = appRows().slice().sort((a, b) => (b.since || "").localeCompare(a.since || "")
@@ -414,71 +435,190 @@ function openTracker() {
       : el("p", { class: "muted" }, "Nothing yet. A tailored resume shows up here: mark it applied once you send it."));
 }
 
-function openApplication(company, shown = null) {
+function openApplication(company, shown = null, again = false) {
   const f = apps.folders.find(x => x.company === company);
-  if (!f) { openTracker(); return; }
+  if (!f) { openTracker(again); return; }
+  const first = f.files.find(x => x.viewable && x.name === shown) || f.files.find(x => x.viewable && x.name.endsWith(".pdf")) || f.files.find(x => x.viewable);
+  const stamp = x => [company, x.name, x.mtime ?? x.modified, x.size].join("/");
+  const kept = again && first && appOpen === company && appViewer && appViewer.shows === stamp(first);
   appOpen = company;
   renderAppList();
-  pickSide("applications", f.company, " ", el("small", {}, folderLine(f)));
-  const viewer = el("div");
+  (again ? nameSide : pickSide)("applications", f.company, " ", el("small", {}, folderLine(f)));
+  const viewer = appViewer = kept ? appViewer : el("div");
+  const show = file => {
+    appFile = file.name;
+    viewer.shows = serverGone || fromPhone ? null : stamp(file);   // read while the Mac is away: read again
+    showFile(viewer, fileUrl(f.company, file.name), file.name);
+  };
   const files = el("ul", { class: "files" });
   for (const file of f.files) {
-    const url = fileUrl(f.company, file.name);
     const link = file.viewable
-      ? el("a", { href: "#", onclick: ev => { ev.preventDefault(); appFile = file.name; showFile(viewer, url, file.name); } }, file.name)
+      ? el("a", { href: "#", onclick: ev => { ev.preventDefault(); show(file); } }, file.name)
       : el("span", { class: "muted" }, file.name);
     files.append(el("li", {}, link, el("small", {}, `${file.modified} · ${fmtSize(file.size)}`)));
   }
-  $("#app-view").replaceChildren(el("h2", {}, f.company),
+  // A viewer that is kept never leaves the page: a frame put back loads its PDF again.
+  const view = $("#app-view");
+  if (kept) { for (const n of [...view.childNodes]) if (n !== viewer) n.remove(); } else view.replaceChildren(viewer);
+  viewer.before(el("h2", {}, f.company),
     ...(f.employer ? [...appProblems(), el("div", { class: "tracker" }, ...f.roles.map(r => statusRow(r, false)))] : []),
-    f.on_disk ? files : el("p", { class: "muted" }, `Its files are not on this machine: Applications/ stays on the machine that filed it, and ${apps.file} goes everywhere.`),
-    viewer);
-  const first = f.files.find(x => x.viewable && x.name === shown) || f.files.find(x => x.viewable && x.name.endsWith(".pdf")) || f.files.find(x => x.viewable);
+    f.on_disk ? files : el("p", { class: "muted" }, `Its files are not on this machine: Applications/ stays on the machine that filed it, and ${apps.file} goes everywhere.`));
   appFile = first ? first.name : null;
-  if (first) showFile(viewer, fileUrl(f.company, first.name), first.name);
+  if (first && !kept) show(first);
 }
+
+// While a button is held down nothing is redrawn: what is under it would be
+// replaced, and the click lost. A select's list may keep the release to
+// itself, so a press there does not count; statusRow() knows a field in use.
+let released = Promise.resolve(), release = null;
+addEventListener("pointerdown", ev => {
+  if (release || ev.button || (ev.target && ev.target.tagName === "SELECT")) return;
+  released = new Promise(done => { release = done; });
+}, true);
+for (const end of ["pointerup", "pointercancel", "dragend"])   // Safari ends a drag with the last alone
+  addEventListener(end, () => {
+  const done = release;
+  release = null;
+  if (done) setTimeout(done, 50);      // the click itself comes right after
+}, true);
+
+// What is on its way to the server for each application, by employer and role:
+// { r, base, waiting, refused }. Kept apart from the row, which another view builds anew.
+const appLines = new Map();
+const oneLine = text => (text || "").trim().replace(/\s+/g, " ");   // as the tracker keeps a note
 
 // One application: its status, the date it got there, Undo for the last
 // change, and a note. Each change is saved as it is made, the way a digest's
-// boxes are, and the row redraws from what the server answers.
-function statusRow(r, withCompany) {
+// boxes are, and the row redraws from what the server answers: once every
+// change in it is answered, and not while a field in it is in use.
+function statusRow(role, withCompany) {
   const row = el("div", { class: "app-row" });
+  const key = JSON.stringify([role.company, role.role]);
+  const line = appLines.get(key) || { waiting: [] };
+  appLines.set(key, line);
+  if (!line.waiting.length) line.r = role;      // the application as last answered
+  let parts = {};           // what in the row can have the focus
+  let inUse = null;         // the field being typed in, or opened
+  let owed = false;         // a redraw waits
+  const listed = () => appRows().find(x => x.company === role.company && x.role === role.role);
+  const busy = () => !!inUse || line.waiting.length > 0;
+  const noteTyped = () => !!parts.note && oneLine(parts.note.value) !== oneLine(parts.note.taken);
 
-  // Each change says the last line and the note this row showed, so one made
+  // Marks the row for as long as a redraw would lose something (refreshViews).
+  function mark() { row.classList.toggle("unsaved", busy() || noteTyped()); }
+  function use(field) { inUse = field; mark(); }
+  async function settle() {
+    await released;
+    if (owed && !busy()) { owed = false; draw(); }
+    mark();
+    if (refreshWanted.size) setTimeout(refreshViews, 300);
+  }
+  // A field is left, or its value taken. Later, once the focus is where it goes.
+  function done(field) { if (inUse === field) inUse = null; setTimeout(settle); }
+
+  line.show = () => { owed = true; return settle(); };
+  line.fresh = () => { if (!row.classList.contains("unsaved") && listed()) { line.r = listed(); line.show(); } };
+  // The page closes, so what waits cannot wait for the answers before it.
+  line.flush = () => {
+    const edits = line.waiting.map((c, i) => i && !moot(c) ? editFor(ahead(i), c) : null).filter(Boolean);
+    line.waiting.length = Math.min(line.waiting.length, 1);
+    if (!edits.length) return;
+    Promise.all(edits.map(e => send(e).catch(err => say(err.message, !err.queued)))).then(() => refreshSoon("applications"));
+  };
+
+  // The application as it will be once the first `n` changes that wait are made.
+  function ahead(n = line.waiting.length) {
+    const r = JSON.parse(JSON.stringify(line.base || line.r)), data = { ...apps, folders: [{ company: r.company, roles: [r] }] };
+    for (const c of line.waiting.slice(0, n)) if (!moot(c)) localStatus(data, { company: r.company, role: r.role, ...c });
+    return r;
+  }
+
+  // Each change says the last line and the note it was made on, so one made
   // against a tracker changed since is refused rather than written over it.
-  async function save(change) {
+  function editFor(r, change) {
     const h = r.history, last = h.length ? h[h.length - 1] : null, before = h.length > 1 ? h[h.length - 2] : null;
     const seen = { expect_last: last ? `${last.date} ${last.status}` : "", ...("note" in change ? { expect_note: r.note || "" } : {}) };
-    const edit = { id: editId(), kind: "status", at: new Date().toISOString(), path: "/api/applications/status",
-                   label: `${r.company} — ${r.role || "the employer as a whole"}: ${statusSaid(change)}`,
-                   body: { company: r.company, role: r.role, ...change, ...seen },
-                   // The line an undo leaves last: an undo sent again, after its answer was lost, is then done.
-                   before: before ? `${before.date} ${before.status}` : "" };
-    const drawn = () => {
-      const next = appRows().find(x => x.company === r.company && x.role === r.role);
-      if (next) { r = next; draw(); } else row.remove();
-      if (appOpen !== "all" && !apps.folders.some(f => f.company === appOpen)) { openTracker(); return; }
-      renderAppList();
-      const counts = $("#app-counts");
-      if (counts) counts.textContent = appCounts(appRows());
-      const bar = $("#tab-applications .side-label small");
-      if (bar) bar.textContent = appOpen === "all" ? appCounts(appRows()) : folderLine(apps.folders.find(f => f.company === appOpen));
-    };
-    try {
-      apps = await send(edit);
-      drawn();
-      say(DEMO ? "Changed on this page only: the demo saves nothing." : `Saved to ${apps.file}`);
-    } catch (e) {
-      // Queued on this phone: the change shows as made, and goes when the Mac answers.
-      if (e.queued) { localStatus(apps, edit.body); drawn(); say(e.message); return; }
-      say(e.message, true);
-      // Changed elsewhere since: show what is there now, and say so again.
-      if (e.status === 409 && e.current) { await loadApplications(); say(e.message, true); return; }
-      if (!("note" in change)) draw();   // a refused note stays as typed, to fix
+    return { id: editId(), kind: "status", at: new Date().toISOString(), path: "/api/applications/status",
+             label: `${r.company} — ${r.role || "the employer as a whole"}: ${statusSaid(change)}`,
+             body: { company: r.company, role: r.role, ...change, ...seen },
+             // The line an undo leaves last: an undo sent again, after its answer was lost, is then done.
+             before: before ? `${before.date} ${before.status}` : "" };
+  }
+
+  // After a status or an undo is refused, a date or an undo made on top of it
+  // would change the line before, so it is not sent.
+  function moot(change) { return !!line.refused && !!(change.date || change.undo); }
+
+  // One change at a time: the next goes once the one before is answered.
+  async function save(change) {
+    line.waiting.push(change);
+    mark();
+    if (line.waiting.length > 1) return;       // the loop below comes to it
+    let failed = "", moved = false, saved = "";
+    for (; line.waiting.length; line.waiting.shift()) {
+      const c = line.waiting[0];
+      if (moot(c)) { failed = failed || line.refused; continue; }
+      const edit = editFor(line.base || line.r, c);
+      try {
+        apps = await send(edit);
+        saved = DEMO ? "Changed on this page only: the demo saves nothing." : `Saved to ${apps.file}`;
+      } catch (e) {
+        if (!e.queued) {
+          failed = e.message;
+          if (e.status === 409 && e.current) moved = true;
+          // A refused note stays as typed, to fix: refreshViews() leaves it there.
+          else if ("note" in c) parts.note.taken = line.r.note;
+          if (e.status && (c.status || c.undo)) line.refused = e.message;
+          // No answer, as when the page closes: it may have been made. What follows
+          // is sent as if it was, and the server refuses it if it was not.
+          else if (!e.status && !("note" in c)) line.base = ahead(1);
+          continue;
+        }
+        // Queued on this phone: the change shows as made, and goes when the Mac answers.
+        localStatus(apps, edit.body);
+        saved = e.message;
+      }
+      if (c.status || c.undo) line.refused = "";
+      line.r = listed() || ahead(1);
+      line.base = null;
     }
+    say(failed || saved, !!failed);
+    await released;
+    // Changed elsewhere since: show what is there now, and say so again.
+    if (moved && inUse !== parts.note) parts.note.taken = parts.note.value;
+    line.show();
+    if (moved) { await loadApplications(); say(failed, true); return; }
+    if (appOpen !== "all" && !apps.folders.some(f => f.company === appOpen)) { openTracker(); return; }
+    renderAppList();
+    const counts = $("#app-counts");
+    if (counts) counts.textContent = appCounts(appRows());
+    const bar = $("#tab-applications .side-label small");
+    if (bar) bar.textContent = appOpen === "all" ? appCounts(appRows()) : folderLine(apps.folders.find(f => f.company === appOpen));
+  }
+
+  // A key can give a value on the way to the one meant (a year's first digit, the
+  // next status), so what is typed is saved on Enter or once the field is left.
+  // `pressed` marks a change made by pointer or touch: draw() then lets the focus go.
+  function settled(field, take) {
+    let key = false, typed = false;    // the field was last used by key; and not by Enter
+    let changed = false;               // it holds a value not taken yet
+    const taken = () => { if (changed) { changed = false; if (field.value) take(field.value); } done(field); };
+    field.onpointerdown = () => { if (!changed) key = typed = false; };
+    field.onmousedown = () => use(field);     // not on the press above, which can also begin a scroll
+    field.onkeydown = ev => { key = true; field.pressed = false; typed = ev.key !== "Enter"; if (typed) use(field); else taken(); };
+    field.onchange = () => { changed = true; field.pressed = !key; if (!typed) taken(); };
+    field.addEventListener("input", () => { changed = true; });     // Safari sends a date's "change" only after "blur"
+    field.onblur = () => { taken(); typed = false; };
   }
 
   function draw() {
+    if (!listed()) { row.remove(); return; }
+    const r = line.r, old = parts.note, typed = noteTyped();     // a note not saved yet stays as typed
+    if (!line.waiting.length) line.refused = line.base = null;
+    // Held focus counts as typing, which holds back every redraw: only a key keeps it.
+    const held = Object.values(parts).find(p => p && p === document.activeElement);
+    if (held && held.pressed) held.blur();
+    const focused = Object.keys(parts).find(k => parts[k] && parts[k] === document.activeElement);
     const locked = !!(r.problem || apps.problem);
     const who = el("div", { class: "who" },
       withCompany ? el("a", { href: "#", onclick: ev => { ev.preventDefault(); openApplication(r.company); } }, r.company) : null,
@@ -502,26 +642,42 @@ function statusRow(r, withCompany) {
     for (const s of apps.statuses) if (offered.has(s)) select.append(el("option", { value: s }, s));
     select.value = r.status || "";
     select.title = r.status ? apps.meaning[r.status] : "Pick one once you send it";
-    select.onchange = () => { if (select.value) save({ status: select.value }); };
+    settled(select, status => { if (status !== ahead().status) save({ status }); });
+    // A first status opens the date at once, so that Tab goes there and not to the note.
+    select.oninput = () => { date.disabled = locked || !select.value; };
 
     const before = r.history.length > 1 ? r.history[r.history.length - 2].date : null;
     const date = el("input", { type: "date", "aria-label": "When it got there", title: "When it got there", value: r.since || "", max: apps.today, min: before, disabled: (locked || !r.status) || null });
-    date.onchange = () => { if (date.value && date.value !== r.since) save({ date: date.value }); };
+    settled(date, day => { if (day !== ahead().since) save({ date: day }); });
 
+    // One undo for each time the row is drawn, and none for a key held down.
     const last = r.history[r.history.length - 1];
-    const undo = last ? el("button", { class: "action small", disabled: locked || null, title: `Remove the last change: ${last.status}, ${last.date}`, onclick: () => save({ undo: true }) }, "Undo") : null;
+    let undone = false;
+    const undo = last ? el("button", { class: "action small", disabled: locked || null, title: `Remove the last change: ${last.status}, ${last.date}`,
+      onkeydown: ev => { if (ev.repeat && ev.key === "Enter") ev.preventDefault(); },
+      onclick: ev => { undo.pressed = ev.detail > 0; if (!undone) { undone = true; save({ undo: true }); } } }, "Undo") : null;
 
     const note = el("input", { type: "text", class: "note", "aria-label": "Note", maxlength: "500", disabled: locked || null, value: r.note || "", placeholder: "note: what they said, or why it ended (it teaches the scan)" });
-    note.onblur = () => { if (note.value.trim() !== (r.note || "")) save({ note: note.value }); };
+    note.taken = r.note;       // the note as last saved, or on its way
+    if (typed) note.value = old.value;
+    note.oninput = () => use(note);
+    note.onblur = () => { if (noteTyped()) { note.taken = note.value; save({ note: note.value }); } done(note); };
     note.onkeydown = ev => { if (ev.key === "Enter") note.blur(); };
 
     const history = r.history.length ? el("div", { class: "history" }, r.history.map(h => `${h.status} ${h.date}`).join(" → ")) : null;
     row.classList.toggle("ended", !!r.ended);
     row.classList.toggle("answered", ANSWERED.has(r.status));
+    if (focused) parts[focused].onblur = null;     // taken out, not left
     row.replaceChildren(...[who, el("div", { class: "set" }, select, date, undo), note, history].filter(Boolean));
+    parts = { link: who.querySelector("a"), select, date, undo, note };
+    if (!focused) return;
+    const to = parts[focused] && !parts[focused].disabled ? parts[focused] : select;
+    to.focus({ preventScroll: true });
+    if (to === note) { note.selectionStart = old.selectionStart; note.selectionEnd = old.selectionEnd; }
   }
 
   draw();
+  mark();
   return row;
 }
 
@@ -539,7 +695,7 @@ async function showFile(viewer, url, name) {
   // first, so the tap itself shares at once, as iOS requires.
   if (name.toLowerCase().endsWith(".pdf")) {
     const share = el("button", { class: "action small", hidden: "" }, "Share");
-    viewer.replaceChildren(el("p", { class: "small toolbar" }, el("a", { href: url, target: "_blank", rel: "noopener" }, "Open the whole PDF"), share), el("iframe", { class: "pdf", src: url }));
+    viewer.replaceChildren(el("p", { class: "small toolbar" }, el("a", { href: url, target: "_blank", rel: "noopener" }, "Open the whole PDF"), share), el("iframe", { class: "pdf", title: name, src: url }));
     if (!DEMO && navigator.canShare && window.File) {
       fetch(url).then(r => r.ok ? r.blob() : Promise.reject(new Error(r.statusText))).then(blob => {
         const file = new File([blob], name, { type: "application/pdf" });
@@ -550,12 +706,12 @@ async function showFile(viewer, url, name) {
     }
     return;
   }
-  viewer.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+  const ready = loadingSoon(viewer, () => viewer.asked === mine);
   try {
-    const text = await api(url);
+    const text = await api(url).finally(ready);
     if (viewer.asked !== mine) return;
     viewer.replaceChildren(name.endsWith(".md") ? el("div", { class: "md", html: markdown(text) }) : el("pre", { class: "text" }, text));
-  } catch (e) { if (viewer.asked === mine) viewer.replaceChildren(el("p", { class: "muted" }, e.message)); }
+  } catch (e) { if (viewer.asked === mine) { viewer.shows = null; viewer.replaceChildren(el("p", { class: "muted" }, e.message)); } }
 }
 
 function fmtSize(n) { return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`; }
@@ -605,7 +761,8 @@ function skillButton(s) {
   btn.onclick = () => {
     if (s.needs === "application") { pickApplication(s, btn); return; }
     if (s.needs !== "text") { startSkill(s.name, s.needs === "date" ? { date: currentDigest } : {}); return; }
-    const box = el("textarea", { placeholder: "Paste the posting's URL, or the posting itself", rows: 4 });
+    if (btn.nextElementSibling && btn.nextElementSibling.classList.contains("skill-form")) return;
+    const box = el("textarea", { "aria-label": "The posting: its URL or its text", placeholder: "Paste the posting's URL, or the posting itself", rows: 4 });
     const go = el("button", { class: "action primary", onclick: () => { if (box.value.trim()) { startSkill(s.name, { text: box.value.trim() }); form.remove(); } } }, "Start");
     const form = el("div", { class: "skill-form" }, box, el("div", { class: "toolbar" }, go, el("button", { class: "action", onclick: () => form.remove() }, "Cancel")));
     btn.after(form);
@@ -658,7 +815,8 @@ async function loadPastRuns(side) {
     const when = new Date(p.started * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
     const btn = el("button", { class: "item" }, `${p.skill} · ${p.status}`, el("small", {}, [when, p.route, p.cost ? `≈$${p.cost.toFixed(2)}` : "", p.prompt].filter(Boolean).join(" · ")));
     btn.onclick = () => {
-      const box = el("textarea", { placeholder: "What next? This continues the same conversation.", rows: 3 });
+      if (btn.nextElementSibling && btn.nextElementSibling.classList.contains("skill-form")) return;
+      const box = el("textarea", { "aria-label": "What next", placeholder: "What next? This continues the same conversation.", rows: 3 });
       const go = el("button", { class: "action primary", onclick: async () => {
         if (!box.value.trim()) return;
         try { const run = await api("/api/claude/resume", { method: "POST", body: JSON.stringify({ session_id: p.session_id, text: box.value.trim(), ...activePick() }) }); form.remove(); attachRun(run, true); pickSide("runs"); }
@@ -759,7 +917,7 @@ async function attachClaudeRun(run) {
   const stop = el("button", { class: "action small" }, "Stop");
   const transcript = el("div", { class: "chat" });
   const cardArea = el("div");
-  const reply = el("textarea", { class: "reply", rows: 2, enterkeyhint: TOUCH ? "enter" : "send",
+  const reply = el("textarea", { class: "reply", "aria-label": "Reply", rows: 2, enterkeyhint: TOUCH ? "enter" : "send",
     placeholder: TOUCH ? "Reply… (tap Send to send it)" : "Reply… (Enter sends, Shift+Enter for a new line)" });
   const send = el("button", { class: "action primary" }, "Send");
   const replyBox = el("div", { class: "replybox", hidden: "" }, reply, send);
@@ -784,7 +942,7 @@ async function attachClaudeRun(run) {
         : `${f.company}/${f.name}`])), viewer] : []));
   };
 
-  const state = { status: run.status, tools: {}, seen: 0, replayed: false };
+  const state = { status: run.status, tools: {}, seen: 0, past: false, replayed: false };
   const setStatus = s => {
     const was = state.status;
     state.status = s; st.textContent = s; st.className = "st " + s;
@@ -792,14 +950,16 @@ async function attachClaudeRun(run) {
     stop.textContent = s === "idle" ? "End run" : "Stop";
     stop.hidden = !ACTIVE.includes(s);
     const mine = ACTIVE.includes(s);
-    if (mine) activeClaude = { id: run.id, name: run.name, status: s };
+    // An event read again says what was, not what is: another run may be going now.
+    if (state.past) { /* replay() sets the run's own status after them */ }
+    else if (mine) activeClaude = { id: run.id, name: run.name, status: s };
     else if (activeClaude && activeClaude.id === run.id) activeClaude = null;
     refreshSkillButtons();
     // A turn has ended, or the run has: what it wrote shows in the other tabs,
     // and what it filed, here.
     if (!mine || (s === "idle" && WORKING.includes(was))) {
       if (loaded.digests) loadDigests();
-      refreshSoon("applications");
+      refreshSoon("applications", "profile", "digest");
       setupState();
       if (state.replayed) showFiled();
     }
@@ -835,7 +995,7 @@ async function attachClaudeRun(run) {
         if (d) { d.querySelector("pre").textContent = ev.excerpt || (ev.ok ? "(no output)" : "(failed)"); d.classList.toggle("failed", !ev.ok); }
         break;
       }
-      case "card": cardArea.replaceChildren(cardView(run.id, ev)); if (NARROW.matches && state.replayed && !document.hidden) cardArea.scrollIntoView({ block: "nearest", behavior: "smooth" }); break;
+      case "card": cardArea.replaceChildren(cardView(run.id, ev)); if (NARROW.matches && state.replayed && !document.hidden) cardArea.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); break;
       case "card_answered": cardArea.replaceChildren(); transcript.append(el("div", { class: "note" }, `${ev.decision === "deny" ? "Denied" : "Allowed"}`)); break;
       case "turn_end": setupState(); transcript.append(el("div", { class: "note" }, `turn ended · ${ev.num_turns ?? "?"} steps` + (ev.tokens ? ` · ${fmtTokens(ev.tokens)} tokens` : "") + (ev.cost ? ` · ≈$${ev.cost.toFixed(2)} so far at API prices` : ""))); break;
       case "error": transcript.append(el("div", { class: "bubble error" }, ev.message)); break;
@@ -877,7 +1037,9 @@ async function attachClaudeRun(run) {
       if (e.status === 404) { say(e.message, true); finish(); } else later(replay);
       return;
     }
+    state.past = true;
     for (const ev of full.output) if (ev.i >= state.seen) render(ev);
+    state.past = false;
     setStatus(full.status);
     state.replayed = true;
     showFiled(WORKING.includes(full.status) ? null : full.updated);
@@ -910,7 +1072,7 @@ function cardView(runId, card) {
       for (const o of q.options || []) {
         opts.append(el("label", {}, el("input", { type: q.multiSelect ? "checkbox" : "radio", name, value: o.label }), el("span", {}, el("b", {}, o.label), o.description ? el("small", {}, " " + o.description) : null)));
       }
-      const other = el("input", { type: "text", placeholder: "Other…" });
+      const other = el("input", { type: "text", "aria-label": "Another answer", placeholder: "Other…" });
       opts.append(el("label", {}, other));
       box.append(el("div", { class: "question" }, el("div", { class: "qtext" }, el("span", { class: "chip" }, q.header || ""), " ", q.question), opts));
       fields.push({ q, opts, other, multi: !!q.multiSelect });
@@ -950,7 +1112,7 @@ function cardView(runId, card) {
     if (sub) box.append(el("div", { class: "muted small" }, sub));
   }
   if (command) box.append(el("pre", { class: "text" }, input.command || ""), input.description ? el("div", { class: "muted small" }, input.description) : "");
-  else if (card.tool === "Edit") box.append(el("div", { class: "diff" }, el("div", {}, el("div", { class: "label" }, "Replace"), el("pre", { class: "text old" }, input.old_string || "")), el("div", {}, el("div", { class: "label" }, "With"), el("pre", { class: "text new" }, input.new_string || ""))));
+  else if (card.tool === "Edit") box.append(el("div", { class: "diff" }, el("div", {}, el("div", { class: "label" }, input.replace_all ? "Replace everywhere it occurs" : "Replace"), el("pre", { class: "text old" }, input.old_string || "")), el("div", {}, el("div", { class: "label" }, "With"), el("pre", { class: "text new" }, input.new_string || ""))));
   else if (card.tool === "Write") box.append(el("pre", { class: "text new" }, input.content || ""));
   else box.append(el("pre", { class: "text" }, JSON.stringify(input, null, 2)));
   // No reason box on Deny: the card says what is being declined, and the reply
@@ -1210,16 +1372,17 @@ function setupStep(n, title, about, body) {
 function claudeView(s) {
   if (DEMO) return [el("p", { class: "muted small" }, "On your own copy, this says whether Claude Code is ready, and the command to run if not.")];
   if (s.available) return [el("p", {}, el("span", { class: "chip ok" }, "ready"), ` ${s.version || "Claude Code"} · ${s.how}` + (s.logged_in ? " · logged in" : ""))];
+  const where = s.where || "Terminal on the Mac (in Applications, Utilities)";
   if (s.install) return [
-    el("p", {}, el("span", { class: "chip bad" }, "not installed"), " Install it in Terminal (in Applications, Utilities), then press Check again. If the page runs in a Terminal window of its own, use a new one. It needs a paid Claude plan or an Anthropic Console account."),
+    el("p", {}, el("span", { class: "chip bad" }, "not installed"), ` Install it in ${where}, then press Check again. If the page runs in a window of its own there, use a new one. It needs a paid Claude plan or an Anthropic Console account.`),
     command(s.install),
     el("p", { class: "muted small", html: 'Other ways to install it are in <a href="https://code.claude.com/docs/en/setup" target="_blank" rel="noopener">Claude Code\'s setup guide</a>.' })];
   if (s.plan === "free") return [
     el("p", {}, el("span", { class: "chip bad" }, "Free plan"), " " + s.reason),
-    el("p", { class: "muted small" }, "To sign in with a Console account, run this in Terminal on the Mac:"),
+    el("p", { class: "muted small" }, `To sign in with a Console account, run this in ${where}:`),
     command(s.login_console)];
   if (s.login) return [
-    el("p", {}, el("span", { class: "chip bad" }, "not logged in"), " Run one of these once in Terminal on the Mac (in Applications, Utilities). It opens your browser to sign in; then press Check again. If the page runs in a Terminal window of its own, use a new one."),
+    el("p", {}, el("span", { class: "chip bad" }, "not logged in"), ` Run one of these once in ${where}. It opens your browser to sign in; then press Check again. If the page runs in a window of its own there, use a new one.`),
     el("p", { class: "muted small" }, "With a Claude plan (Pro, Max, Team or Enterprise):"), command(s.login),
     el("p", { class: "muted small" }, "With an Anthropic Console account:"), command(s.login_console),
     el("p", { class: "muted small" }, "The Claude desktop app's own login does not carry over to it.")];
@@ -1275,7 +1438,7 @@ function filesView(s, start) {
     const open = el("a", { href: url, onclick: ev => {
       ev.preventDefault();
       const showing = !!shown.firstChild;
-      shown.replaceChildren(showing ? "" : el("iframe", { class: "pdf", src: url }));
+      shown.replaceChildren(showing ? "" : el("iframe", { class: "pdf", title: "The test resume", src: url }));
       open.textContent = showing ? "Open the test resume" : "Close the test resume";
     } }, "Open the test resume");
     test = el("div", {}, el("p", { class: "small" }, open, el("span", { class: "muted" }, " · every bullet in master.md, built by setup to check it")), shown);
@@ -1331,8 +1494,8 @@ function keyForm(k) {
 // -------------------------------------------------------------- the copy
 // Updates from the template, and backups to a repository of the user's own,
 // so nobody has to run git. The server fetches quietly when the page opens and
-// hourly after; Update and Back up run git there, and stop, changing nothing,
-// when something of the user's is in the way. ui/core.py says how.
+// hourly after; Update and Back up run git there, and stop, writing over
+// nothing, when something of the user's is in the way. ui/core.py says how.
 
 const copyNote = $("#copy-note");
 const COPY_STALE = 3600;   // seconds before the page asks the template again
@@ -1352,16 +1515,17 @@ async function fetchCopy(check) {
   try {
     s = await api("/api/copy");
     if (s.layout !== "none" && (check || !s.checked || Date.now() / 1000 - s.checked > COPY_STALE)) {
-      showCopy(s);
+      showCopy(s, true);
       s = await api("/api/copy/check", { method: "POST" });
     }
   } catch (e) { return null; }
-  showCopy(s);
+  showCopy(s, true);
   return s;
 }
 
-// The header's notice, and the Setup tab's box when the tab is open.
-function showCopy(s) {
+// The header's notice, and the Setup tab's box when the tab is open. `quiet`
+// is a redraw nobody pressed a button for: it leaves a box being filled in.
+function showCopy(s, quiet = false) {
   copyState = s;
   const t = s.template || {}, b = s.backup || {}, n = t.behind || 0;
   const text = s.restart ? "Restart the page" : n ? (t.unit === "files" ? "Update ready" : `${n} update${n === 1 ? "" : "s"}`) : b.behind ? "Newer backup" : "";
@@ -1370,7 +1534,8 @@ function showCopy(s) {
   copyNote.className = "usage " + (s.restart ? "warn" : "news");
   copyNote.title = s.restart ? restartHow() : n ? "The template has updates: click for what changed, and the Update button." : "Another machine backed up changes this one does not have yet: click to bring them in.";
   const box = $("#copy");
-  if (box) box.replaceChildren(...copyView(s));
+  const filling = quiet && box && [...box.querySelectorAll("input")].some(i => i.value || i === document.activeElement);
+  if (box && !filling) box.replaceChildren(...copyView(s));
 }
 copyNote.onclick = () => showTab("setup");
 
@@ -1395,7 +1560,7 @@ function copyView(s) {
   if (s.layout === "unlinked") {
     const link = el("button", { class: "action", onclick: () => copyAct(link, "/api/copy/link", "POST") }, "Link to the template");
     parts.push(el("div", { class: "copy-row" }, el("span", { class: "chip" }, "no updates"), " Link it to get the template's updates. ", link,
-      el("div", { class: "muted small" }, "For a copy made with GitHub's Use this template, or one whose link to the template was removed.")));
+      el("div", { class: "muted small" }, "For a copy made with GitHub's Use this template, one whose link to the template was removed, or a second machine's clone of your own repository.")));
   } else if (s.template) parts.push(updateRow(s));
   if (s.backup) parts.push(backupRow(s));
   const t = s.template || {}, b = s.backup || {};
@@ -1416,9 +1581,9 @@ function updateRow(s) {
   const go = el("button", { class: "action primary", disabled: s.branch ? null : "", onclick: () => copyAct(go, "/api/copy/update", "POST") }, "Update");
   const row = el("div", { class: "copy-row" }, el("span", { class: "chip warn" }, "update"), " " + cap(what.join(", and ")) + ". ", go);
   const blocked = [...new Set([...(b.blocked || []), ...(t.blocked || [])])];
-  if (t.rewritten) row.append(el("div", { class: "muted small" }, "The template rewrote its history: the same releases and files under new commit ids. " + (t.stops ? "This copy has changes or a backup of its own, so Update will stop, changing nothing, and say what to do." : "Update moves this copy onto it. Your own files are not touched, and the old history is kept as a branch.")));
-  if (blocked.length) row.append(el("div", { class: "fix" }, "It will stop, changing nothing, until these are committed or undone: they have changes on this machine it would write over."), fileList(blocked));
-  if (t.conflicts && t.conflicts.length) row.append(el("div", { class: "fix" }, "It will stop, changing nothing, at these: they were changed in this copy, and the template has changed them since."), fileList(t.conflicts));
+  if (t.rewritten) row.append(el("div", { class: "muted small" }, "The template rewrote its history: the same releases and files under new commit ids. " + (t.stops ? "This copy has changes or a backup of its own, so Update will stop, bringing in nothing of the template's, and say what to do." : "Update moves this copy onto it. Your own files are not touched, and the old history is kept as a branch.")));
+  if (blocked.length) row.append(el("div", { class: "fix" }, "It will stop, bringing in nothing of the template's, until these are committed or undone: they have changes on this machine it would write over."), fileList(blocked));
+  if (t.conflicts && t.conflicts.length) row.append(el("div", { class: "fix" }, "It will stop, bringing in nothing of the template's, at these: they were changed in this copy, and the template has changed them since."), fileList(t.conflicts));
   if (t.notes && t.notes.length) row.append(el("details", { class: "notes" }, el("summary", {}, "What's new"),
     ...t.notes.map(x => el("div", { class: "note-entry" }, el("b", {}, x.subject), x.body ? el("div", { class: "md", html: markdown(x.body) }) : null))));
   return row;
@@ -1508,10 +1673,12 @@ async function openProfileFile(path, btn) {
   for (const b of document.querySelectorAll("#profile-list .item")) markCurrent(b, b === btn);
   pickSide("profile", path);
   const view = $("#profile-view");
-  view.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+  const mine = view.asked = {};
+  const ready = loadingSoon(view, () => view.asked === mine);
   try {
-    const text = await api("/api/profile/" + path);
+    const text = await api("/api/profile/" + path).finally(ready);
     if (currentFile !== path) return;
+    view.scrollTop = 0;
     view.replaceChildren(path.endsWith(".md") ? el("div", { class: "md", html: markdown(text) }) : el("pre", { class: "text" }, text));
   } catch (e) { if (currentFile === path) view.replaceChildren(el("p", { class: "muted" }, e.message)); }
 }
@@ -1523,15 +1690,19 @@ async function openProfileFile(path, btn) {
 function esc(s) { return s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 
 function inline(s) {
+  // Code is set aside as <0>, <1>…, which esc() leaves in no text, so what
+  // stands in it is not formatted.
+  const code = [];
   return esc(s)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/`([^`]+)`/g, (_, c) => `<${code.push(c) - 1}>`)
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
     .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,;:]|$)/g, "$1<i>$2</i>")
     // Both kinds of link in one pass, so a tag made here is never matched again.
     // An address may hold a (pair), and a bare one leaves out what ends the
     // sentence, but not the ; of an &amp; that esc() wrote.
     .replace(/\[([^\]]+)\]\((https?:(?:\([^()\s]*\)|[^)\s])+)\)|(^|[\s(])(https?:\/\/(?:&\w+;|\([^()\s<]*\)|[^\s)<])+?)(?=[.,;:!?]*(?:[\s)<]|$))/g, (_, text, href, before = "", bare) =>
-      `${before}<a href="${href || bare}" target="_blank" rel="noopener">${text || bare}</a>`);
+      `${before}<a href="${href || bare}" target="_blank" rel="noopener">${text || bare}</a>`)
+    .replace(/<(\d+)>/g, (_, n) => `<code>${code[n]}</code>`);
 }
 
 // List items as HTML, numbered or not as they were written, each with the
@@ -1553,7 +1724,7 @@ function listHtml(items) {
 
 function markdown(text) {
   if (!text) return "";
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const lines = text.replace(/\r\n?|[\u2028\u2029]/g, "\n").split("\n");
   const out = [];
   let i = 0;
   const para = [];
@@ -1598,7 +1769,8 @@ function markdown(text) {
 // server does not answer, a banner says why that may be and how to start it
 // again. When it answers again, the page reloads only if it is another server
 // than the one it loaded from (a new `started`); the same one, back after a
-// blip, carries on as it was, with anything typed still there.
+// blip, carries on: what is loaded is redrawn, as a read may have failed
+// meanwhile, and anything typed is still there.
 
 let HEALTH = null, serverGone = false, restarting = false, gonePoll = null;
 
@@ -1621,7 +1793,7 @@ function copyText() {
   const at = fromPhone && fromPhone !== "unknown" ? new Date(fromPhone) : null;
   const when = at && !isNaN(at) ? at.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "an earlier visit";
   return serverGone
-    ? `Your Mac isn't answering (asleep, offline, or Tailscale is off), so this is the phone's copy from ${when}. Reading works; a change needs the Mac, and this page picks up by itself once it answers.`
+    ? `Your Mac isn't answering (asleep, offline, or Tailscale is off), so this is the phone's copy from ${when}. Reading works. A tick or a status change waits on this phone and goes once the Mac answers; anything else needs the Mac, and this page picks up by itself once it answers.`
     : `Showing this phone's copy from ${when} while your Mac is asked.`;
 }
 
@@ -1649,11 +1821,19 @@ async function refreshViews() {
   const views = new Set(refreshWanted);
   refreshWanted.clear();
   if (loaded.digests && views.has("digests")) await loadDigests();
-  if (loaded.digests && views.has("digest") && currentDigest) await openDigest(currentDigest);
-  if (loaded.applications && views.has("applications")) loadApplications();
+  if (loaded.digests && views.has("digest") && currentDigest) await openDigest(currentDigest, true);
+  // What is typed, or could not be saved, would go with its row: once it is saved, or is put back.
+  if (loaded.applications && views.has("applications")) { if ($("#app-view .unsaved")) refreshWanted.add("applications"); else loadApplications(); }
   if (loaded.profile && views.has("profile")) loadProfile();
-  if (loaded.runs && views.has("runs")) loadRuns();
+  // A form open in the list (a posting pasted for a skill) would go with it.
+  if (loaded.runs && views.has("runs") && !$("#run-commands .skill-form")) loadRuns();
 }
+// A page closed or reloaded with a field still being typed in saves it as leaving it would.
+addEventListener("pagehide", () => {
+  const a = document.activeElement;
+  if (a && a.onblur) a.onblur();
+  for (const l of appLines.values()) l.flush();
+});
 document.addEventListener("focusout", () => { if (refreshWanted.size) setTimeout(refreshViews, 300); });
 
 if (COPY) navigator.serviceWorker.addEventListener("message", e => {
@@ -1714,11 +1894,12 @@ async function beat() {
   if (h) {
     if (restarting) return;   // restartPage() reloads once the new server answers
     if (HEALTH && h.started !== HEALTH.started) { location.reload(); return; }   // another server: this tab is out of date
+    const wasGone = serverGone;
     if (serverGone) { serverGone = false; clearInterval(gonePoll); gonePoll = null; serverBanner(""); }
     const first = !HEALTH;
     HEALTH = h;
-    if (first && copyState && copyState.restart) showCopy(copyState);   // now it can offer Restart
-    if (fromPhone) macBack();
+    if (first && copyState && copyState.restart) showCopy(copyState, true);   // now it can offer Restart
+    if (fromPhone || wasGone) macBack();
     else replaySoon();
     return;
   }
@@ -1743,6 +1924,8 @@ async function restartPage(btn) {
     if (Date.now() > until) {
       serverBanner(ON_MAC ? "The page has not come back after ten minutes. Open Job Search on your Desktop; what it printed is in ~/Library/Logs/BS Job Search.log."
         : "The page has not come back after ten minutes. Open Job Search on the Mac's Desktop; what it printed is in ~/Library/Logs/BS Job Search.log, on the Mac. If the Mac is asleep or offline, this page cannot reach it.", true);
+      restarting = false; serverGone = true;     // the heartbeat goes on asking, and reloads
+      if (!gonePoll) gonePoll = setInterval(heartbeat, ON_MAC ? 5000 : 15000);
       return;
     }
     setTimeout(poll, 1500);
@@ -1818,7 +2001,10 @@ function enqueue(edit) {
 async function send(edit) {
   const queued = () => { enqueue(edit); return Object.assign(new Error(QUEUED), { queued: true }); };
   if (COPY && serverGone) throw queued();
-  try { const r = await api(edit.path, { method: "PUT", body: JSON.stringify(edit.body) }); copySoon(); return r; }
+  // Behind a status of the same application that waits here: without it the Mac would refuse this one.
+  if (COPY && edit.kind === "status" && outbox.some(o => o.kind === "status" && !o.conflict
+      && o.body.company === edit.body.company && o.body.role === edit.body.role)) { replaySoon(); throw queued(); }
+  try { const r = await api(edit.path, { method: "PUT", body: JSON.stringify(edit.body), keepalive: true }); copySoon(); return r; }
   catch (err) { throw COPY && !err.status ? queued() : err; }
 }
 
@@ -2030,7 +2216,7 @@ function demoMark(date, n, marks) {
   return counts;
 }
 
-if (DEMO && DEMO.banner) document.body.prepend(el("div", { class: "demo-banner", html: DEMO.banner }));
+if (DEMO && DEMO.banner) $(".skip-link").after(el("div", { class: "demo-banner", html: DEMO.banner }));
 
 // The first tab: the one the address names, else Setup until the profile is
 // written and reviewed, then Digests.
@@ -2043,7 +2229,7 @@ setInterval(() => { if (!document.hidden) loadCopy(); }, 15 * 60 * 1000);
 if (!DEMO) { heartbeat(); setInterval(heartbeat, 60 * 1000); }
 // Off the Mac the choice does not wait on a Mac that may be asleep: Digests
 // after a moment, and the Setup tab's count fills in when the Mac answers.
-const firstState = COPY ? Promise.race([setupState(), new Promise(r => setTimeout(() => r(null), 1500))]) : setupState();
+const firstState = COPY ? Promise.race([setupState(), new Promise(r => setTimeout(() => r(null), 500))]) : setupState();
 firstState.then(s => {
   const asked = location.hash.slice(1);
   showTab(TABS.includes(asked) ? asked : s && !s.ready ? "setup" : "digests");

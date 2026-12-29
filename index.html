@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="auto">
+<html lang="en" data-theme="auto" data-motion>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -162,6 +162,7 @@ a:hover { color: var(--accent-hover); }
   background: var(--surface); color: var(--text); text-decoration: none;
   transition: border-color .15s, transform .15s; }
 .card:hover { border-color: var(--accent); color: var(--text); transform: translateY(-2px); }
+@media (prefers-reduced-motion: reduce) { .card { transition: none; } .card:hover { transform: none; } }
 .card b { font-size: 18px; letter-spacing: -.01em; }
 .card span { display: block; margin-top: 4px; color: var(--muted); font-size: 15px; }
 .button { display: inline-flex; align-items: center; min-height: 46px; padding: 0 22px;
@@ -169,6 +170,7 @@ a:hover { color: var(--accent-hover); }
   text-decoration: none; }
 .button:hover { background: var(--accent-fill-hover); color: var(--on-accent); }
 </style>
+<script src="sb-motion.js"></script>
 </head>
 <body>
 <main>
