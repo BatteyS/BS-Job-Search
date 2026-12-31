@@ -26,6 +26,7 @@ import build_resume
 # written and is run against code below; a NAME becomes part of a file's name
 # under Applications/; the rest only read, or are a value or a switch. A new
 # option, or a newly approved script, fails until it is put in one of these.
+# resolve_ats is not approved any more; its limits are still tested here.
 WRITES = {
     "extract_text": {"--out": ["data/in.txt", "--out", "{}"]},
     "fetch_posting": {"--out": ["--url", "http://127.0.0.1/", "--out", "{}"]},
@@ -39,7 +40,6 @@ NAMES = {"build_resume": {"--company", "--title"}, "build_letter": {"--company",
 OTHERS = {
     "extract_text": "path",
     "fetch_posting": "--url --min-chars --timeout",
-    "resolve_ats": "seedfile --denylist",
     "fetch_jobs": "--clusters --all-clusters --companies --clusters-file --filters --workers "
                   "--metros --remote --ats --limit-companies --max-age-days --no-enrich "
                   "--sources --jobspy-results --ignore-seen --dry-run --preview --verbose",

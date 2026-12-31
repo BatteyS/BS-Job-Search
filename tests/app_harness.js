@@ -198,8 +198,7 @@ const bad = card => card.querySelectorAll(".bad").filter(c => !c.hidden).map(c =
   // A reason typed, then a click on the skip box: the press, the field left,
   // the save answered, and the click. Then a second click, and one by keyboard.
   const marks = [];
-  const put = "/api/digests/2026-02-02/entries/1";
-  const clicks = open("127.0.0.1", "#digests", { ...routes, ["PUT " + put]: () => { marks.push(1); return { date: "2026-02-02" }; } });
+  const clicks = open("127.0.0.1", "#digests", { ...routes, ["PUT " + path]: () => { marks.push(1); return { date: "2026-02-02" }; } });
   await wait();
   const [, box, why] = clicks.one(".entry").querySelectorAll("input");
   const click = async () => { box.checked = !box.checked; box.onchange(); await wait(); return [box.checked, marks.length]; };
@@ -409,6 +408,19 @@ const bad = card => card.querySelectorAll(".bad").filter(c => !c.hidden).map(c =
   setup.all("#copy button").find(b => b.textContent === "Check now").click();
   await wait(); checked(); await wait();
   seen.copyBox.push(label().value, setup.one("#copy").textContent.includes("Checked just now"));
+
+  // Setup's gold buttons, with every one of them on the page: each step taken shows the next.
+  const checks = { checks: [{ group: "latex", what: "LaTeX", status: "MISSING" }], keys: [], latex_install: true };
+  const offered = { ...copy, checked: Date.now() / 1000, template: { behind: 2, unit: "updates" } };
+  seen.gold = [];
+  for (const [ready, available, more] of [[false, true, { restart: true }], [false, true, {}], [true, true, {}], [true, true, { branch: null }],
+    [true, true, { template: { behind: 0 } }], [false, false, { template: { behind: 0 } }]]) {
+    const p = open("127.0.0.1", "#setup", { ...routes, "/api/setup": { files: [], ready }, "/api/copy": { ...offered, ...more }, "/api/setup/checks": checks,
+      "/api/phone": {}, "/api/claude/status": { available, install: "x" }, "/api/health": { restart: true } });
+    await wait(120);
+    const buttons = p.all("#setup-view button").filter(b => !b.classList.contains("small") || b.textContent === "Restart now");
+    seen.gold.push([buttons.filter(b => b.classList.contains("primary")).map(b => b.textContent), buttons.length]);
+  }
 
   // A tick, then a reason, that the page refuses.
   const full = open("127.0.0.1", "#digests", { ...routes, ["PUT " + path]: 500 });

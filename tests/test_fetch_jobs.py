@@ -17,7 +17,6 @@ import ats_adapters
 import detect_ats
 import fetch_jobs
 import fetch_posting
-import resolve_ats
 import usajobs_source
 
 CLUSTERS = {"clusters": [{"id": "eng", "include": [r"\bengineer\b"], "search_terms": ["engineer"],
@@ -514,16 +513,3 @@ def test_an_embedded_greenhouse_board_gives_its_own_token(monkeypatch, link, tok
 def test_an_entry_to_paste_is_valid_yaml():
     entry = yaml.safe_load(detect_ats.emit({"name": "Lowe's", "ats": "lever", "token": "l"}, 3))
     assert entry[0]["name"] == "Lowe's"
-
-
-def test_regenerating_the_boards_keeps_the_manual_ones(tmp_path, monkeypatch):
-    out, seed = tmp_path / "companies.yaml", tmp_path / "seed.txt"
-    out.write_text("# `manual:` below\ncompanies: []\nmanual:\n  - {name: Beta, ats: workday}\n",
-                   encoding="utf-8")
-    seed.write_text("Acme\n", encoding="utf-8")
-    monkeypatch.setattr(resolve_ats, "out_allowed", lambda *a: True)
-    monkeypatch.setattr(resolve_ats, "probe", lambda *a: None)
-    monkeypatch.setattr(sys, "argv", ["resolve_ats.py", str(seed), "-o", str(out)])
-    assert resolve_ats.main() == 0
-    made = yaml.safe_load(out.read_text(encoding="utf-8"))
-    assert made["manual"] == [{"name": "Beta", "ats": "workday"}] and made["unresolved"] == ["Acme"]

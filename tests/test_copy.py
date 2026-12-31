@@ -57,6 +57,7 @@ def own_git(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "_checked", {"at": None, "error": None})
     monkeypatch.setattr(core, "_started", {"head": None})
     monkeypatch.setattr(core, "_private", set())
+    monkeypatch.setattr(core, "_version", {"head": "", "value": None})
 
 
 def git(cwd, *args: str, check: bool = True) -> str:
@@ -899,8 +900,7 @@ def test_the_first_update_stops_before_writing_over_uncommitted_changes(from_the
 # ---------------------------------------------------------------- version
 # Which version the page shows in its header (core.version).
 
-def test_a_clone_shows_the_export_it_is_at_and_commits_since(clone, monkeypatch):
-    monkeypatch.setattr(core, "_version", {"head": "", "value": None})
+def test_a_clone_shows_the_export_it_is_at_and_commits_since(clone):
     v = core.version()
     assert v["label"] == "v1.0" and v["commit"] == head(clone)[:7] and not v["changed"]
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", v["date"])
@@ -916,7 +916,6 @@ def test_a_clone_shows_the_export_it_is_at_and_commits_since(clone, monkeypatch)
 
 
 def test_a_copy_with_no_export_is_labeled_by_its_latest_merged_pr(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, "_version", {"head": "", "value": None})
     repo = tmp_path / "private"
     repo.mkdir()
     git(repo, "init", "-q")
@@ -931,7 +930,6 @@ def test_a_copy_with_no_export_is_labeled_by_its_latest_merged_pr(tmp_path, monk
 
 
 def test_a_merge_made_in_forgejo_labels_the_copy_too(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, "_version", {"head": "", "value": None})
     repo = tmp_path / "private"
     repo.mkdir()
     git(repo, "init", "-q")
@@ -957,10 +955,9 @@ def test_outside_git_there_is_no_version(tmp_path, monkeypatch):
     assert core.version_text() == ""
 
 
-def test_the_page_carries_its_version_and_a_tag_for_the_phones_copy(clone, monkeypatch):
+def test_the_page_carries_its_version_and_a_tag_for_the_phones_copy(clone):
     pytest.importorskip("fastapi")
     import server
-    monkeypatch.setattr(core, "_version", {"head": "", "value": None})
     page = server.page_html()
     sha = head(clone)[:7]
     assert "<title>BS Job Search</title>" in page        # no version in the tab
@@ -998,10 +995,15 @@ def rewrite_history(template, keep_root: bool = True) -> None:
     git(template.work, "push", "-q", "--force", str(template.bare), "main")
 
 
-def test_a_rewritten_template_is_seen_for_what_it_is_not_as_a_pile_of_updates(clone, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
+@pytest.fixture
+def updated(clone, template):
+    """The clone, two releases on: a rewrite renames at least two."""
+    template.release("v1.05", {"CHANGES.md": "x\n"})
     template.release("v1.1", {"README.md": "one\n"})
     git(clone, "pull", "-q")
+
+
+def test_a_rewritten_template_is_seen_for_what_it_is_not_as_a_pile_of_updates(clone, updated, template):
     rewrite_history(template)
     template.release("v1.2", {"README.md": "two\n"})
     t = core.check_copy()["template"]
@@ -1018,10 +1020,7 @@ def test_an_ordinary_template_is_not_called_rewritten(clone, template):
     assert not t.get("rewritten") and t["behind"] == 1
 
 
-def test_a_clone_with_nothing_of_its_own_moves_onto_the_rewritten_history(clone, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
-    template.release("v1.1", {"README.md": "one\n"})
-    git(clone, "pull", "-q")
+def test_a_clone_with_nothing_of_its_own_moves_onto_the_rewritten_history(clone, updated, template):
     write(clone, {"content/contact.local.md": "phone\n"})              # ignored by .gitignore
     old = head(clone)
     rewrite_history(template)
@@ -1045,19 +1044,13 @@ def test_a_mirrors_addresses_do_not_stop_the_move_onto_a_rewritten_history(locke
     assert (locked / "uv.lock").read_text(encoding="utf-8") == NEWER
 
 
-def test_a_clone_already_at_the_rewritten_tip_is_moved_across_quietly(clone, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
-    template.release("v1.1", {"README.md": "one\n"})
-    git(clone, "pull", "-q")
+def test_a_clone_already_at_the_rewritten_tip_is_moved_across_quietly(clone, updated, template):
     rewrite_history(template)
     r = core.update_copy()
     assert r["ok"] and r["message"].startswith("Already up to date.") and head(clone) == head(template.work)
 
 
-def test_moving_onto_a_rewritten_history_stops_before_writing_over_an_edit(clone, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
-    template.release("v1.1", {"README.md": "one\n"})
-    git(clone, "pull", "-q")
+def test_moving_onto_a_rewritten_history_stops_before_writing_over_an_edit(clone, updated, template):
     write(clone, {"README.md": "my edit\n"})
     rewrite_history(template)
     template.release("v1.2", {"README.md": "two\n"})
@@ -1067,10 +1060,7 @@ def test_moving_onto_a_rewritten_history_stops_before_writing_over_an_edit(clone
     assert head(clone) == before and (clone / "README.md").read_text(encoding="utf-8") == "my edit\n"
 
 
-def test_a_copy_with_changes_of_its_own_is_told_the_one_command_and_left_alone(clone, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
-    template.release("v1.1", {"README.md": "one\n"})
-    git(clone, "pull", "-q")
+def test_a_copy_with_changes_of_its_own_is_told_the_one_command_and_left_alone(clone, updated, template):
     give_a_name(clone)
     commit(clone, "My profile", {"profile/profile.md": "mine\n"})
     rewrite_history(template)
@@ -1103,10 +1093,7 @@ def test_a_backup_is_left_alone_and_told_the_command_including_the_push(backed_u
     assert head(backed_up) == before
 
 
-def test_a_rewrite_that_changed_the_first_commit_too_is_handled_the_same_way(clone, template):
-    template.release("v1.05", {"CHANGES.md": "x\n"})   # a rewrite renames at least two
-    template.release("v1.1", {"README.md": "one\n"})
-    git(clone, "pull", "-q")
+def test_a_rewrite_that_changed_the_first_commit_too_is_handled_the_same_way(clone, updated, template):
     give_a_name(clone)
     commit(clone, "My profile", {"profile/profile.md": "mine\n"})
     rewrite_history(template, keep_root=False)           # the two histories share no commit now

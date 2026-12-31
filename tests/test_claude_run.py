@@ -28,6 +28,11 @@ import router  # noqa: E402
 import usage  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def own_index(tmp_path, monkeypatch):
+    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+
+
 # --------------------------------------------------------------- the binary
 
 def test_find_claude_prefers_the_users_own_install(monkeypatch):
@@ -371,10 +376,9 @@ def test_permission_results():
     assert claude_run.permission_result(q, "deny")["behavior"] == "deny"
 
 
-def test_a_card_blocks_the_run_until_the_page_answers(monkeypatch, tmp_path):
+def test_a_card_blocks_the_run_until_the_page_answers(monkeypatch):
     """The callback runs on the run's own loop and waits; answer() from another
     thread releases it with the page's decision."""
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
     monkeypatch.setattr(run, "_to_sdk", lambda spec: spec)
     got = {}
@@ -414,8 +418,7 @@ async def _card(run):
 
 
 @pytest.mark.parametrize("end", ["answer", "stop", "cancel"])
-def test_two_cards_at_once_are_shown_one_after_the_other(monkeypatch, tmp_path, end):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_two_cards_at_once_are_shown_one_after_the_other(monkeypatch, end):
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
     monkeypatch.setattr(run, "_to_sdk", lambda spec: spec)
 
@@ -448,8 +451,7 @@ def test_two_cards_at_once_are_shown_one_after_the_other(monkeypatch, tmp_path, 
     assert kinds == ["card", "card_answered"] * (1 if end == "stop" else 2)
 
 
-def test_a_card_asked_for_after_stop_is_denied_unseen(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_a_card_asked_for_after_stop_is_denied_unseen(monkeypatch):
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
     monkeypatch.setattr(run, "_to_sdk", lambda spec: spec)
     run._set_status("running")
@@ -458,8 +460,7 @@ def test_a_card_asked_for_after_stop_is_denied_unseen(monkeypatch, tmp_path):
     assert got["behavior"] == "deny" and run.status == "stopped" and run.pending is None
 
 
-def test_two_threads_writing_the_index_lose_no_run(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_two_threads_writing_the_index_lose_no_run():
     claude_run.save_index([{"id": str(i)} for i in range(30)])
     threads = [threading.Thread(target=lambda n=n: [
         claude_run.index_upsert({"id": n}) for _ in range(100)]) for n in ("a", "b")]
@@ -470,8 +471,7 @@ def test_two_threads_writing_the_index_lose_no_run(monkeypatch, tmp_path):
     assert len(claude_run.load_index()) == 32
 
 
-def test_the_index_keeps_every_run_of_the_week_and_the_last_50(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_the_index_keeps_every_run_of_the_week_and_the_last_50():
     now = time.time()
     claude_run.save_index([{"id": f"new{i}", "started": now - 86400} for i in range(60)])
     assert usage.totals(claude_run.load_index())["week"]["runs"] == 60
@@ -480,9 +480,8 @@ def test_the_index_keeps_every_run_of_the_week_and_the_last_50(monkeypatch, tmp_
     assert claude_run.load_index() == old[-50:]
 
 
-def test_the_index_keeps_the_status_a_run_ended_on(monkeypatch, tmp_path):
+def test_the_index_keeps_the_status_a_run_ended_on(monkeypatch):
     """Stopped just as its own thread was about to list it as running."""
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true")
     emit = run._emit
 
@@ -495,8 +494,7 @@ def test_the_index_keeps_the_status_a_run_ended_on(monkeypatch, tmp_path):
     assert claude_run.load_index()[-1]["status"] == "stopped"
 
 
-def test_say_and_stop_follow_the_status(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_say_and_stop_follow_the_status():
     run = claude_run.ClaudeRun("setup", "/setup", "/bin/true")
     with pytest.raises(ValueError, match="not waiting"):
         run.say("hello")
@@ -538,8 +536,7 @@ def test_a_skill_starts_on_its_route_and_the_pick_is_checked(monkeypatch, tmp_pa
         router.ROUTES[name][0] for name in claude_run.SKILLS]
 
 
-def test_one_skill_at_a_time(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_one_skill_at_a_time(monkeypatch):
     runs = core.Runs()
     started = []
     monkeypatch.setattr(claude_run, "start_skill",
@@ -558,21 +555,33 @@ def test_one_skill_at_a_time(monkeypatch, tmp_path):
 # ------------------------------------------------------------- stopping
 # A stand-in for the SDK's client, so a whole run goes through _main().
 
+class OneSession:
+    def __init__(self, options):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def query(self, prompt):
+        pass
+
+
+def sdk_with(client):
+    return types.SimpleNamespace(ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=client)
+
+
 def fake_sdk(opened: threading.Event, disconnected: threading.Event):
-    class Client:
+    class Client(OneSession):
         def __init__(self, options):
             opened.set()
             self.closed = asyncio.Event()
 
-        async def __aenter__(self):
-            return self
-
         async def __aexit__(self, *exc):
             await self.disconnect()
             return False
-
-        async def query(self, prompt):
-            pass
 
         async def interrupt(self):
             pass                              # ends nothing, as on 2026-11-03
@@ -586,14 +595,13 @@ def fake_sdk(opened: threading.Event, disconnected: threading.Event):
             raise RuntimeError("stream closed")   # and a stream that breaks when closed
             yield
 
-    return types.SimpleNamespace(ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client)
+    return sdk_with(Client)
 
 
-def test_stop_closes_a_session_whose_turn_will_not_end(monkeypatch, tmp_path):
+def test_stop_closes_a_session_whose_turn_will_not_end(monkeypatch):
     """The first live stop interrupted a turn that never ended, and the run's
     Claude Code process outlived it. stop() now disconnects the session, which
     ends the process, and the run reads as stopped rather than failed."""
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
     monkeypatch.setattr(claude_run, "STOP_GRACE", 0.1)
     opened, disconnected = threading.Event(), threading.Event()
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_sdk(opened, disconnected))
@@ -611,23 +619,13 @@ def test_stop_closes_a_session_whose_turn_will_not_end(monkeypatch, tmp_path):
     assert not [e for e in run.events if e["kind"] == "error"]
 
 
-def test_a_stopped_turn_that_ends_in_an_error_reads_as_stopped(monkeypatch, tmp_path):
+def test_a_stopped_turn_that_ends_in_an_error_reads_as_stopped(monkeypatch):
     """Interrupted, Claude Code ends the turn with an error result. That is the
     stop working: the run reads as stopped, with no error shown."""
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
 
-    class Client:
+    class Client(OneSession):
         def __init__(self, options):
             self.halt = asyncio.Event()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def query(self, prompt):
-            pass
 
         async def interrupt(self):
             self.halt.set()
@@ -639,8 +637,7 @@ def test_a_stopped_turn_that_ends_in_an_error_reads_as_stopped(monkeypatch, tmp_
             await self.halt.wait()
             yield ResultMessage(subtype="error_during_execution", is_error=True)
 
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
-        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk_with(Client))
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
     for _ in range(300):
         if run.status == "running":
@@ -652,28 +649,13 @@ def test_a_stopped_turn_that_ends_in_an_error_reads_as_stopped(monkeypatch, tmp_
     assert not [e for e in run.events if e["kind"] == "error"]
 
 
-def test_a_run_that_fails_shows_no_diagnostics(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
-
-    class Client:
-        def __init__(self, options):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def query(self, prompt):
-            pass
-
+def test_a_run_that_fails_shows_no_diagnostics(monkeypatch):
+    class Client(OneSession):
         async def receive_response(self):
             yield ResultMessage("error_during_execution", True, None, errors=[
                 "[ede_diagnostic] result_type=user", "rate limit reached for telemetry"])
 
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
-        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk_with(Client))
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
     run._thread.join(timeout=3)
     assert run.status == "failed" and "ede_diagnostic" not in str(run.events)
@@ -681,31 +663,17 @@ def test_a_run_that_fails_shows_no_diagnostics(monkeypatch, tmp_path):
         "the turn ended with an error (Claude Code logged: rate limit reached for telemetry)"]
 
 
-def test_a_run_fails_when_claude_code_ends_in_the_middle_of_a_turn(monkeypatch, tmp_path):
+def test_a_run_fails_when_claude_code_ends_in_the_middle_of_a_turn(monkeypatch):
     """Ending with code 0 it raises nothing: the stream just stops."""
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
     seen = []
 
-    class Client:
-        def __init__(self, options):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def query(self, prompt):
-            pass
-
+    class Client(OneSession):
         async def receive_response(self):
             yield SystemMessage("init", {"session_id": "s1"})
             seen.append(claude_run.load_index()[-1])      # as a page that ends here leaves it
             yield AssistantMessage([TextBlock("Looking")])
 
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
-        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk_with(Client))
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
     run._thread.join(timeout=3)
     assert run.status == "failed" and not run._thread.is_alive()
@@ -718,38 +686,24 @@ def test_a_run_goes_out_on_its_route_and_keeps_its_usage(monkeypatch, tmp_path):
     """The route reaches Claude Code as --model and --effort, Opus gets Sonnet
     as its overload fallback, the route is the run's first note, and each turn's
     tokens and the plan's windows are kept."""
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
     monkeypatch.setattr(usage, "USAGE", str(tmp_path / "ui-usage.json"))
     seen = {}
     info = types.SimpleNamespace(status="allowed", rate_limit_type="five_hour", utilization=None,
                                  resets_at=None, raw={"unifiedWindows": {
                                      "five_hour": {"utilization": 0.33, "resetsAt": 4_000_000_000}}})
 
-    class Client:
+    class Client(OneSession):
         def __init__(self, options):
             seen["options"] = options
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
         async def query(self, prompt):
             seen["prompt"] = prompt
-
-        async def interrupt(self):
-            pass
-
-        async def disconnect(self):
-            pass
 
         async def receive_response(self):
             yield RateLimitEvent(info)
             yield ResultMessage(total_cost_usd=0.12, usage={"input_tokens": 10, "output_tokens": 90})
 
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
-        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk_with(Client))
     run = claude_run.ClaudeRun("cover-letter", "/cover-letter x", "/bin/true",
                                route=router.route("cover-letter")).start()
     for _ in range(300):
@@ -769,8 +723,7 @@ def test_a_run_goes_out_on_its_route_and_keeps_its_usage(monkeypatch, tmp_path):
     assert run.status == "done"
 
 
-def test_a_run_stopped_before_it_starts_never_opens_a_session(monkeypatch, tmp_path):
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def test_a_run_stopped_before_it_starts_never_opens_a_session(monkeypatch):
     opened, disconnected = threading.Event(), threading.Event()
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_sdk(opened, disconnected))
 
@@ -932,28 +885,17 @@ WORK_FILES = ["digests/2026-08-12.md", "data/candidates.json", "Applications/Acm
               "profile/feedback.md", "sources/companies.yaml"]
 
 
-def options_for_a_run(monkeypatch, tmp_path) -> dict:
-    monkeypatch.setattr(claude_run, "INDEX", str(tmp_path / "ui-runs.json"))
+def options_for_a_run(monkeypatch) -> dict:
     seen: dict = {}
 
-    class Client:
+    class Client(OneSession):
         def __init__(self, options):
             seen.update(options)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def query(self, prompt):
-            pass
 
         async def receive_response(self):
             yield ResultMessage(subtype="success", is_error=False)
 
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", types.SimpleNamespace(
-        ClaudeAgentOptions=lambda **kw: kw, ClaudeSDKClient=Client))
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk_with(Client))
     run = claude_run.ClaudeRun("job-scan", "/job-scan", "/bin/true").start()
     for _ in range(300):
         if run.status == "idle":
@@ -964,8 +906,8 @@ def options_for_a_run(monkeypatch, tmp_path) -> dict:
     return seen
 
 
-def test_a_run_from_the_page_asks_before_it_changes_the_projects_own_files(monkeypatch, tmp_path):
-    options = options_for_a_run(monkeypatch, tmp_path)
+def test_a_run_from_the_page_asks_before_it_changes_the_projects_own_files(monkeypatch):
+    options = options_for_a_run(monkeypatch)
     assert options["permission_mode"] == "default"
     permissions = json.loads(options["settings"])["permissions"]
     assert set(permissions) == {"ask"}       # an ask rule, so a card: never an allow
@@ -997,7 +939,7 @@ def test_a_card_for_a_work_file_is_an_ordinary_one(path):
 
 @pytest.mark.parametrize("script, out", [("extract_text", "data/resume.txt"),
                                          ("resolve_ats", "sources/companies.yaml")])
-def test_a_preapproved_script_still_writes_its_own_files(tmp_path, script, out):
+def test_a_script_still_writes_its_own_files(tmp_path, script, out):
     project = tmp_path / "project"
     shutil.copytree(os.path.join(claude_run.ROOT, "scripts"), project / "scripts")
     (project / "data").mkdir()

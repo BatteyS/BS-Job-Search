@@ -178,6 +178,11 @@ def test_a_check_that_ends_leaves_the_copy_box_being_filled_in(seen):
     assert seen["copyBox"] == ["new stories", "", True]          # a button's answer is drawn
 
 
+def test_setup_shows_one_gold_button_the_next_step(seen):
+    assert [gold for gold, _ in seen["gold"]] == [["Restart now"], ["Set up"], ["Update"], ["Job scan"], ["Job scan"], []]
+    assert min(count for _, count in seen["gold"]) > 2           # the others are there, plain
+
+
 def test_what_the_page_refused_is_not_shown_as_saved(seen):
     assert seen["notSaved"] == [False, False, "too far"]         # a reason stays, to correct
 

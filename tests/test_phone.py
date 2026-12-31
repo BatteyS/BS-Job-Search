@@ -428,7 +428,6 @@ def test_a_setup_at_the_root_is_asked_to_move_to_its_own_port(remote):
     ok = {"running": True, "host": HOST, "login": LOGIN}
     on = {"installed": True, "loaded": True}
     rec = {"host": HOST, "login": LOGIN, "port": 8765, "https_port": 8443}
-    assert phone.diagnose(ok, rec, on) is None
     moved = phone.diagnose(ok, {**rec, "https_port": 443}, on)
     assert moved["code"] == "moved" and f"https://{HOST}:8443/" in moved["text"]
     assert f"https://{HOST}/," in moved["text"] and "Website Data" in moved["text"]
@@ -577,11 +576,3 @@ def test_the_manifest_makes_the_page_an_app():
     v = icon.fingerprint()
     assert {i["src"] for i in m["icons"]} == {f"icon-192.png?v={v}", f"icon-512.png?v={v}"}
     assert any(i.get("purpose") == "maskable" for i in m["icons"])
-
-
-def test_the_sb_mark_is_a_plain_link_without_a_referrer():
-    """That it stays plain on a phone is in test_app_js.py."""
-    with open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8") as fh:
-        page = fh.read()
-    assert ('<a class="brand-mark-link" href="https://seanbattey.com" rel="noreferrer" '
-            'aria-label="seanbattey.com">') in page

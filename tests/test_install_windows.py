@@ -29,6 +29,7 @@ import sys
 import pytest
 
 from helpers import ROOT
+from test_install import CERTS, CLAUDE, LOCK, MIRRORED, commit
 
 PWSH = shutil.which("pwsh")
 needs_pwsh = pytest.mark.skipif(PWSH is None or sys.platform == "win32",
@@ -163,14 +164,6 @@ case "$1" in
   sync) mkdir -p .venv ;;
   run) shift; [ "$1" = --no-sync ] && shift; [ "$1" = python ] && shift; exec "$STUB_PYTHON" "$@" ;;
 esac"""
-CLAUDE = """echo "claude $*" >>"$STUB_STATE/calls"
-case "$*" in
-  --version) echo "2.1.317 (Claude Code)" ;;
-  "auth status --json")
-    if [ -f "$STUB_STATE/free" ]; then echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "free"}'
-    elif [ -f "$STUB_STATE/signed-in" ]; then echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro"}'
-    else echo '{"loggedIn": false}'; fi ;;
-esac"""
 # scripts/install_latex.py on a Windows without TeX, as it is.
 NO_LATEX = """import sys
 print("No LaTeX on this machine.")
@@ -186,12 +179,6 @@ def script(path, body):
     with open(path, "w") as fh:
         fh.write(SH + body + "\n")
     os.chmod(path, 0o755)
-
-
-def commit(repo, message):
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm",
-                    message], cwd=repo, check=True)
 
 
 def ps_quote(text: str) -> str:
@@ -514,29 +501,6 @@ def test_a_copy_with_work_in_it_is_never_updated_by_force(pc):
     assert not (pc.copy / "start.cmd").exists()
 
 
-# uv.lock as the template has it, and as uv rewrites it where a mirror is set.
-LOCK = """version = 1
-
-[[package]]
-name = "demo"
-version = "1.0"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ab/demo-1.0-py3-none-any.whl", hash = "sha256:aa", size = 10, upload-time = "2026-01-02T03:04:05.678Z" },
-]
-"""
-MIRRORED = """version = 1
-
-[[package]]
-name = "demo"
-version = "1.0"
-source = { registry = "https://mirror.example.com/simple" }
-wheels = [
-    { url = "https://mirror.example.com/files/demo-1.0-py3-none-any.whl", hash = "sha256:aa" },
-]
-"""
-
-
 @needs_pwsh
 @pytest.mark.parametrize("lock, updated", [
     (MIRRORED, True),
@@ -650,12 +614,6 @@ def test_the_installers_it_runs_leave_the_window_as_it_was(pc):
     assert "installer claude, policy Bypass" in r.calls
     assert "Claude Code did not install" in r.stderr and "the download failed" in r.stdout
     assert r.stdout.rstrip().endswith("window: policy [] errors Continue")
-
-
-# A uv that knows the certificates' new name, and one from before it, which
-# refuses the name as an option or in uv.toml.
-CERTS = {"system-certs": ("UV_SYSTEM_CERTS", ""),
-         "native-tls": ("UV_NATIVE_TLS", "--system-certs) exit 2 ;;\n  ")}
 
 
 @needs_pwsh

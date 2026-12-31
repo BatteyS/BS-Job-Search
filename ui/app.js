@@ -1308,7 +1308,7 @@ async function loadSetup() {
   const checking = () => el("div", {}, el("p", { class: "muted small" }, "Checking…"));
   const parts = { claude: checking(), files: checking(), problems: el("div"), scan: checking(), resume: checking(), phone: checking() };
   const ready = el("div");
-  const start = el("button", { class: "action primary", disabled: "", onclick: () => startSkill("setup", {}) }, "Set up");
+  const start = el("button", { class: "action", "data-next": "2", disabled: "", onclick: () => startSkill("setup", {}) }, "Set up");
   const copy = el("section", { id: "copy", class: "copy" }, el("p", { class: "muted small" }, "Checking this copy…"));
   view.replaceChildren(
     el("div", { class: "toolbar" }, el("h2", {}, "Set up"), el("button", { class: "action small", onclick: () => loadSetup() }, "Check again")),
@@ -1325,13 +1325,15 @@ async function loadSetup() {
     setupStep("5", "On your phone", "Optional: Job Search as an icon on your phone's home screen, opening this page from anywhere. The page stays on this Mac.", parts.phone),
   );
 
-  let claude = null, state = null;
+  let claude = null, state;  // undefined until it is known how far setup has got
   const settle = () => {
     start.disabled = !(claude && claude.available);
+    start.classList.toggle("next", state !== undefined && !(state && state.ready));
     ready.replaceChildren(claude && claude.available && state && state.ready
       ? el("div", { class: "ready" }, el("b", {}, "You are set up. "), "Run a scan whenever you like; every skill is in the Runs tab.",
-          el("div", { class: "toolbar" }, el("button", { class: "action primary", onclick: () => startSkill("job-scan", {}) }, "Job scan"), el("button", { class: "action", onclick: () => showTab("digests") }, "Digests")))
+          el("div", { class: "toolbar" }, el("button", { class: "action next", "data-next": "4", onclick: () => startSkill("job-scan", {}) }, "Job scan"), el("button", { class: "action", onclick: () => showTab("digests") }, "Digests")))
       : "");
+    markNext();
   };
   if (DEMO) copy.replaceChildren(...copyView(null));
   else if (copyState) showCopy(copyState);
@@ -1353,7 +1355,7 @@ async function loadSetup() {
   const latex = rows("latex").map(r => noLatex && checks.latex_install ? { ...r, fix: "" } : r);
   parts.resume.replaceChildren(el("ul", { class: "checks" }, ...latex.map(checkRow)),
     noLatex && checks.latex_install ? el("div", { class: "toolbar" },
-      el("button", { class: "action primary", onclick: () => startRun("latex", {}, true) }, "Install LaTeX"),
+      el("button", { class: "action", onclick: () => startRun("latex", {}, true) }, "Install LaTeX"),
       el("span", { class: "muted small" }, "TinyTeX, in your home folder: about 64 MB, a few minutes, and no password. It runs in the Runs tab; once it is done, come back and press Check again. Nothing needs restarting."))
     : noLatex ? el("p", { class: "muted small" }, "Once it is installed, press Check again. Nothing needs restarting.") : "");
   // A file that is there but does not load, or Python missing a package: show it with the
@@ -1362,6 +1364,15 @@ async function loadSetup() {
   const unwritten = new Set((state ? state.files : []).filter(f => f.state === "missing").map(f => f.path));
   const broken = [...rows("python"), ...rows("profile")].filter(r => r.status === "MISSING" && !unwritten.has(r.what));
   parts.problems.replaceChildren(broken.length ? el("ul", { class: "checks" }, ...broken.map(checkRow)) : "");
+}
+
+// One gold button on the Setup tab: the next step to take. Restart now, then Set up until it is done, then
+// Update, then Job scan (data-next is that order); the others are always plain.
+function markNext() {
+  const all = [...document.querySelectorAll("#setup-view .next")];
+  const next = all.filter(b => !b.disabled).sort((a, b) => a.dataset.next - b.dataset.next)[0];
+  for (const b of document.querySelectorAll("#setup-view .primary")) b.classList.remove("primary");
+  if (next) next.classList.add("primary");
 }
 
 function setupStep(n, title, about, body) {
@@ -1535,7 +1546,7 @@ function showCopy(s, quiet = false) {
   copyNote.title = s.restart ? restartHow() : n ? "The template has updates: click for what changed, and the Update button." : "Another machine backed up changes this one does not have yet: click to bring them in.";
   const box = $("#copy");
   const filling = quiet && box && [...box.querySelectorAll("input")].some(i => i.value || i === document.activeElement);
-  if (box && !filling) box.replaceChildren(...copyView(s));
+  if (box && !filling) { box.replaceChildren(...copyView(s)); markNext(); }
 }
 copyNote.onclick = () => showTab("setup");
 
@@ -1555,7 +1566,7 @@ function copyView(s) {
   const parts = [el("div", { class: "copy-head" }, el("b", {}, "Your copy"), check,
     el("div", { class: "muted small" }, s.about + (ago === null ? "" : ago < 1 ? " Checked just now." : ` Checked ${ago} min ago.`)))];
   if (s.restart) parts.push(el("p", { class: "banner warn" }, el("b", {}, "Restart the page. "), restartHow(),
-    HEALTH && HEALTH.restart ? el("span", {}, " ", el("button", { class: "action small primary", onclick: ev => restartPage(ev.target) }, "Restart now")) : ""));
+    HEALTH && HEALTH.restart ? el("span", {}, " ", el("button", { class: "action small next", "data-next": "1", onclick: ev => restartPage(ev.target) }, "Restart now")) : ""));
   if (s.error) parts.push(el("p", { class: "fix" }, s.error));
   if (s.layout === "unlinked") {
     const link = el("button", { class: "action", onclick: () => copyAct(link, "/api/copy/link", "POST") }, "Link to the template");
@@ -1578,7 +1589,7 @@ function updateRow(s) {
   const what = [];
   if (mine) what.push(`${plural(mine, "change")} backed up from another machine`);
   if (n) what.push((t.unit === "files" ? `${plural(n, "file")} of the template's to bring in` : `${plural(n, "update")} from the template`) + (t.version ? `, up to ${t.version}` : ""));
-  const go = el("button", { class: "action primary", disabled: s.branch ? null : "", onclick: () => copyAct(go, "/api/copy/update", "POST") }, "Update");
+  const go = el("button", { class: "action next", "data-next": "3", disabled: s.branch ? null : "", onclick: () => copyAct(go, "/api/copy/update", "POST") }, "Update");
   const row = el("div", { class: "copy-row" }, el("span", { class: "chip warn" }, "update"), " " + cap(what.join(", and ")) + ". ", go);
   const blocked = [...new Set([...(b.blocked || []), ...(t.blocked || [])])];
   if (t.rewritten) row.append(el("div", { class: "muted small" }, "The template rewrote its history: the same releases and files under new commit ids. " + (t.stops ? "This copy has changes or a backup of its own, so Update will stop, bringing in nothing of the template's, and say what to do." : "Update moves this copy onto it. Your own files are not touched, and the old history is kept as a branch.")));
@@ -1606,7 +1617,7 @@ function backupRow(s) {
     row.append(el("span", { class: "chip warn" }, "not backed up"), ` ${cap(pending.join(", and "))} since the last backup, to ${b.url}.`);
     if (mine) row.append(fileList(b.changes));
     const msg = mine ? el("input", { type: "text", placeholder: "What changed, in a few words: it labels this backup", "aria-label": "What changed", maxlength: "2000" }) : null;
-    const go = el("button", { class: "action primary", disabled: s.branch ? null : "" }, "Back up now");
+    const go = el("button", { class: "action", disabled: s.branch ? null : "" }, "Back up now");
     go.onclick = () => {
       if (msg && !msg.value.trim()) { say("Say in a few words what changed", true); msg.focus(); return; }
       copyAct(go, "/api/copy/backup", "POST", { message: msg ? msg.value.trim() : null });

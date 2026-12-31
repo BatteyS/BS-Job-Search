@@ -293,9 +293,8 @@ def main() -> int:
     ap.add_argument("--denylist", default="sources/known_bad.txt",
                     help="your own list of wrong matches, optional: one \"ats token\" per line")
     args = ap.parse_args()
-    # The command runs without asking (.claude/settings.json), so it must not be
-    # able to write over code, settings or the saved API keys, or to copy a file
-    # from outside the project into its result.
+    # This command must not be able to write over code, settings or the saved API
+    # keys, or to copy a file from outside the project into its result.
     out = os.path.realpath(args.out)
     if (out != os.path.realpath(os.path.join(ROOT, "sources", "companies.yaml"))
             and not (out.endswith(".yaml") and out_allowed(out, ("data",)))):
