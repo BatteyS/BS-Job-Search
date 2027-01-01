@@ -19,6 +19,7 @@ class Node {
     else if (k.startsWith("data-")) this.dataset[k.slice(5)] = v;
     else if (k === "hidden" || k === "disabled") this[k] = true;
     else if (k === "value") this.value = v;
+    else if (k === "type") { this.type = v; if (v === "checkbox" && !this.value) this.value = "on"; }   // as a browser has it
   }
   get id() { return this.attrs.id; }
   getAttribute(k) { return this.attrs[k]; }
@@ -667,6 +668,51 @@ const bad = card => card.querySelectorAll(".bad").filter(c => !c.hidden).map(c =
   late10.run("Date.now = () => now() + 11 * 60 * 1000"); await wait();
   started = 2; late10.run("heartbeat()"); await wait();
   seen.lateRestart = late10.run("reloads");
+
+  // Update by itself: a check that brought updates in restarts a page just opened, and
+  // only asks on one where somebody is typing, a run is working, or that cannot restart.
+  const copyAs = more => ({ layout: "clone", about: "", branch: "main", identity: true, checked: null, auto: true, auto_stopped: null, restart: false, template: { behind: 0, version: "v1.1", notes: [], blocked: [], conflicts: [] }, backup: null, ...more });
+  const updated = { ok: true, message: "Brought in 1 update.", changed: ["ui/core.py"], reload: true };
+  seen.byItself = [];
+  for (const [health, typing, idle] of [[{ restart: true }], [{ restart: true }, true], [{ restart: true, working: true }], [{ restart: false }], [{ restart: true }, false, true]]) {
+    let go;
+    const p = open("127.0.0.1", "#digests", { ...routes, "/api/runs": idle ? [{ id: "k", name: "job-scan", status: "idle", started: 1 }] : [], "/api/health": { started: 1, ...health }, "/api/copy": copyAs({}), "POST /api/restart": {},
+      "POST /api/copy/check": () => new Promise(r => { go = () => r(copyAs({ restart: true, updated })); }) });
+    await wait();
+    if (typing) { const t = new Node("textarea"); t.value = "half a sentence"; p.one("body").append(t); }
+    go(); await wait();
+    seen.byItself.push([p.asked.includes("POST /api/restart"), p.one("#copy-note").textContent]);
+  }
+  // A page opened later, on a server still running the code from before, starts it again too.
+  const since = open("127.0.0.1", "#digests", { ...routes, "/api/runs": [], "/api/health": { started: 1, restart: true }, "/api/copy": copyAs({ restart: true, checked: Date.now() / 1000 }), "POST /api/restart": {} });
+  await wait();
+  seen.byItself.push([since.asked.includes("POST /api/restart"), since.one("#copy-note").textContent]);
+
+  // Another tab's restart: a tab with text typed in it keeps it, one without is reloaded.
+  seen.otherTab = [];
+  for (const text of ["half a posting", ""]) {
+    let started = 1;
+    const tab = open("127.0.0.1", "#digests", { ...routes, "/api/health": () => ({ started }) });
+    await wait();
+    const t = new Node("textarea"); t.value = text; tab.one("body").append(t);
+    tab.run("var reloads = 0; location.reload = () => { reloads++; }");
+    started = 2; tab.run("heartbeat()"); await wait();
+    seen.otherTab.push([tab.run("reloads"), !!tab.one("#server-banner")]);
+  }
+  let flipped = copyAs({});
+  const flip = open("127.0.0.1", "#digests", { ...routes, "/api/health": { started: 1 }, "/api/copy": copyAs({ auto: false, checked: Date.now() / 1000 }), "PUT /api/copy/auto": body => copyAs({ auto: JSON.parse(body).on, checked: Date.now() / 1000 }), "POST /api/copy/check": () => flipped, "/api/setup": { files: [], ready: false } });
+  await wait();
+  const sw = flip.run(`var row = autoRow({ ...copyState }); row`).querySelector("input");
+  seen.flip = [sw.checked]; sw.checked = true; sw.onchange(); await wait();
+  seen.flip.push(flip.asked.filter(a => /copy\/(auto|check)/.test(a)));
+  // A quiet check redraws the box although the switch is in it; Check now says what came in.
+  flip.run("showTab('setup')"); await wait();
+  flip.run(`showCopy(${JSON.stringify(copyAs({ auto_stopped: "README.md is in the way." }))}, true)`);
+  seen.flip.push(flip.one("#copy").textContent.includes("README.md is in the way."));
+  flipped = copyAs({ updated });
+  flip.run('copyAct(document.querySelector("#copy button"), "/api/copy/check", "POST")'); await wait();
+  seen.flip.push(flip.one("#copy .copy-result").textContent.includes("Brought in 1 update."));
+  seen.flip.push(flip.run('autoRow({ auto: true, auto_stopped: "README.md is in the way.", branch: "main" })').textContent.includes("It did not finish by itself. README.md is in the way."));
 
   // Where to run a command, as the server says it; and by an older server.
   seen.where = [{ install: "x" }, { login: "x" }, { plan: "free", login: "x" }].flatMap(s => ["PowerShell", undefined]

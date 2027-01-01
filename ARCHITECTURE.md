@@ -161,8 +161,8 @@ prep.md`, with each answer's sources quoted in full beneath it.
 
 | Tool | Does |
 |---|---|
-| `install.sh` | Sets up a Mac in one step: Apple's Command Line Tools (for git), uv, Claude Code and its sign-in, a clone of the template in `~/job-search` and its packages, LaTeX, and Job Search on the Desktop. Only what is missing, with no password, and safe to run again. |
-| `install.ps1` | The same on Windows, from one line in PowerShell: Git for Windows (through winget, for the user alone), uv, Claude Code and its sign-in, the clone and its packages, a check for LaTeX, and Job Search in the Start menu and on the Desktop, with the link. No administrator, and safe to run again. |
+| `install.sh` | Sets up a Mac in one step: README, "What the Mac installer does". Only what is missing, with no password, and safe to run again. |
+| `install.ps1` | The same on Windows, from one line in PowerShell: README, "What the Windows installer does". No administrator, and safe to run again. |
 | `/setup` | Interviews a new user and writes their profile, starting with the resume facts. |
 | `doctor.py` | Checks the machine, the profile, and the keys, and says what to fix. |
 | `install_latex.py` | Installs LaTeX without a password: TinyTeX in the user's own folder, with the packages the templates load, unless a TeX that has them is already there. `latex.py` finds that TeX wherever it is, for the builders and `doctor.py`. |
@@ -184,13 +184,11 @@ README, "Behind a sign-in on your own network".
 
 `ui/server.py` serves a page on this machine only (`uv run ui/server.py`, or the
 `start.command` and `start.cmd` files that run it in a terminal, or Job Search on a Mac's
-Desktop) for setup and the work between skills. It wears seanbattey.com's design, dark or
-light as the device is set: `ui/style.css` takes the site's color tokens by their own names, so
-a change to the site's palette carries over by name. The header carries the site's SB mark
-beside the name, an inline SVG drawn in the accent color, as the site's own header does,
-and the example demos' landing page has it too. Clicking the mark takes
-the same tab to seanbattey.com's home page, with no new tab or window; the icon keeps a
-briefcase, in the same colors, so it still says which app it opens.
+Desktop) for setup and the work between skills. It wears seanbattey.com's design
+(`ui/style.css`). The header carries the site's SB mark beside the name, an inline SVG drawn in
+the accent color, as the site's own header does, and the example demos' landing page has it too.
+Clicking the mark takes the same tab to seanbattey.com's home page, with no new tab or window;
+the icon keeps a briefcase, in the same colors, so it still says which app it opens.
 Its Setup tab shows `doctor.py`'s checks, how far `/setup` has got, and a form that saves
 the API keys to their gitignored files; the page opens on it until the profile is written
 and reviewed. The rest is reading a digest and ticking its boxes, which it writes back
@@ -218,6 +216,9 @@ remote; or one made with GitHub's Use this template, which shares no history wit
 page fetches the template quietly when it opens, and hourly while it stays open, and shows
 how many updates there are, with each export's notes. Update brings them in, as a
 fast-forward or a merge and never a rebase, then pushes to the user's own repository.
+With Update by itself on (off by default, `bs-job-search.autoUpdate` in the copy's own git
+config, so per machine and never committed), a check does the same when it finds updates,
+unless a run is working, and the page restarts itself only if it was just opened.
 When the template's own history was rewritten, a copy with nothing of its own is moved onto
 the new history, with the old one kept as a `before-rewrite-<commit>` branch; any other copy
 is left alone and given the commands. A
@@ -245,8 +246,7 @@ Mac is away and sends them later.
 (how much is marked in a digest), and how full the plan's usage windows are, and says
 why. Its rules are plain code, so routing uses none of the plan, and a run keeps its
 route for every reply, since Claude Code caches a conversation per model and effort.
-`ui/usage.py` keeps those windows, which Claude Code reports with every request a run
-makes, and between runs reads its `/usage`, which answers without calling a model.
+`ui/usage.py` keeps those windows and says where they come from.
 
 Nothing guards the page but where it listens, so one check runs before every route
 (`core.refusal`): a request must be addressed to `127.0.0.1` or `localhost`, which stops a
@@ -296,30 +296,20 @@ leaves the page listening there alone. A LaunchAgent holds `127.0.0.1:8765` with
 and then `exec`s the page in the same process, since launchd hands its socket
 (`launch_activate_socket`) only to the process it started; the page serves on it, stops
 when idle as before, and the next connection starts it again, so a restart there is only
-stopping. Stopping must end the process there: a page that has closed its port but lives
-on holds it, since launchd starts no other while it lives and queues every request for
-it. So the server bounds its own stop, however it is asked to (`server.py`'s
-`SHUTDOWN_GRACE`, `STREAM_BEAT`, `EXIT_DEADLINE`). uvicorn waits three seconds for the
-requests it has, then cancels them. A run's live output is read on a worker thread that
-nothing can cancel, so with nothing new it sends a comment every two seconds, which
-EventSource ignores; that is when the thread comes back to be cancelled, or to find its
-tab gone. Anything still holding the process 30 seconds later is cut off. Before these,
-the stream of a skill waiting for a reply kept a page from ever exiting, and every launch
-then waited two minutes on the port. Job Search on the Desktop sees the agent and lets
-that same request start the page. When the agent's page has stopped serving without
-exiting (it is `server.py`, up over a minute, and holds no listening socket, which only
-`lsof` can tell), the launcher ends it with `launchctl kill`, and launchd starts the page
-afresh for the next request; a page that holds its socket is never ended, however slow.
-When the agent does not answer as this copy, the launcher starts the page on the next free
-port as before, for the Mac alone, and says phone access needs setting up again. The Setup
-tab and the installer share one diagnosis of a setup that has stopped working
-(`phone.diagnose`). And `tailscale serve --https=8443` gives the page an HTTPS address on
-the user's tailnet, `https://<mac>.<tailnet>.ts.net:8443`, that forwards to it, naming
-the account asking in `Tailscale-User-Login`, which serve sets and strips from what it
-forwards. Serve alone, never Funnel. The port is Job Search's own
-(`core.PHONE_HTTPS_PORT`) because the root on 443 is the one every app set up this way
-takes, and a phone keeps icons, storage and service workers by address, so two apps at the
-root showed each other's. Setup refuses a port that serves something else, and turning
+stopping. Stopping must end the process there, or launchd starts no other, so the server bounds its
+own stop (`server.py`, at `STREAM_BEAT`). Before it did, the stream of a skill waiting for a
+reply kept a page from ever exiting, and every launch then waited two minutes on the port. Job
+Search on the Desktop sees the agent and lets that same request start the page. When the agent's
+page has stopped serving without exiting (`stuck_agent` in `launch.sh`), the launcher ends it
+with `launchctl kill`, and launchd starts the page afresh for the next request; a page that
+holds its socket is never ended, however slow. When the agent does not answer as this copy, the
+launcher starts the page on the next free port as before, for the Mac alone, and says phone
+access needs setting up again. The Setup tab and the installer share one diagnosis of a setup
+that has stopped working (`phone.diagnose`). And `tailscale serve --https=8443` gives the page
+an HTTPS address on the user's tailnet, `https://<mac>.<tailnet>.ts.net:8443`, that forwards to
+it, naming the account asking in `Tailscale-User-Login`, which serve sets and strips from what
+it forwards. Serve alone, never Funnel. The port is Job Search's own;
+`core.PHONE_HTTPS_PORT` says why. Setup refuses a port that serves something else, and turning
 phone access off stops that port alone; a root still forwarding to the page, from a setup
 made before the port, is named with the command that stops it, never touched. A record
 without `https_port` is such a setup, and the Setup tab asks for it to be set up again.
@@ -330,85 +320,56 @@ page carries a web app manifest and an icon drawn in code (`ui/icon.py`), so a p
 it to its home screen as an app; Job Search on the Desktop has the same icon, as a Mac
 tile. A browser tab's icon (`favicon.png`) is the phone's square, filled to the edge, since
 Safari puts white behind a tab icon's clear pixels. The page names every icon file with the
-drawing's fingerprint (`icon.stamp`), because Safari keeps a tab's icon by its address for
-good: it fetches each address once, ignores an icon a script swaps in, and, if the link
-gives `sizes`, never fetches another. A new drawing gets new addresses, so tabs pick it up. On a phone the page lays itself out as one (`ui/style.css`, the narrow breakpoint):
+drawing's fingerprint, so tabs pick up a new drawing; `icon.fingerprint` says why Safari needs
+that. On a phone the page lays itself out as one (`ui/style.css`, the narrow breakpoint):
 the tabs sit in a bar along the bottom, each tab's sidebar folds into a bar that names
 what is open and unfolds to the list on a tap (`setSide` in `app.js`), the status line is
 a toast, a run's reply box stays at the bottom while the run waits, and everything tapped
 is at least 44px tall. Wider than a phone, nothing changes.
 
 How the page moves is the SB design system's: `ui/sb-motion.js` is its file as it is (never edit
-the copy), loaded in the head of the page and of the example pages. The page fades in once its
-first tab is drawn (`<html data-late>`, `sbMotion.drawn`), a link to another address fades it out
-first, and a change of tab slides `<main>` the way the tabs run (`sbMotion.slideTo`, with the CSS
-in `style.css`). The phone's toast drops in when it appears. What is opened from a list replaces
-what was there once it has loaded, and says "Loading…" only after 300 ms. Nothing moves on a
-reload, on a redraw, or where the device asks for less motion; without the file every link and tab
-works, still. `test_ui.py` and `test_demo.py` go through every page for it.
+the copy), loaded in the head of the page and of the example pages. Its head says what moves and
+when; the CSS for a change of tab is in `style.css`. The phone's toast drops in when it appears.
+What is opened from a list replaces what was there once it has loaded, and says "Loading…" only
+after 300 ms. Nothing moves on a reload, on a redraw, or where the device asks for less motion;
+without the file every link and tab works, still. `test_ui.py` and `test_demo.py` go through
+every page for it.
 
 A browser at a wrong address gets `ui/not_found.html`, the design system's page for a dead end,
 still a 404. Scripts, files and `/api` keep the plain answer. `BS_APPS_PAGE` gives it an "All apps" button.
 
 A phone keeps a copy of the page, so the icon opens while the Mac is away. `app.js`
 registers a service worker (`ui/sw.js`) only off the Mac. It saves the page's own files and
-every read the Mac answers through `/api/snapshot` (`core.snapshot`): the digests, the
-applications and where each stands, and the profile files, as the page's routes answer
-them, with a tag that changes when any of them does, so a copy that is current costs a
-304. The phone's own choices, under This phone in the Setup tab, decide two things: the
-profile files' text is kept unless turned off, and documents filed under `Applications/`
-in the last 30 days are kept only when turned on, since resumes and letters carry contact
-details. Those sit in a cache of their own, each fetched again only when its date or size
-changes, and older ones leave the phone whenever the app opens. Nothing else is kept:
-never keys, `contact.local.md`, run transcripts, or what Setup and Runs show, which need
-the Mac anyway. Forget this phone's copy sends what waits in the outbox if the Mac
-answers, asks before losing what does not, then deletes the copy and the worker and
-keeps none until asked again. A filed PDF has a Share button where the device can share
-files, which hands the whole PDF to the share sheet, since a framed PDF shows only its
-first page on iOS. A read asks the Mac first while it has answered
-lately and falls back to the copy; when it has not, the copy answers at once and the Mac is
-asked behind, so the icon opens without waiting on a Mac that may be asleep. An answer
-from the copy says so, and the page shows a banner with the copy's age until the Mac
-answers again, when the worker takes a fresh snapshot and the page redraws what it has
-loaded; when the page's own files changed on the Mac (an update), it reloads. The page is
-served with a Content-Security-Policy that allows only its own files and routes, on the
-Mac and from the copy.
+every read the Mac answers through `/api/snapshot` (`core.snapshot`), with a tag that changes
+when any of them does, so a copy that is current costs a 304. The head of `sw.js` says what the
+copy holds and never holds, when a read asks the Mac first, and how the icons are kept. Filed
+documents, kept only when turned on, sit in a cache of their own, each fetched again only when
+its date or size changes, and those filed more than 30 days ago leave the phone whenever the app
+opens. Forget this phone's copy sends what
+waits in the outbox if the Mac answers, asks before losing what does not, then deletes the copy
+and the worker and keeps none until asked again. A filed PDF has a Share button where the
+device can share files, which hands the whole PDF to the share sheet, since a framed PDF shows
+only its first page on iOS. When the page's own files changed on the Mac (an update), the page
+reloads. It is served with a Content-Security-Policy that allows only its own files and routes,
+on the Mac and from the copy.
 
-The worker keeps the icons and the manifest by the address the page names them by,
-`?v=<fingerprint>` and all: the server writes the fingerprint into `sw.js` as it serves
-it (`icon.stamp_worker`), so a new drawing is a new worker, which phones install, and it
-saves the new addresses and drops the old, keeping the reads and the phone's choices. A
-saved icon is answered as it is, since one address is one drawing for good; any other
-icon address goes to the Mac. Before this, the worker saved `favicon.png` with no
-fingerprint, dropped every query to match it, and answered each new drawing's address
-with the icon saved at install. Only the page's own files drop the query, so the
-home-screen icon's `./?from=icon` is the page. And the copy is the address's: if the
-page there turns out to be another app's, the worker deletes the copy and itself rather
-than show Job Search in its place. `tests/sw_harness.js` runs the worker in Node against a
-stand-in Mac for the tests, and `tests/app_harness.js` runs `app.js` on a stand-in page.
+`tests/sw_harness.js` runs the worker in Node against a stand-in Mac for the tests, and
+`tests/app_harness.js` runs `app.js` on a stand-in page.
 
 The page says which version it is beside its name in the header, with the commit and its
-date in the tooltip (`core.version`): the template export a copy is at, "v1.55", with "+3"
-for commits of its own since; in a copy with no export in its history, the private
-repository the exports come from, the latest pull request merged and the commit,
-"#59 · 96cb983". Either adds "edited" when code differs from the commit.
+date in the tooltip (`core.version`, `core.version_text`).
 The server writes it into `index.html` and tags the page by its content, so a phone's
 copy reloads only when the version changes.
 
-A tick or a status change made while the Mac is away waits on the phone (`app.js`, the
-outbox, in the page's own storage) and goes once the Mac answers: oldest first, one at a
-time, each kept until the Mac takes it, and not while a skill or an update holds the Mac's
-files (`/api/health` says). It shows as made meanwhile, with a count in the header. Each
-carries what the page showed when it was made, so the Mac takes it, finds it already holds
-(a change sent again after its answer was lost), or refuses it with what is there now,
-which becomes a card in the header's panel to settle: use the phone's, checked against
-what the Mac holds now, or keep the Mac's. A tick joins the one already waiting for the
-same entry; a status given later keeps the day it was given, and waits if the Mac's day
-has not reached it. Nothing else waits there: verdicts, keys and runs need the Mac. The
-Mac keeps no record of what came from the phone, because the checks make a change sent
-twice harmless, and Back up already lists every file that changed. On iPhone the outbox
-goes only while the app is open, since iOS Safari has no background sync, and removing
-the icon from the home screen loses it, which the panel says.
+A tick or a status change made while the Mac is away waits on the phone, in the page's own
+storage (the outbox in `app.js`, whose comment says how each is sent and settled). None goes
+while a skill or an update holds the Mac's files (`/api/health` says). A change shows as made
+meanwhile, with a count in the header that opens a panel of what waits. A tick joins the one
+already waiting for the same entry; a status given later keeps the day it was given, and waits
+if the Mac's day has not reached it. The Mac keeps no record of what came from the phone,
+because the checks make a change sent twice harmless, and Back up already lists every file that
+changed. On iPhone the outbox goes only while the app is open, since iOS Safari has no
+background sync, and removing the icon from the home screen loses it, which the panel says.
 
 `ui/build_demo.py` builds the same page as static files for each example profile, from
 its `examples/<name>/demo/` folder: it lays the example out like a copy of this repo,

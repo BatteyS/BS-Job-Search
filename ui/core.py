@@ -995,6 +995,9 @@ class Idle:
 TEMPLATE_URL = "https://github.com/BatteyS/BS-Job-Search.git"
 TEMPLATE_BRANCH = "main"
 TEMPLATE_REMOTE = "template"
+# Update by itself, the Setup tab's switch: kept in this copy's own git config, so
+# it is off until turned on, holds for this machine only, and is never in a commit.
+AUTO_KEY = "bs-job-search.autoUpdate"
 BACKUP_HELP = "https://github.com/BatteyS/BS-Job-Search#backing-up-and-a-second-machine"
 
 # What Back up commits: the folders a person's own work is in. The template's
@@ -1043,6 +1046,14 @@ NEED_NAME = ("Git labels each change in this copy's history with a name and an e
 class Stop(Exception):
     """Why an update or a backup did not go ahead, in plain words. Nothing has
     changed when one is raised."""
+
+
+class Busy(Stop):
+    """Something else has the copy's files for the moment: try again later."""
+
+
+class Conflict(Stop):
+    """A merge that was undone: it stops the same way until a side changes."""
 
 
 _git_lock = threading.Lock()                    # one update, backup or page write at a time
@@ -1392,7 +1403,8 @@ def _status() -> dict:
     branch = _branch()
     s = {"layout": lay["layout"], "about": ABOUT[lay["layout"]], "branch": branch,
          "identity": _identity(), "dirty": sorted({p for xy, p in entries if xy != "??"}),
-         "restart": _restart_needed(head)}
+         "restart": _restart_needed(head), "auto": auto_update_on(),
+         "auto_stopped": _checked.get("auto_stopped")}
     if branch is None:
         s["about"] += (" It is not on a branch right now (git calls this a detached HEAD), so "
                        "the page leaves it alone.")
@@ -1744,14 +1756,14 @@ def _exclusive(runs=None):
     with _start_lock:
         active = runs.active_claude() if runs is not None else None
         if active is not None and active.status in ("starting", "running", "waiting"):
-            raise Stop(f"{active.name} is {active.status}. Wait for it to finish, so nothing "
+            raise Busy(f"{active.name} is {active.status}. Wait for it to finish, so nothing "
                        "changes files under it.")
         if not _fetch_lock.acquire(blocking=False):
-            raise Stop(ALREADY if _changing else "The page is checking for updates. Try again "
+            raise Busy(ALREADY if _changing else "The page is checking for updates. Try again "
                        "once it has finished.")
         if not _git_lock.acquire(blocking=False):
             _fetch_lock.release()
-            raise Stop(ALREADY)
+            raise Busy(ALREADY)
         _changing = True
     try:
         yield
@@ -1866,7 +1878,7 @@ def _integrate(ref: str, message: str, where: str) -> int:
         if conflicted:
             who = ("on this machine and on another one" if where == "your backup"
                    else "here and in the template")
-            raise Stop(f"{_files(conflicted)} changed both {who}, in ways git cannot combine "
+            raise Conflict(f"{_files(conflicted)} changed both {who}, in ways git cannot combine "
                        "by itself, so the merge was undone. To settle it, open Claude Code in "
                        f"this folder and ask it to merge {ref.split('/', 2)[-1]} and resolve the "
                        "conflict.")
@@ -1922,10 +1934,11 @@ def _take_template(ref: str, label: str) -> int:
     return len(paths)
 
 
-def check_copy() -> dict:
+def check_copy(runs=None) -> dict:
     """Fetch the template, and the user's own repository if there is one,
     quietly, then say where the copy stands. A fetch that fails (no
-    connection) is noted for the page, not raised."""
+    connection) is noted for the page, not raised. With Update by itself on,
+    the template's updates are then brought in, and "updated" says so."""
     if os.path.exists(os.path.join(ROOT, ".git")) and _fetch_lock.acquire(blocking=False):
         try:
             _checked["error"] = None
@@ -1940,17 +1953,76 @@ def check_copy() -> dict:
             _checked["at"] = time.time()
         finally:
             _fetch_lock.release()
+        if not _checked["error"] and auto_update_on():
+            return _update_by_itself(runs)
     return copy_status()
 
 
-def update_copy(runs=None) -> dict:
+def auto_update_on() -> bool:
+    """Whether Update by itself is on for this copy, on this machine."""
+    return _git("config", "--local", "--type=bool", "--get", AUTO_KEY).stdout.strip() == "true"
+
+
+def set_auto_update(on) -> dict:
+    """Turn Update by itself on or off, and return the status. Nothing is
+    brought in here: the next check does that."""
+    if not isinstance(on, bool):
+        raise ValueError("Say on or off")
+    if not os.path.exists(os.path.join(ROOT, ".git")):
+        raise Stop(NOT_A_REPO)
+    if on and not _layout(_remotes())["template"]:
+        raise Stop("This copy is not linked to the template yet. Link it first.")
+    _ok("config", "--local", AUTO_KEY, "true" if on else "false")
+    _checked["auto_stopped"] = None
+    return copy_status()
+
+
+def _update_by_itself(runs=None) -> dict:
+    """What pressing Update does, when the check just made found updates of the
+    template's, or an earlier one could not push. It stops where Update stops,
+    and the status says why until a later check gets through. Nobody chose this
+    moment, so it waits for the next check while a run is working, a script's
+    included; it keeps to main, or a branch the backup has; and it does not try
+    a merge again that conflicted, until one of the sides has changed."""
+    s = copy_status()
+    own, branch = (s["backup"] or {}).get("remote"), s["branch"]
+    if not (s["template"] or {}).get("behind") and not _checked.get("auto_unpushed"):
+        _checked["auto_stopped"] = s["auto_stopped"] = None
+        return s
+    if runs is not None and runs.working():
+        return s
+    backed = f"refs/remotes/{own}/{branch}" if own else None
+    if branch and branch != TEMPLATE_BRANCH and not (backed and _rev(backed)):
+        _checked["auto_stopped"] = s["auto_stopped"] = (
+            f"This copy is on the branch {branch}, not {TEMPLATE_BRANCH}, so its updates wait "
+            "for the Update button.")
+        return s
+    sides = (_rev("HEAD"), _rev(_tref(s["template"]["remote"])), backed and _rev(backed))
+    if _checked.get("auto_conflict") == sides:
+        return s
+    try:
+        r = update_copy(runs, fetched=True)
+    except Busy:
+        return copy_status()
+    except Stop as exc:
+        _checked["auto_stopped"] = str(exc)
+        _checked["auto_conflict"] = sides if isinstance(exc, Conflict) else None
+        return copy_status()
+    if not r["ok"]:
+        _checked["auto_stopped"] = r["message"]
+        _checked["auto_unpushed"] = not r["status"]["template"]["behind"]
+    return {**copy_status(), "updated": {k: r[k] for k in ("ok", "message", "changed", "reload")}}
+
+
+def update_copy(runs=None, fetched: bool = False) -> dict:
     """Bring the copy up to date: for one with a repository of its own, first
     what another machine backed up there, then the template's updates; then
     push them, so the backup has them too. Returns what happened, in words,
     the files that changed, whether the page should be reloaded, and the status
     after it. When it stops, nothing of the template's has come in (see
     _integrate). A backup from another machine may be merged by then: the message
-    says so, and "ok" is false."""
+    says so, and "ok" is false. `fetched` says a check has just fetched, so the
+    page's own writes are not held up by a second one."""
     with _exclusive(runs):
         remotes, lay, branch = _ready()
         if not lay["template"]:
@@ -1958,10 +2030,12 @@ def update_copy(runs=None) -> dict:
         if _started["head"] is None:
             remember_start()                 # a page started some other way: count from here
         old = _rev("HEAD")
-        if lay["own"]:
-            _fetch_own(lay["own"])
-        _fetch_template(lay["template"])
-        _checked.update(at=time.time(), error=None)
+        if not fetched:
+            if lay["own"]:
+                _fetch_own(lay["own"])
+            _fetch_template(lay["template"])
+            _checked.update(at=time.time(), error=None)
+        _checked.update(auto_stopped=None, auto_unpushed=False, auto_conflict=None)
         lay = _layout(remotes)               # whether the histories are shared, now it is known
         done, ok, note = [], True, ""
         if lay["own"] and _rev(f"refs/remotes/{lay['own']}/{branch}"):
@@ -2086,6 +2160,7 @@ def save_identity(name, email) -> dict:
     with _exclusive():
         _ok("config", "--local", "user.name", name)
         _ok("config", "--local", "user.email", email)
+    _checked["auto_stopped"] = None          # the missing name may be why
     return copy_status()
 
 

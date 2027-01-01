@@ -626,7 +626,7 @@ def test_the_copys_routes_are_behind_the_same_check(tmp_path, monkeypatch):
     assert _ask("GET", "/api/copy", here) == 200
     for method, path in [("POST", "/api/copy/check"), ("POST", "/api/copy/update"),
                          ("POST", "/api/copy/backup"), ("POST", "/api/copy/link"),
-                         ("PUT", "/api/copy/identity")]:
+                         ("PUT", "/api/copy/identity"), ("PUT", "/api/copy/auto")]:
         assert _ask(method, path, {**here, "origin": "https://attacker.example"}) == 403
         assert _ask(method, path, {"host": "rebind.attacker.example:8765"}) == 403
     assert _ask("POST", "/api/copy/update", page) == 409

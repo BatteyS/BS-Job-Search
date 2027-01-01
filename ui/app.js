@@ -1506,7 +1506,8 @@ function keyForm(k) {
 // Updates from the template, and backups to a repository of the user's own,
 // so nobody has to run git. The server fetches quietly when the page opens and
 // hourly after; Update and Back up run git there, and stop, writing over
-// nothing, when something of the user's is in the way. ui/core.py says how.
+// nothing, when something of the user's is in the way. With Update by itself
+// on, a check also does what Update does. ui/core.py says how.
 
 const copyNote = $("#copy-note");
 const COPY_STALE = 3600;   // seconds before the page asks the template again
@@ -1531,7 +1532,30 @@ async function fetchCopy(check) {
     }
   } catch (e) { return null; }
   showCopy(s, true);
+  if (s.updated || (s.auto && s.restart)) updatedByItself(s, !check);
   return s;
+}
+
+// Update by itself, after a check: say what came in, and start the new version, by a restart or
+// a reload, where that takes nothing from anybody: in the page's first minute (`opening`, its own
+// check), once, with nothing typed here and no run working or waiting for a reply. Later the notice
+// in the header asks; a page opened after that does it, and so does any new start.
+const OPENED = Date.now(), OPENING = 60 * 1000;
+let renewed = false;
+async function updatedByItself(s, opening) {
+  const u = s.updated;
+  if (u && u.changed.length) { if (loaded.digests) loadDigests(); if (loaded.profile) loadProfile(); setupState(); }
+  if (opening && !renewed && (!u || u.ok) && (s.restart || (u && u.reload)) && Date.now() - OPENED < OPENING) {
+    renewed = true;
+    const h = await askHealth();
+    let held = true;
+    try { held = (await api("/api/runs")).some(r => ACTIVE.includes(r.status)); } catch (e) { /* not answering: leave it */ }
+    if (h && !h.working && !held && !typing() && !unsent()) {
+      if (s.restart && h.restart) { HEALTH = HEALTH || h; restartPage(); return; }
+      if (!s.restart) { location.reload(); return; }
+    }
+  }
+  if (u) copyResult(u.ok ? "ok" : "warn", u.message, u.reload && !s.restart);
 }
 
 // The header's notice, and the Setup tab's box when the tab is open. `quiet`
@@ -1545,7 +1569,7 @@ function showCopy(s, quiet = false) {
   copyNote.className = "usage " + (s.restart ? "warn" : "news");
   copyNote.title = s.restart ? restartHow() : n ? "The template has updates: click for what changed, and the Update button." : "Another machine backed up changes this one does not have yet: click to bring them in.";
   const box = $("#copy");
-  const filling = quiet && box && [...box.querySelectorAll("input")].some(i => i.value || i === document.activeElement);
+  const filling = quiet && box && [...box.querySelectorAll("input")].some(i => i.type !== "checkbox" && (i.value || i === document.activeElement));   // a checkbox always has a value
   if (box && !filling) { box.replaceChildren(...copyView(s)); markNext(); }
 }
 copyNote.onclick = () => showTab("setup");
@@ -1572,7 +1596,7 @@ function copyView(s) {
     const link = el("button", { class: "action", onclick: () => copyAct(link, "/api/copy/link", "POST") }, "Link to the template");
     parts.push(el("div", { class: "copy-row" }, el("span", { class: "chip" }, "no updates"), " Link it to get the template's updates. ", link,
       el("div", { class: "muted small" }, "For a copy made with GitHub's Use this template, one whose link to the template was removed, or a second machine's clone of your own repository.")));
-  } else if (s.template) parts.push(updateRow(s));
+  } else if (s.template) parts.push(updateRow(s), "auto" in s ? autoRow(s) : "");   // a server from before the switch sends none
   if (s.backup) parts.push(backupRow(s));
   const t = s.template || {}, b = s.backup || {};
   // A name is needed to commit or merge: a backup does both, and an update merges once the copy has commits of its own.
@@ -1598,6 +1622,29 @@ function updateRow(s) {
   if (t.notes && t.notes.length) row.append(el("details", { class: "notes" }, el("summary", {}, "What's new"),
     ...t.notes.map(x => el("div", { class: "note-entry" }, el("b", {}, x.subject), x.body ? el("div", { class: "md", html: markdown(x.body) }) : null))));
   return row;
+}
+
+// Update by itself: off until turned on, and only for this copy on this machine.
+function autoRow(s) {
+  const box = el("input", { type: "checkbox", disabled: s.branch ? null : "" });
+  box.checked = !!s.auto;
+  box.onchange = async () => {
+    const on = box.checked;
+    box.disabled = true;
+    let now;
+    try { now = await api("/api/copy/auto", { method: "PUT", body: JSON.stringify({ on }) }); }
+    catch (e) { box.checked = !on; box.disabled = false; say(e.message, true); return; }
+    const typed = [...document.querySelectorAll("#copy .key-form input")].map(i => [i.getAttribute("aria-label"), i.value]);
+    showCopy(now);
+    for (const i of document.querySelectorAll("#copy .key-form input")) i.value = (typed.find(t => t[0] === i.getAttribute("aria-label")) || [, ""])[1];
+    say(on ? "On. Checking for updates…" : "Off. Updates wait for the Update button again.");
+    if (on) loadCopy(true);
+  };
+  const own = s.backup && s.backup.remote;
+  return el("div", { class: "copy-row" },
+    el("label", { class: "choice" }, box, el("span", {}, "Update by itself",
+      el("span", { class: "muted small" }, ` When the page opens, and about every hour while you have it in view, it brings in the template's updates without asking${own ? ", and pushes them to your backup with any saved changes not pushed yet" : ""}. After some of them the page has to start again: it does that itself as you open it, or asks you. It never writes over your changes: it stops, and says why here.`))),
+    s.auto && s.auto_stopped ? el("div", { class: "fix" }, "It did not finish by itself. " + s.auto_stopped) : null);
 }
 
 function backupRow(s) {
@@ -1653,6 +1700,7 @@ async function copyAct(btn, path, method, body) {
   catch (e) { problem = (e.status === 409 ? "Stopped, and nothing was changed. " : "") + e.message; }
   if (problem) { showCopy(copyState); copyResult("bad", problem); return; }
   showCopy(r.status || r);
+  if (r.updated) { updatedByItself(r, false); return; }   // Check now, with Update by itself on
   if (r.message) copyResult(r.ok ? "ok" : "warn", r.message, r.reload);
   if (r.changed && r.changed.length) { if (loaded.digests) loadDigests(); if (loaded.profile) loadProfile(); setupState(); }
 }
@@ -1827,6 +1875,8 @@ function refreshSoon(...views) {
   refreshTimer = setTimeout(refreshViews, 400);
 }
 function typing() { const a = document.activeElement; return !!a && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName); }
+// Text typed and not sent or saved, which a reload would lose.
+function unsent() { return [...document.querySelectorAll("textarea"), ...document.querySelectorAll("input")].some(i => !["checkbox", "radio"].includes(i.type) && (i.value || "") !== (i.defaultValue || "")); }
 async function refreshViews() {
   if (!refreshWanted.size || typing()) return;
   const views = new Set(refreshWanted);
@@ -1904,7 +1954,12 @@ async function beat() {
   if (!h && !serverGone && !restarting && !fromPhone) { await new Promise(r => setTimeout(r, 2000)); h = await askHealth(); }
   if (h) {
     if (restarting) return;   // restartPage() reloads once the new server answers
-    if (HEALTH && h.started !== HEALTH.started) { location.reload(); return; }   // another server: this tab is out of date
+    if (HEALTH && h.started !== HEALTH.started) {   // another server: this tab is out of date
+      if (!unsent()) { location.reload(); return; }
+      if (serverGone) { serverGone = false; clearInterval(gonePoll); gonePoll = null; }
+      serverBanner("The page was started again. This tab keeps what you typed: copy it, then reload the tab.");
+      return;
+    }
     const wasGone = serverGone;
     if (serverGone) { serverGone = false; clearInterval(gonePoll); gonePoll = null; serverBanner(""); }
     const first = !HEALTH;

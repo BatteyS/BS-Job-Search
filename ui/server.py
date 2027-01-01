@@ -502,8 +502,14 @@ def copy_status():
 
 @app.post("/api/copy/check")
 def copy_check():
-    """Fetches the template, and the user's own repository, quietly."""
-    return core.check_copy()
+    """Fetches the template, and the user's own repository, quietly, and with
+    Update by itself on, brings the template's updates in."""
+    return core.check_copy(runs)
+
+
+@app.put("/api/copy/auto")
+def copy_auto(body: dict):
+    return _copy(core.set_auto_update, body.get("on"))
 
 
 @app.post("/api/copy/update")

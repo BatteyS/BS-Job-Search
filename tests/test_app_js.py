@@ -307,3 +307,18 @@ def test_the_tabs_are_tall_enough_for_a_thumb():
 def test_the_stylesheet_leaves_light_and_dark_to_the_tokens():
     with open(os.path.join(UI, "style.css"), encoding="utf-8") as fh:
         assert " color-scheme:" not in fh.read()
+
+
+def test_an_update_by_itself_restarts_only_a_page_just_opened_and_idle(seen):
+    # Just opened; somebody typing; a run working; a page that cannot restart itself; a
+    # conversation waiting for a reply; and one opened after the update had come in.
+    assert [restarted for restarted, _ in seen["byItself"]] == [True, False, False, False, False, True]
+    assert all(note == "Restart the page" for _, note in seen["byItself"])
+
+
+def test_a_restart_from_another_tab_keeps_what_is_typed_here(seen):
+    assert seen["otherTab"] == [[0, True], [1, False]]
+
+
+def test_the_switch_saves_then_checks_and_says_why_it_stopped(seen):
+    assert seen["flip"] == [False, ["PUT /api/copy/auto", "POST /api/copy/check"], True, True, True]

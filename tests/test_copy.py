@@ -461,6 +461,126 @@ def test_one_change_at_a_time_and_none_under_a_working_skill(clone, template):
     assert core.update_copy(runs)["ok"]
 
 
+# ---------------------------------------------------------- update by itself
+
+def idle_runs(working=False):
+    return types.SimpleNamespace(working=lambda: working, active_claude=lambda: None)
+
+
+def test_update_by_itself_is_off_until_turned_on(clone, template):
+    before = head(clone)
+    template.release("v1.1", {"README.md": "new\n"})
+    s = core.check_copy(idle_runs())
+    assert s["auto"] is False and s["template"]["behind"] == 1 and "updated" not in s
+    assert head(clone) == before
+    s = core.set_auto_update(True)
+    assert s["auto"] and head(clone) == before               # the next check brings it in
+    assert git(clone, "status", "--porcelain") == ""         # and the switch is in no commit
+    s = core.check_copy(idle_runs())
+    assert s["updated"]["ok"] and s["updated"]["changed"] == ["README.md"]
+    assert s["template"]["behind"] == 0 and s["template"]["version"] == "v1.1"
+    assert "updated" not in core.check_copy(idle_runs())     # said once: nothing new since
+    core.set_auto_update(False)
+    template.release("v1.2", {"README.md": "newer\n"})
+    s = core.check_copy(idle_runs())
+    assert s["template"]["behind"] == 1 and "updated" not in s
+
+
+def test_update_by_itself_waits_for_a_run(clone, template):
+    core.set_auto_update(True)
+    template.release("v1.1", {"README.md": "new\n"})
+    s = core.check_copy(idle_runs(working=True))
+    assert s["template"]["behind"] == 1 and "updated" not in s and not s["auto_stopped"]
+    assert core.check_copy(idle_runs())["updated"]["ok"]
+
+
+def test_update_by_itself_stops_where_update_does_and_says_why(clone, template):
+    core.set_auto_update(True)
+    write(clone, {"README.md": "mine\n"})
+    template.release("v1.1", {"README.md": "theirs\n"})
+    s = core.check_copy(idle_runs())
+    assert "updated" not in s and "README.md" in s["auto_stopped"]
+    assert (clone / "README.md").read_text(encoding="utf-8") == "mine\n"
+    git(clone, "checkout", "-q", "--", "README.md")
+    s = core.check_copy(idle_runs())
+    assert s["updated"]["ok"] and s["auto_stopped"] is None
+
+
+def test_update_by_itself_pushes_to_the_backup(backed_up, template, tmp_path):
+    core.set_auto_update(True)
+    template.release("v1.1", {"README.md": "new\n"})
+    assert core.check_copy(idle_runs())["updated"]["ok"]
+    assert git(tmp_path / "backup.git", "rev-parse", "main") == head(backed_up)
+
+
+def test_a_copy_made_with_the_button_updates_by_itself_once_linked(from_the_button, template):
+    with pytest.raises(core.Stop, match="not linked"):
+        core.set_auto_update(True)
+    core.link_template()
+    core.set_auto_update(True)
+    template.release("v1.1", {"README.md": "new\n"})
+    s = core.check_copy(idle_runs())
+    assert s["updated"]["ok"] and s["layout"] == "clone"     # joined, so the next is a merge
+    assert (from_the_button / "profile/profile.md").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_a_push_that_failed_by_itself_is_tried_again(backed_up, template, monkeypatch):
+    core.set_auto_update(True)
+    template.release("v1.1", {"README.md": "new\n"})
+    push = core._push
+    monkeypatch.setattr(core, "_push", lambda *a: "Could not reach your backup.")
+    s = core.check_copy(idle_runs())
+    assert not s["updated"]["ok"] and "Could not reach" in s["auto_stopped"]
+    assert "Could not reach" in core.check_copy(idle_runs())["auto_stopped"]   # not forgotten
+    monkeypatch.setattr(core, "_push", push)
+    s = core.check_copy(idle_runs())
+    assert s["auto_stopped"] is None and s["backup"]["unpushed"] == 0
+
+
+def test_update_by_itself_leaves_a_branch_of_the_users_own_alone(backed_up, template, tmp_path):
+    core.set_auto_update(True)
+    git(backed_up, "checkout", "-q", "-b", "my-experiment")
+    template.release("v1.1", {"README.md": "new\n"})
+    before = head(backed_up)
+    s = core.check_copy(idle_runs())
+    assert head(backed_up) == before and "my-experiment" in s["auto_stopped"]
+    assert git(tmp_path / "backup.git", "branch", "--list", "my-experiment") == ""
+    assert core.update_copy()["ok"]                          # the button still does it
+
+
+def test_a_merge_that_conflicted_by_itself_is_not_tried_until_a_side_changes(clone, template,
+                                                                              monkeypatch):
+    give_a_name(clone)
+    core.set_auto_update(True)
+    commit(clone, "My README", {"README.md": "mine\n"})
+    template.release("v1.1", {"README.md": "theirs\n"})
+    tries, update = [], core.update_copy
+    monkeypatch.setattr(core, "update_copy", lambda *a, **k: tries.append(1) or update(*a, **k))
+    for _ in range(2):
+        assert "README.md changed both" in core.check_copy(idle_runs())["auto_stopped"]
+    assert len(tries) == 1
+    commit(clone, "As the template was", {"README.md": TEMPLATE_FILES["README.md"]})
+    assert core.check_copy(idle_runs())["updated"]["ok"]
+
+
+def test_update_by_itself_does_not_keep_a_passing_reason(clone, template, monkeypatch):
+    core.set_auto_update(True)
+    template.release("v1.1", {"README.md": "new\n"})
+
+    def busy(*a, **k):
+        raise core.Busy(core.ALREADY)
+    monkeypatch.setattr(core, "update_copy", busy)
+    assert core.check_copy(idle_runs())["auto_stopped"] is None
+    core._checked["auto_stopped"] = core.NEED_NAME
+    assert core.save_identity("Pat Lee", "pat@example.com")["auto_stopped"] is None
+
+
+def test_the_switch_takes_only_on_or_off(clone):
+    with pytest.raises(ValueError):
+        core.set_auto_update("yes")
+    assert core.copy_status()["auto"] is False
+
+
 def test_the_quiet_fetch_holds_up_no_write(clone, template, monkeypatch):
     monkeypatch.setattr(core, "WRITE_WAIT", 0.05)
     fetching, finish = threading.Event(), threading.Event()

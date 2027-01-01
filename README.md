@@ -766,7 +766,8 @@ When your other machine has backed up something this one lacks, the page says so
 lines of a file, it stops, undoes the merge, and names the file, and both versions are
 kept: this machine's here, the other's in the backup.
 
-Nothing commits or pushes on its own. There is no daemon and no scheduled commit: the
+Nothing commits or pushes on its own, unless you turn on **Update by itself**
+([below](#updating-from-the-template)). There is no daemon and no scheduled commit: the
 point of tracking `content/master.md` and `profile/profile.md` is a readable history of
 what changed and why, and automatic commits would bury that. From a terminal, it is plain
 git:
@@ -795,12 +796,25 @@ reach your other machine even though the files do not.
 
 ### Updating from the template
 
-Improvements to the template reach your copy when you ask for them. The page checks
+Improvements to the template reach your copy when you ask for them, or by themselves if
+you turn that on. The page checks
 quietly when it opens, and every hour while it stays open; when the template has updates,
 a notice beside the tabs says how many, and the Setup tab shows what each one changed.
 **Update** brings them in. The template holds none of your files, so an update never
 touches your profile, resume facts, or digests. When one changes the page's own code or
 packages, the page says to start it again, which installs anything new.
+
+To skip the button, tick **Update by itself** on the Setup tab. It is off until you do, and
+holds for that copy on that machine. Each check then brings in the template's updates, as **Update**
+would, unless a run started from the page is working: then the next check does. The page
+checks when it opens, and every hour while its tab is in view. Some updates need the page
+started again. On a Mac, Job Search does that itself as you open it; on Windows, in a page
+started from a terminal, or when you are already at work in it, a notice asks you to, and
+the next start runs the new version anyway. In a copy backed up to a private repository it
+also pushes, as **Update** does, along with any commits of yours not pushed yet. What only
+another machine backed up still waits for the button. It means running the template's new
+code without reading about it first; what changed is in the template's
+[releases](https://github.com/BatteyS/BS-Job-Search/releases).
 
 An update never forces a push and never rebases. If it would write over a change of
 yours that is not committed, or a change of yours conflicts with one of the template's,
